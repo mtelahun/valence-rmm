@@ -8,7 +8,7 @@ The software list the Agent last reported: name, version, publisher, architectur
 
 **Web UI:** the Endpoint's **Software** tab, under **Installed software**, filtered by name or publisher. To search across Endpoints, go to **Software** in the top bar: type part of a package name, optionally pick an Environment, and tick **Group by version** to count Endpoints per version.
 
-**CLI:**
+**CLI:** (to install on every Endpoint of an Environment, see [Install across an Environment](#install-across-an-environment))
 
 ```sh
 valencermm endpoint software web-01 --name openssl
@@ -23,9 +23,9 @@ The search matches any part of the name, in any case. Admins search every Enviro
 
 On Windows Endpoints the Agent asks winget (the Windows Package Manager) which installed applications have a newer version in the winget source, and reports the list: winget id, name, installed and available version. It checks every hour and sends the list when it changes. **Check now** on the Updates tab, or `valencermm updates check`, also re-checks it ([Patching](patching.md)).
 
-Only machine-wide applications from the winget source are listed, and the list is read-only here. To install or upgrade them, see below. Linux and macOS Endpoints have no Software updates.
+Only machine-wide applications from the winget source are listed. To install or upgrade them, see below. Linux and macOS Endpoints have no Software updates.
 
-**Web UI:** the Endpoint's **Software** tab, above **Installed software**. It shows nothing until the Agent has reported. If the Endpoint has no winget, it says "winget not available on this Endpoint".
+**Web UI:** the Endpoint's **Software** tab, above **Installed software**. It shows nothing until the Agent has reported. If the Endpoint has no winget, it says "winget not available on this Endpoint". **Check now** there re-checks the list.
 
 **CLI:**
 
@@ -37,7 +37,11 @@ It prints the winget id, name, installed and available version. If winget is not
 
 ## Install or upgrade software
 
-On a Windows Endpoint you can install winget applications, or upgrade the ones already installed, by winget id (the id in the Software updates list, such as `Git.Git`). The Endpoint must be Online and have winget. This is a CLI command; to install on every Endpoint of an Environment, see [Install across an Environment](#install-across-an-environment).
+On a Windows Endpoint you can install winget applications, or upgrade the ones already installed, by winget id (the id in the Software updates list, such as `Git.Git`). The Endpoint must be Online and have winget.
+
+**Web UI:** on the Endpoint's **Software** tab, when the Software updates list is known, tick the rows you want and click **Install selected**, or click **Upgrade all** for every row. To install an application that is not in the list, type its winget id into **Install application** (several ids separated by spaces or commas) and click **Install**. The Server's message appears under the field if an id is refused. The **Software installs** list below **Installed software** shows each request, newest first: who asked, when, its state (Running, Finished, or a refusal) and the result for each application, with a **Reboot required** badge where winget asked for a restart. It refreshes every 5 seconds while a request is running. Next to a **removed** result, **Install again** requests that application again.
+
+**CLI:**
 
 ```sh
 valencermm software install web-01 Git.Git 7zip.7zip
