@@ -52,7 +52,7 @@ Webhook URLs must be `https`. Before each post the Server resolves the host and 
 | See Endpoints, Inventory, software, Samples, Alerts | all Environments | yes |
 | Run Commands (as root or SYSTEM) | yes | yes |
 | Install Updates, set the Update policy and Holds | yes | yes |
-| Install Software: start Software installs of winget applications (Windows) | yes | yes |
+| Install Software: start and cancel Software installs of winget applications (Windows) | yes | yes |
 | Create and revoke Pairing Tokens | yes | yes |
 | Update Agents, revoke and delete Endpoints | yes | yes |
 | Resolve, snooze and annotate Alerts | yes | yes |

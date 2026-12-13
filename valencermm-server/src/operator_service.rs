@@ -2115,6 +2115,36 @@ impl OperatorService for OperatorApi {
         Ok(Response::new(self.software_install(id).await?))
     }
 
+    async fn cancel_software_install(
+        &self,
+        req: Request<CancelSoftwareInstallRequest>,
+    ) -> Result<Response<SoftwareInstallRecord>, Status> {
+        let operator = authenticate(&self.pool, &req).await?;
+        let req = req.into_inner();
+        let endpoint_id = parse_id(&req.endpoint_id, "endpoint_id")?;
+        let id = parse_id(&req.id, "id")?;
+        self.require_endpoint(&operator, endpoint_id).await?;
+        match software_installs::cancel(
+            &self.pool,
+            &self.sessions,
+            endpoint_id,
+            id,
+            &operator.username,
+        )
+        .await
+        {
+            Ok(()) => {}
+            Err(software_installs::CancelError::NotFound) => {
+                return Err(Status::not_found("no such Software install"))
+            }
+            Err(e @ software_installs::CancelError::Refused(_)) => {
+                return Err(Status::failed_precondition(e.to_string()))
+            }
+            Err(software_installs::CancelError::Db(e)) => return Err(internal(e)),
+        }
+        Ok(Response::new(self.software_install(id).await?))
+    }
+
     async fn install_software_on_environment(
         &self,
         req: Request<InstallSoftwareOnEnvironmentRequest>,
@@ -5598,6 +5628,229 @@ mod tests {
         assert_eq!(software_install_audits(&pool).await, 1);
     }
 
+    async fn cancel_audits(pool: &PgPool) -> i64 {
+        sqlx::query_scalar(
+            "SELECT count(*) FROM audit_log WHERE action = 'cancel_software_install'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    /// Starts a Software install on a Windows Endpoint whose Session speaks `protocol`.
+    async fn running_install(
+        client: &mut OperatorServiceClient<tonic::transport::Channel>,
+        pool: &PgPool,
+        sessions: &Sessions,
+        token: &str,
+        ep: Uuid,
+        protocol: u32,
+    ) -> (
+        String,
+        tokio::sync::mpsc::Receiver<Result<valencermm_proto::agent::v1::ServerMessage, Status>>,
+        crate::sessions::Registration,
+    ) {
+        windows_with_software_updates(pool, ep, &["A.A"]).await;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let reg = sessions.register(ep, tx, protocol);
+        let r = client
+            .install_software(authed(
+                InstallSoftwareRequest {
+                    endpoint_id: ep.to_string(),
+                    ids: vec!["A.A".into()],
+                    all: false,
+                },
+                token,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(r.status, SoftwareInstallStatus::Running as i32);
+        rx.try_recv().unwrap().unwrap(); // The request.
+        (r.id, rx, reg)
+    }
+
+    fn cancel_req(ep: Uuid, id: &str, token: &str) -> Request<CancelSoftwareInstallRequest> {
+        authed(
+            CancelSoftwareInstallRequest {
+                endpoint_id: ep.to_string(),
+                id: id.into(),
+            },
+            token,
+        )
+    }
+
+    #[sqlx::test]
+    async fn cancel_software_install_is_kept_audited_sent_and_idempotent(pool: PgPool) {
+        let (mut client, pool, sessions) = start_with_sessions(pool).await;
+        let token = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let ep = env_and_endpoints(&pool, &["w"]).await[0];
+        let env = env_of(&pool, ep).await;
+        let (id, mut rx, _reg) =
+            running_install(&mut client, &pool, &sessions, &token, ep, 5).await;
+
+        let r = client
+            .cancel_software_install(cancel_req(ep, &id, &token))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(r.status, SoftwareInstallStatus::Running as i32);
+        assert_eq!(r.cancelled_by.as_deref(), Some("admin"));
+        assert!(r.cancelled_at.is_some());
+        let sent = rx.try_recv().unwrap().unwrap();
+        assert!(matches!(
+            sent.message,
+            Some(server_message::Message::SoftwareInstallCancel(c)) if c.id == id
+        ));
+        let audit_env: Uuid = sqlx::query_scalar(
+            "SELECT environment_id FROM audit_log WHERE action = 'cancel_software_install'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(audit_env, env);
+
+        // A second cancel changes, sends and audits nothing.
+        let again = client
+            .cancel_software_install(cancel_req(ep, &id, &token))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(again, r);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(cancel_audits(&pool).await, 1);
+
+        // The outcome with cancelled results finishes it and keeps who cancelled.
+        let outcome = valencermm_proto::common::v1::SoftwareInstallOutcome {
+            id: id.clone(),
+            results: vec![valencermm_proto::common::v1::SoftwareInstallResult {
+                winget_id: "A.A".into(),
+                kind: valencermm_proto::common::v1::SoftwareInstallResultKind::Cancelled as i32,
+                hresult: None,
+                reboot_required: false,
+            }],
+            ..Default::default()
+        };
+        crate::software_installs::record_outcome(&pool, ep, &outcome)
+            .await
+            .unwrap();
+        let done = client
+            .get_software_install(authed(GetSoftwareInstallRequest { id: id.clone() }, &token))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(done.status, SoftwareInstallStatus::Finished as i32);
+        assert_eq!(done.cancelled_by.as_deref(), Some("admin"));
+        assert_eq!(done.cancelled_at, r.cancelled_at);
+        assert_eq!(
+            done.results[0].kind,
+            valencermm_proto::common::v1::SoftwareInstallResultKind::Cancelled as i32
+        );
+        // Too late: a refusal now.
+        let late = client
+            .cancel_software_install(cancel_req(ep, &id, &token))
+            .await;
+        assert_eq!(code(late), tonic::Code::FailedPrecondition);
+        assert_eq!(cancel_audits(&pool).await, 1);
+    }
+
+    #[sqlx::test]
+    async fn cancel_software_install_refusals_change_and_audit_nothing(pool: PgPool) {
+        let (mut client, pool, sessions) = start_with_sessions(pool).await;
+        let token = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let eps = env_and_endpoints(&pool, &["old", "off", "gone", "refused"]).await;
+        let snapshot = |pool: PgPool| async move {
+            sqlx::query_as::<_, (Uuid, i16, Option<String>)>(
+                "SELECT id, status, cancelled_by FROM software_installs ORDER BY id",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+        };
+
+        // Agent protocol 4.
+        let (old, _rx, _reg) =
+            running_install(&mut client, &pool, &sessions, &token, eps[0], 4).await;
+        let e = client
+            .cancel_software_install(cancel_req(eps[0], &old, &token))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), tonic::Code::FailedPrecondition);
+        assert!(e.message().contains("too old"), "{}", e.message());
+
+        // No Session.
+        let (off, _rx, reg) =
+            running_install(&mut client, &pool, &sessions, &token, eps[1], 5).await;
+        sessions.remove(eps[1], reg.id);
+        let e = client
+            .cancel_software_install(cancel_req(eps[1], &off, &token))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), tonic::Code::FailedPrecondition);
+        assert!(e.message().contains("Offline"), "{}", e.message());
+
+        // The Session closed (its receiver is gone) before the send.
+        let (closed, rx, _reg) =
+            running_install(&mut client, &pool, &sessions, &token, eps[2], 5).await;
+        drop(rx);
+        let before = snapshot(pool.clone()).await;
+        let e = client
+            .cancel_software_install(cancel_req(eps[2], &closed, &token))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(snapshot(pool.clone()).await, before);
+
+        // A refused install, and an unknown one.
+        let refused = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO software_installs (id, endpoint_id, endpoint_hostname, operator_username, status)
+             VALUES ($1, $2, 'refused', 'x', 4)",
+        )
+        .bind(refused)
+        .bind(eps[3])
+        .execute(&pool)
+        .await
+        .unwrap();
+        let _online = online(&sessions, eps[3]);
+        let e = client
+            .cancel_software_install(cancel_req(eps[3], &refused.to_string(), &token))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), tonic::Code::FailedPrecondition);
+        let e = client
+            .cancel_software_install(cancel_req(eps[3], &Uuid::now_v7().to_string(), &token))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), tonic::Code::NotFound);
+
+        assert_eq!(cancel_audits(&pool).await, 0);
+        assert!(snapshot(pool).await.iter().all(|(_, _, by)| by.is_none()));
+    }
+
+    #[sqlx::test]
+    async fn cancel_software_install_needs_access_to_the_environment(pool: PgPool) {
+        let (mut client, pool, sessions) = start_with_sessions(pool).await;
+        let token = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let ep = env_and_endpoints(&pool, &["w"]).await[0];
+        let (id, mut rx, _reg) =
+            running_install(&mut client, &pool, &sessions, &token, ep, 5).await;
+        operators::add_operator(&pool, "bob", PASSWORD, "bob@example.com")
+            .await
+            .unwrap();
+        let bob = login(&mut client, "bob", PASSWORD).await.unwrap();
+        assert_eq!(
+            code(
+                client
+                    .cancel_software_install(cancel_req(ep, &id, &bob))
+                    .await
+            ),
+            tonic::Code::PermissionDenied
+        );
+        assert!(rx.try_recv().is_err());
+        assert_eq!(cancel_audits(&pool).await, 0);
+    }
+
     fn install_on_env(env: Uuid, ids: &[&str], all: bool) -> InstallSoftwareOnEnvironmentRequest {
         InstallSoftwareOnEnvironmentRequest {
             environment_id: env.to_string(),
@@ -5865,7 +6118,7 @@ mod tests {
                 .await
                 .unwrap()
                 .into_inner();
-            let outcome = SoftwareInstallOutcome {
+            let outcome = valencermm_proto::common::v1::SoftwareInstallOutcome {
                 id: first.id.clone(),
                 results: vec![
                     result("A.A", SoftwareInstallResultKind::Installed, with_reboot),

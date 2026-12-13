@@ -128,23 +128,38 @@ impl From<Line> for SoftwareInstallResult {
     }
 }
 
-fn failed(winget_id: &str) -> SoftwareInstallResult {
+/// A result for an application that never ran.
+fn unrun(winget_id: &str, kind: Kind) -> SoftwareInstallResult {
     SoftwareInstallResult {
         winget_id: winget_id.into(),
-        kind: Kind::Failed as i32,
+        kind: kind as i32,
         hresult: None,
         reboot_required: false,
     }
 }
 
 /// One result per requested id, in order: what was written, then failed for every id that never
-/// got a result.
-fn complete(ids: &[String], done: Vec<SoftwareInstallResult>) -> Vec<SoftwareInstallResult> {
+/// got a result: cancelled when an Operator cancelled the install, else failed.
+fn complete(
+    ids: &[String],
+    done: Vec<SoftwareInstallResult>,
+    cancelled: bool,
+) -> Vec<SoftwareInstallResult> {
+    let kind = if cancelled {
+        Kind::Cancelled
+    } else {
+        Kind::Failed
+    };
     let mut results = done;
     results.truncate(ids.len());
     let known = results.len();
-    results.extend(ids[known..].iter().map(|id| failed(id)));
+    results.extend(ids[known..].iter().map(|id| unrun(id, kind)));
     results
+}
+
+/// The file an Operator's cancel is written to, in the install's task directory.
+fn cancel_marker(dir: &Path) -> PathBuf {
+    dir.join("cancel")
 }
 
 fn now() -> Option<prost_types::Timestamp> {
@@ -177,11 +192,12 @@ fn write_outcome(dir: &Path, outcome: &SoftwareInstallOutcome) -> std::io::Resul
     std::fs::rename(tmp, target)
 }
 
-/// The outcome of an install that did not finish: the results written so far, the rest failed.
+/// The outcome of an install that did not finish: the results written so far, the rest failed
+/// (cancelled when an Operator cancelled it).
 fn settled(request: &Request, dir: &Path) -> SoftwareInstallOutcome {
     SoftwareInstallOutcome {
         id: request.id.clone(),
-        results: complete(&request.ids, read_lines(dir)),
+        results: complete(&request.ids, read_lines(dir), cancel_marker(dir).exists()),
         started_at: now(),
         finished_at: now(),
         updates: None,
@@ -258,35 +274,58 @@ async fn install_one(winget_exe: &Path, logs: &Path, n: usize, id: &str) -> Soft
 /// The scheduled task's work: runs the requested ids one at a time, then re-checks the Software
 /// updates and writes the outcome.
 pub async fn run_task(dir: &Path, id: &str) -> anyhow::Result<()> {
-    use std::io::Write;
     let task_dir = dir.join(format!("{DIR_PREFIX}{id}"));
     let request = read_request(&task_dir).filter(|r| r.id == id);
     let request = request.ok_or_else(|| anyhow::anyhow!("no Software install {id}"))?;
     let logs = task_dir.join("logs");
     std::fs::create_dir_all(&logs)?;
-    let started_at = now();
     let winget_exe = winget::locate();
+    run_ids(&task_dir, &request, |n, winget_id| {
+        let (exe, logs) = (&winget_exe, &logs);
+        async move {
+            // The Server checks this too; ids end up on a command line.
+            match (exe, valid_id(&winget_id)) {
+                (Some(exe), true) => install_one(exe, logs, n, &winget_id).await,
+                _ => unrun(&winget_id, Kind::Failed),
+            }
+        }
+    })
+    .await
+}
+
+/// Runs each id with `run`, writing every result as it is known. Before each application,
+/// including the first, an Operator's cancel marker ends the loop: that id and the rest are
+/// cancelled. The application already running is never interrupted.
+async fn run_ids<F, Fut>(task_dir: &Path, request: &Request, mut run: F) -> anyhow::Result<()>
+where
+    F: FnMut(usize, String) -> Fut,
+    Fut: std::future::Future<Output = SoftwareInstallResult>,
+{
+    use std::io::Write;
+    let started_at = now();
     let mut results = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(task_dir.join("results.jsonl"))?;
+    let mut cancelled = false;
     for (n, winget_id) in request.ids.iter().enumerate() {
-        // The Server checks this too; ids end up on a command line.
-        let result = match (&winget_exe, valid_id(winget_id)) {
-            (Some(exe), true) => install_one(exe, &logs, n, winget_id).await,
-            _ => failed(winget_id),
+        cancelled = cancelled || cancel_marker(task_dir).exists();
+        let result = if cancelled {
+            unrun(winget_id, Kind::Cancelled)
+        } else {
+            run(n, winget_id.clone()).await
         };
         writeln!(results, "{}", serde_json::to_string(&Line::from(&result))?)?;
         results.flush()?;
     }
     let outcome = SoftwareInstallOutcome {
         id: request.id.clone(),
-        results: complete(&request.ids, read_lines(&task_dir)),
+        results: complete(&request.ids, read_lines(task_dir), cancelled),
         started_at,
         finished_at: now(),
         updates: winget::check().await,
     };
-    Ok(write_outcome(&task_dir, &outcome)?)
+    Ok(write_outcome(task_dir, &outcome)?)
 }
 
 /// The Agent's Software installs, shared across Sessions.
@@ -309,6 +348,16 @@ impl SoftwareInstaller {
 
     fn task_dir(&self, id: &str) -> PathBuf {
         self.dir.join(format!("{DIR_PREFIX}{id}"))
+    }
+
+    /// Handles an Operator's cancel: writes the marker the task checks before each application.
+    /// Ignored for an unknown install or one that has an outcome. Nothing is killed.
+    pub fn cancel(&self, id: &str) {
+        let dir = self.task_dir(id);
+        if !valid_install_id(id) || !dir.is_dir() || dir.join("outcome.bin").exists() {
+            return;
+        }
+        let _ = std::fs::File::create(cancel_marker(&dir)).and_then(|f| f.sync_all());
     }
 
     /// Handles a request from the Server: starts the task and tells `tx` (the current Session),
@@ -574,6 +623,94 @@ mod tests {
                 ("C.C", Kind::Failed as i32, false),
             ]
         );
+    }
+
+    fn request3() -> Request {
+        Request {
+            id: ID.into(),
+            ids: vec!["A.A".into(), "B.B".into(), "C.C".into()],
+        }
+    }
+
+    fn kinds(dir: &Path) -> Vec<(String, i32)> {
+        let outcome = SoftwareInstallOutcome::decode(
+            std::fs::read(dir.join("outcome.bin")).unwrap().as_slice(),
+        )
+        .unwrap();
+        outcome
+            .results
+            .into_iter()
+            .map(|r| (r.winget_id, r.kind))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_cancel_during_an_application_lets_it_finish_and_cancels_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let installer = SoftwareInstaller::new(dir.path());
+        let task = installer.task_dir(ID);
+        std::fs::create_dir_all(&task).unwrap();
+        installer.cancel(ID);
+        std::fs::remove_file(cancel_marker(&task)).unwrap();
+        // The marker appears while application 1 runs; it still ends with its own result.
+        run_ids(&task, &request3(), |n, id| {
+            let installer = installer.clone();
+            async move {
+                if n == 0 {
+                    installer.cancel(ID);
+                }
+                unrun(&id, Kind::Installed)
+            }
+        })
+        .await
+        .unwrap();
+        let installed = Kind::Installed as i32;
+        let cancelled = Kind::Cancelled as i32;
+        assert_eq!(
+            kinds(&task),
+            [
+                ("A.A".into(), installed),
+                ("B.B".into(), cancelled),
+                ("C.C".into(), cancelled)
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_marker_before_the_task_starts_cancels_every_id_and_survives_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let task = SoftwareInstaller::new(dir.path()).task_dir(ID);
+        std::fs::create_dir_all(&task).unwrap();
+        SoftwareInstaller::new(dir.path()).cancel(ID);
+        // A fresh installer (an Agent restart) sees the marker on disk.
+        let restarted = SoftwareInstaller::new(dir.path());
+        assert!(cancel_marker(&restarted.task_dir(ID)).exists());
+        let outcome = settled(&request3(), &task);
+        assert!(outcome
+            .results
+            .iter()
+            .all(|r| r.kind == Kind::Cancelled as i32));
+        run_ids(&task, &request3(), |_, id| async move {
+            unrun(&id, Kind::Installed)
+        })
+        .await
+        .unwrap();
+        assert!(kinds(&task)
+            .iter()
+            .all(|(_, k)| *k == Kind::Cancelled as i32));
+    }
+
+    #[test]
+    fn a_cancel_for_an_unknown_or_finished_install_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let installer = SoftwareInstaller::new(dir.path());
+        installer.cancel(ID);
+        assert!(!installer.task_dir(ID).exists());
+        let task = installer.task_dir(ID);
+        std::fs::create_dir_all(&task).unwrap();
+        std::fs::write(task.join("outcome.bin"), b"").unwrap();
+        installer.cancel(ID);
+        assert!(!cancel_marker(&task).exists());
     }
 
     #[tokio::test]

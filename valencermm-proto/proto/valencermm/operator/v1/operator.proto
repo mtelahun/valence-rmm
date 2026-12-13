@@ -149,6 +149,11 @@ service OperatorService {
   // same access to the Environment as RunCommandBatch.
   rpc InstallSoftwareOnEnvironment(InstallSoftwareOnEnvironmentRequest)
       returns (InstallSoftwareOnEnvironmentResponse);
+  // Cancels a Running Software install: applications not started end cancelled, the running one
+  // finishes. Needs the same right as InstallSoftware. Cancelling a cancel-requested install
+  // returns it unchanged. FAILED_PRECONDITION (with a message) when the install is not Running,
+  // the Endpoint is Offline, or its Agent is too old; NOT_FOUND for an unknown install.
+  rpc CancelSoftwareInstall(CancelSoftwareInstallRequest) returns (SoftwareInstallRecord);
   rpc GetSoftwareInstall(GetSoftwareInstallRequest) returns (SoftwareInstallRecord);
   // Newest first.
   rpc ListSoftwareInstalls(ListSoftwareInstallsRequest) returns (ListSoftwareInstallsResponse);
@@ -1099,6 +1104,14 @@ message SoftwareInstallRecord {
   repeated string ids = 8;
   // One per id once finished.
   repeated valencermm.common.v1.SoftwareInstallResult results = 9;
+  // The Operator who cancelled and when; absent when not cancelled.
+  optional string cancelled_by = 10;
+  optional google.protobuf.Timestamp cancelled_at = 11;
+}
+
+message CancelSoftwareInstallRequest {
+  string endpoint_id = 1;
+  string id = 2;
 }
 
 message GetSoftwareInstallRequest {

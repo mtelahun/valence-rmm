@@ -108,6 +108,7 @@ message ServerMessage {
     AgentUpdateRequest agent_update = 7;
     valencermm.common.v1.SoftwareInstallRequest software_install = 8;
     SoftwareInstallAck software_install_ack = 9;
+    SoftwareInstallCancel software_install_cancel = 10;
   }
 }
 
@@ -170,6 +171,12 @@ message DownloadAgentRequest {
 
 message DownloadAgentChunk {
   bytes data = 1;
+}
+
+// An Operator cancelled the Software install: the Agent starts no further application. The one
+// running finishes. Ignored for an unknown id or an install that has an outcome.
+message SoftwareInstallCancel {
+  string id = 1;
 }
 
 // The Server stored the SoftwareInstallOutcome with this id; the Agent stops resending it.

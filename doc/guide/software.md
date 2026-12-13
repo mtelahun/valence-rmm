@@ -61,12 +61,29 @@ The Agent runs the applications one at a time, in order, as SYSTEM, and gives ea
 - **failed**: winget failed; the result shows its HRESULT.
 - **timed out**: it did not finish in 30 minutes.
 - **removed**: an upgrade failed and the application is now gone. Install it again with the same command.
+- **cancelled**: it was never started because an Operator cancelled the install. It is not a failure, but it counts as not installed.
 
 It never reboots the Endpoint. If winget says a restart is needed to finish, the result says **reboot required** and the Endpoint's Reboot required is set to yes.
 
 Without `--wait` the command prints the request and exits 0 if the Server accepted it. With `--wait` it waits for the end, prints the results, and exits 0 only if every application is installed, upgraded or already up to date.
 
 The Server refuses, and the command exits non-zero, when the Endpoint is **skipped (offline)**, **not available** (not Windows, or no winget), **rejected (busy)** (a Software install or an Update Install is running there), or, with `--all`, there is **nothing to install**. A refusal starts nothing and is shown in the history. Every accepted request is in the Audit log.
+
+## Cancel a running install
+
+You can cancel a Software install that is **Running**. The application running at that moment is never stopped: it finishes and records its normal result. Every application not yet started ends **cancelled**, and the install then ends **Finished**. The Endpoint must be Online, and its Agent recent enough to cancel.
+
+**Web UI:** in the **Software installs** list, click **Cancel** on a Running row and confirm that the current application finishes first. The row then shows "cancel requested by <Operator> at <time>" until the install ends; afterwards the Finished row shows who cancelled and when, and **cancelled** results.
+
+**CLI:**
+
+```sh
+valencermm software cancel web-01 <install-id>     # the id shown by `software installs`
+```
+
+It prints the install like `software installs` does. With `software install --wait`, a cancelled install exits non-zero, as **cancelled** counts as not installed.
+
+The Server refuses, and the command exits non-zero with its message, when the install is not Running (already Finished, or it was refused), when the Endpoint is Offline, or when its Agent is too old to cancel. A cancel is never kept for later, so cancel again once the Endpoint is back, if the install is still Running. Cancelling an install that already has a cancel requested changes nothing. A cancel that is accepted is in the Audit log (`cancel_software_install`); a refusal is not. The Agent keeps the cancel on disk, so an Agent restart or a reconnect does not lose it.
 
 ## Install across an Environment
 

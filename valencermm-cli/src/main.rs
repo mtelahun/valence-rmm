@@ -239,6 +239,14 @@ enum SoftwareCmd {
         /// Endpoint id or hostname.
         endpoint: String,
     },
+    /// Cancel a running Software install: the application running finishes, the rest end
+    /// cancelled.
+    Cancel {
+        /// Endpoint id or hostname.
+        endpoint: String,
+        /// The Software install's id.
+        install_id: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1751,6 +1759,26 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 .map_err(status)?
                 .into_inner();
             println!("{}", render_software_installs(&r.software_installs, json));
+        }
+        Cmd::Software {
+            command:
+                SoftwareCmd::Cancel {
+                    endpoint,
+                    install_id,
+                },
+        } => {
+            let mut api = Api::from_saved().await?;
+            let endpoint_id = endpoint_by_ref(&mut api, &endpoint).await?.id;
+            let r = api
+                .client
+                .cancel_software_install(api.req(CancelSoftwareInstallRequest {
+                    endpoint_id,
+                    id: install_id,
+                }))
+                .await
+                .map_err(status)?
+                .into_inner();
+            println!("{}", render_software_install(&r, json));
         }
         Cmd::Software {
             command: SoftwareCmd::Updates { endpoint },
@@ -3783,6 +3811,13 @@ mod tests {
         assert!(!ok(&["--environment", "prod", "--wait", "Git.Git"]));
         assert!(!ok(&["--environment", "prod", "--wait", "--all"]));
         assert!(!ok(&["--environment", "prod"]));
+        let cancel = |args: &[&str]| {
+            let mut v = vec!["valencermm", "software", "cancel"];
+            v.extend(args);
+            Cli::try_parse_from(v).is_ok()
+        };
+        assert!(cancel(&["web-01", "0198c6d4"]));
+        assert!(!cancel(&["web-01"]));
     }
 
     #[test]

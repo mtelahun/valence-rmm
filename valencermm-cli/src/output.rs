@@ -372,6 +372,7 @@ pub fn software_install_result_text(r: &SoftwareInstallResult) -> String {
         Ok(SoftwareInstallResultKind::Failed) => "failed",
         Ok(SoftwareInstallResultKind::TimedOut) => "timed out",
         Ok(SoftwareInstallResultKind::Removed) => "removed",
+        Ok(SoftwareInstallResultKind::Cancelled) => "cancelled",
         _ => "unknown",
     };
     let reboot = if r.reboot_required {
@@ -417,29 +418,41 @@ fn software_install_results(r: &SoftwareInstallRecord) -> String {
         .join("\n")
 }
 
+/// Who cancelled the install and when, if anyone did.
+fn software_install_cancel_text(r: &SoftwareInstallRecord) -> Option<String> {
+    let by = safe(r.cancelled_by.as_deref()?);
+    let at = time(r.cancelled_at.as_ref());
+    Some(if r.status == SoftwareInstallStatus::Running as i32 {
+        format!("cancel requested by {by} at {at}")
+    } else {
+        format!("cancelled by {by} at {at}")
+    })
+}
+
 pub fn render_software_install(r: &SoftwareInstallRecord, json: bool) -> String {
-    details(
-        &[
-            ("id", r.id.clone()),
-            ("endpoint", safe(&r.endpoint_hostname)),
-            ("operator", safe(&r.operator_username)),
-            ("status", software_install_status_text(r.status).into()),
-            ("created", time(r.created_at.as_ref())),
-            ("finished", time(r.finished_at.as_ref())),
-            ("applications", safe(&r.ids.join(", "))),
-            ("results", software_install_results(r)),
-            (
-                "reboot required",
-                if r.results.iter().any(|x| x.reboot_required) {
-                    "yes"
-                } else {
-                    "no"
-                }
-                .into(),
-            ),
-        ],
-        json,
-    )
+    let mut fields = vec![
+        ("id", r.id.clone()),
+        ("endpoint", safe(&r.endpoint_hostname)),
+        ("operator", safe(&r.operator_username)),
+        ("status", software_install_status_text(r.status).into()),
+        ("created", time(r.created_at.as_ref())),
+        ("finished", time(r.finished_at.as_ref())),
+        ("applications", safe(&r.ids.join(", "))),
+        ("results", software_install_results(r)),
+        (
+            "reboot required",
+            if r.results.iter().any(|x| x.reboot_required) {
+                "yes"
+            } else {
+                "no"
+            }
+            .into(),
+        ),
+    ];
+    if let Some(cancel) = software_install_cancel_text(r) {
+        fields.push(("cancel", cancel));
+    }
+    details(&fields, json)
 }
 
 /// One row per Endpoint: its outcome, and the install id when one started.
@@ -469,7 +482,10 @@ pub fn render_software_installs(rs: &[SoftwareInstallRecord], json: bool) -> Str
             r.id.clone(),
             time(r.created_at.as_ref()),
             safe(&r.operator_username),
-            software_install_status_text(r.status).into(),
+            match software_install_cancel_text(r) {
+                Some(cancel) => format!("{} ({cancel})", software_install_status_text(r.status)),
+                None => software_install_status_text(r.status).into(),
+            },
             safe(&software_install_results(r)).replace('\n', "; "),
         ]);
     }
@@ -845,7 +861,13 @@ mod tests {
             finished,
             &[K::Installed, K::Upgraded, K::AlreadyUpToDate]
         )));
-        for bad in [K::NotFound, K::Failed, K::TimedOut, K::Removed] {
+        for bad in [
+            K::NotFound,
+            K::Failed,
+            K::TimedOut,
+            K::Removed,
+            K::Cancelled,
+        ] {
             assert!(!software_install_succeeded(&record(
                 finished,
                 &[K::Installed, bad]
@@ -882,5 +904,20 @@ mod tests {
         let text = render_software_install(&record(finished, &[K::Installed, K::Failed]), false);
         assert!(text.contains("A.A: installed, reboot required"), "{text}");
         assert!(text.contains("A.A: failed (HRESULT 0x8A150014)"), "{text}");
+        let mut cancelled = record(S::Running, &[K::Installed, K::Cancelled]);
+        cancelled.cancelled_by = Some("ann".into());
+        cancelled.cancelled_at = Some(prost_types::Timestamp {
+            seconds: 1_700_000_000,
+            nanos: 0,
+        });
+        let text = render_software_install(&cancelled, false);
+        assert!(
+            text.contains("cancel requested by ann at 2023-11-14"),
+            "{text}"
+        );
+        assert!(text.contains("A.A: cancelled"), "{text}");
+        cancelled.status = finished as i32;
+        let text = render_software_install(&cancelled, false);
+        assert!(text.contains("cancelled by ann at 2023-11-14"), "{text}");
     }
 }
