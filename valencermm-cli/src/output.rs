@@ -1,8 +1,9 @@
 //! Tables for people, the same rows as JSON for scripts (`--json`).
 use serde_json::{Map, Value};
+use valencermm_proto::common::v1::SoftwareUpdatesState;
 use valencermm_proto::operator::v1::{
     Alert, Environment, InstalledSoftwareMatch, ListInstalledSoftwareResponse,
-    ListPendingUpdatesResponse, Notification, VersionCount,
+    ListPendingUpdatesResponse, ListSoftwareUpdatesResponse, Notification, VersionCount,
 };
 
 pub struct Table {
@@ -305,6 +306,46 @@ pub fn render_software_versions(versions: &[VersionCount], json: bool) -> String
     t.render(json)
 }
 
+/// The Software updates winget reported; a never-reported list or an Endpoint without winget
+/// says so.
+pub fn render_software_updates(r: &ListSoftwareUpdatesResponse, json: bool) -> String {
+    let mut t = Table::new(&["id", "name", "installed", "available"]);
+    for i in &r.items {
+        t.row(vec![
+            safe(&i.id),
+            safe(&i.name),
+            safe(&i.installed),
+            safe(&i.available),
+        ]);
+    }
+    let state = r.state();
+    if json {
+        let items: Value = serde_json::from_str(&t.render(true)).expect("rendered JSON parses");
+        let collected_at = r
+            .collected_at
+            .as_ref()
+            .map(|_| time(r.collected_at.as_ref()));
+        return serde_json::to_string_pretty(&serde_json::json!({
+            "state": state.as_str_name(),
+            "collected_at": collected_at,
+            "items": items,
+        }))
+        .expect("strings serialize");
+    }
+    match state {
+        SoftwareUpdatesState::Unspecified => {
+            "The Agent has never reported Software updates.".into()
+        }
+        SoftwareUpdatesState::NotAvailable => "winget is not available on this Endpoint.".into(),
+        SoftwareUpdatesState::Known if r.items.is_empty() => "No Software updates.".into(),
+        SoftwareUpdatesState::Known => format!(
+            "Software updates collected {}\n{}",
+            time(r.collected_at.as_ref()),
+            t.render(false)
+        ),
+    }
+}
+
 /// The installed software whose name contains `name` (any case); a never-reported list says so.
 pub fn render_software(
     r: &ListInstalledSoftwareResponse,
@@ -578,6 +619,36 @@ mod tests {
         assert_eq!(j[0]["package"], "openssl");
         assert_eq!(j[0]["version"], "3.0");
         assert_eq!(j[1]["endpoint_count"], "1");
+    }
+
+    #[test]
+    fn software_updates_table_and_messages() {
+        use valencermm_proto::common::v1::SoftwareUpdate;
+        let mut r = ListSoftwareUpdatesResponse {
+            state: SoftwareUpdatesState::Known as i32,
+            items: vec![SoftwareUpdate {
+                id: "WinFsp.WinFsp".into(),
+                name: "WinFsp 2025".into(),
+                installed: "2.1".into(),
+                available: "2.2".into(),
+                source: "winget".into(),
+            }],
+            collected_at: ts(1_767_225_600),
+        };
+        let t = render_software_updates(&r, false);
+        assert!(t.starts_with("Software updates collected 2026-01-01 00:00:00Z\nid"));
+        assert!(t.contains("WinFsp.WinFsp  WinFsp 2025  2.1        2.2"));
+        let j: Value = serde_json::from_str(&render_software_updates(&r, true)).unwrap();
+        assert_eq!(j["items"][0]["id"], "WinFsp.WinFsp");
+        r.items.clear();
+        assert_eq!(render_software_updates(&r, false), "No Software updates.");
+        r.state = SoftwareUpdatesState::NotAvailable as i32;
+        assert_eq!(
+            render_software_updates(&r, false),
+            "winget is not available on this Endpoint."
+        );
+        r.state = SoftwareUpdatesState::Unspecified as i32;
+        assert!(render_software_updates(&r, false).contains("never reported"));
     }
 
     #[test]

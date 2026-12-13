@@ -102,6 +102,32 @@ message SoftwareItem {
   optional string architecture = 4;
 }
 
+// The Software updates winget reports for an Endpoint's machine-wide applications. Sent apart
+// from Inventory, only when the state or list changed.
+message SoftwareUpdates {
+  SoftwareUpdatesState state = 1;
+  // Empty unless `state` is KNOWN.
+  repeated SoftwareUpdate items = 2;
+  google.protobuf.Timestamp collected_at = 3;
+}
+
+enum SoftwareUpdatesState {
+  SOFTWARE_UPDATES_STATE_UNSPECIFIED = 0;
+  // winget is not installed, or this OS has none.
+  SOFTWARE_UPDATES_STATE_NOT_AVAILABLE = 1;
+  SOFTWARE_UPDATES_STATE_KNOWN = 2;
+}
+
+// One application with a newer version in a package source.
+message SoftwareUpdate {
+  // The package id in the source, such as Microsoft.VisualStudio.2022.Community.
+  string id = 1;
+  string name = 2;
+  string installed = 3;
+  string available = 4;
+  string source = 5;
+}
+
 // One point-in-time Monitoring measurement from an Endpoint.
 message Sample {
   google.protobuf.Timestamp collected_at = 1;

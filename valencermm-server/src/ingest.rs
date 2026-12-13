@@ -7,6 +7,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 use valencermm_proto::common::v1::{
     InstalledSoftware, Inventory, PendingUpdates, Sample, ServiceState, ServiceStatus,
+    SoftwareUpdates, SoftwareUpdatesState,
 };
 use valencermm_proto::operator::v1::UpdateInstallRebootState;
 
@@ -152,6 +153,57 @@ pub async fn installed_software(
         .bind(endpoint_id)
         .execute(&mut *tx)
         .await?;
+    tx.commit().await
+}
+
+/// Replaces the Endpoint's Software updates with a known list, or clears them when winget is not
+/// available, and records the state and when the Agent collected it.
+pub async fn software_updates(
+    pool: &PgPool,
+    endpoint_id: Uuid,
+    list: &SoftwareUpdates,
+) -> sqlx::Result<()> {
+    let state = list.state();
+    if state == SoftwareUpdatesState::Unspecified {
+        return Ok(());
+    }
+    let items = if state == SoftwareUpdatesState::Known {
+        &list.items[..list.items.len().min(MAX_SOFTWARE_ITEMS)]
+    } else {
+        &[]
+    };
+    let ids: Vec<&str> = items.iter().map(|i| i.id.as_str()).collect();
+    let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
+    let installed: Vec<&str> = items.iter().map(|i| i.installed.as_str()).collect();
+    let available: Vec<&str> = items.iter().map(|i| i.available.as_str()).collect();
+    let sources: Vec<&str> = items.iter().map(|i| i.source.as_str()).collect();
+    let mut tx = pool.begin().await?;
+    sqlx::query("DELETE FROM software_updates WHERE endpoint_id = $1")
+        .bind(endpoint_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO software_updates (endpoint_id, winget_id, name, installed, available, source)
+         SELECT $1, * FROM UNNEST($2::text[], $3::text[], $4::text[], $5::text[], $6::text[])
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(endpoint_id)
+    .bind(&ids)
+    .bind(&names)
+    .bind(&installed)
+    .bind(&available)
+    .bind(&sources)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "UPDATE endpoints SET software_updates_state = $2, software_updates_collected_at = $3
+         WHERE id = $1",
+    )
+    .bind(endpoint_id)
+    .bind(state as i32)
+    .bind(agent_time(list.collected_at.as_ref()))
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await
 }
 
@@ -475,6 +527,82 @@ mod tests {
         );
         installed_software(&pool, ep, &software(&[])).await.unwrap();
         assert!(software_rows(&pool, ep).await.is_empty());
+    }
+
+    fn updates(state: SoftwareUpdatesState, ids: &[&str]) -> SoftwareUpdates {
+        SoftwareUpdates {
+            state: state as i32,
+            items: ids
+                .iter()
+                .map(|id| valencermm_proto::common::v1::SoftwareUpdate {
+                    id: id.to_string(),
+                    name: "App".into(),
+                    installed: "1".into(),
+                    available: "2".into(),
+                    source: "winget".into(),
+                })
+                .collect(),
+            collected_at: Some(prost_types::Timestamp {
+                seconds: 1_700_000_000,
+                nanos: 0,
+            }),
+        }
+    }
+
+    async fn update_rows(pool: &PgPool, ep: Uuid) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT winget_id FROM software_updates WHERE endpoint_id = $1 ORDER BY winget_id",
+        )
+        .bind(ep)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    async fn updates_state(pool: &PgPool, ep: Uuid) -> (Option<i32>, Option<DateTime<Utc>>) {
+        sqlx::query_as(
+            "SELECT software_updates_state, software_updates_collected_at FROM endpoints
+             WHERE id = $1",
+        )
+        .bind(ep)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    #[sqlx::test]
+    async fn software_updates_are_stored_replaced_and_cleared(pool: PgPool) {
+        let ep = endpoint(&pool).await;
+        assert_eq!(updates_state(&pool, ep).await, (None, None));
+        software_updates(
+            &pool,
+            ep,
+            &updates(SoftwareUpdatesState::Known, &["A.A", "B.B"]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(update_rows(&pool, ep).await, ["A.A", "B.B"]);
+        let (state, at) = updates_state(&pool, ep).await;
+        assert_eq!(state, Some(SoftwareUpdatesState::Known as i32));
+        assert_eq!(at.unwrap().timestamp(), 1_700_000_000);
+
+        software_updates(&pool, ep, &updates(SoftwareUpdatesState::Known, &["C.C"]))
+            .await
+            .unwrap();
+        assert_eq!(update_rows(&pool, ep).await, ["C.C"]);
+
+        software_updates(
+            &pool,
+            ep,
+            &updates(SoftwareUpdatesState::NotAvailable, &["D.D"]),
+        )
+        .await
+        .unwrap();
+        assert!(update_rows(&pool, ep).await.is_empty());
+        assert_eq!(
+            updates_state(&pool, ep).await.0,
+            Some(SoftwareUpdatesState::NotAvailable as i32)
+        );
     }
 
     #[sqlx::test]

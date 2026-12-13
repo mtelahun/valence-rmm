@@ -129,9 +129,11 @@ pub async fn session_once(
         interval_or(ack.sample_interval, 30),
         ack.watched_services,
     )));
+    let software_updates = telemetry::SoftwareUpdatesSent::default();
     let _inventory = AbortOnDrop(tokio::spawn(telemetry::send_inventory(
         tx.clone(),
         interval_or(ack.inventory_interval, 3600),
+        software_updates.clone(),
     )));
 
     let mut heartbeat = interval(heartbeat_every);
@@ -176,7 +178,11 @@ pub async fn session_once(
                         });
                     }
                     Some(server_message::Message::CheckUpdatesRequest(req)) => {
-                        tokio::spawn(telemetry::check_updates(tx.clone(), req.request_id));
+                        tokio::spawn(telemetry::check_updates(
+                            tx.clone(),
+                            req.request_id,
+                            software_updates.clone(),
+                        ));
                     }
                     // Runs apart from the Session; the outcome is recorded and resent.
                     Some(server_message::Message::UpdateInstall(req)) => {

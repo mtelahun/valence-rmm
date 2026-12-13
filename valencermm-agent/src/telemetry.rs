@@ -1,5 +1,6 @@
 //! Inventory and Samples: collected on timers and sent over the Session.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use sysinfo::{
@@ -11,7 +12,7 @@ use tokio::time::{interval, MissedTickBehavior};
 use valencermm_proto::agent::v1::{agent_message, AgentMessage, CheckUpdatesDone};
 use valencermm_proto::common::v1::{
     CpuInfo, DiskInfo, DiskSample, InterfaceSample, Inventory, NetworkInterface, OsInfo,
-    PendingUpdates, ProcessInfo, Sample, SoftwareItem,
+    PendingUpdates, ProcessInfo, Sample, SoftwareItem, SoftwareUpdates,
 };
 
 /// Measures Samples. Disk and network counters are "since last refresh", so rates are those
@@ -297,10 +298,56 @@ pub async fn send_samples(tx: mpsc::Sender<AgentMessage>, every: Duration, watch
     }
 }
 
+/// The Software updates last sent in this Session, shared by the timer and Check now, so that
+/// each sends only what changed. A winget that is not available is therefore sent once.
+#[derive(Clone, Default)]
+pub struct SoftwareUpdatesSent(Arc<tokio::sync::Mutex<Option<SoftwareUpdates>>>);
+
+impl SoftwareUpdatesSent {
+    /// Checks winget and sends the result if it changed. Does nothing off Windows. False once
+    /// the Session is closed.
+    async fn report(&self, tx: &mpsc::Sender<AgentMessage>) -> bool {
+        if !cfg!(windows) {
+            return true;
+        }
+        self.send(tx, crate::winget::check().await).await
+    }
+
+    /// Sends `checked` unless it equals (ignoring `collected_at`) what was sent last. A failed
+    /// check (None) sends nothing and keeps the last state.
+    async fn send(
+        &self,
+        tx: &mpsc::Sender<AgentMessage>,
+        checked: Option<SoftwareUpdates>,
+    ) -> bool {
+        let Some(updates) = checked else {
+            return true;
+        };
+        let strip = |u: &SoftwareUpdates| SoftwareUpdates {
+            collected_at: None,
+            ..u.clone()
+        };
+        let mut last = self.0.lock().await;
+        if last.as_ref().map(strip) == Some(strip(&updates)) {
+            return true;
+        }
+        let m = message(agent_message::Message::SoftwareUpdates(updates.clone()));
+        if tx.send(m).await.is_err() {
+            return false;
+        }
+        *last = Some(updates);
+        true
+    }
+}
+
 /// Sends the Inventory now, then every `every` if it changed (ignoring `collected_at`).
 /// The pending Updates and the installed software go in their own messages, also only when
-/// they changed; an unknown software list is not sent.
-pub async fn send_inventory(tx: mpsc::Sender<AgentMessage>, every: Duration) {
+/// they changed; an unknown software list is not sent. On Windows the Software updates too.
+pub async fn send_inventory(
+    tx: mpsc::Sender<AgentMessage>,
+    every: Duration,
+    updates: SoftwareUpdatesSent,
+) {
     let mut last: Option<Inventory> = None;
     let mut last_pending: Option<PendingUpdates> = None;
     let mut last_software: Option<Vec<SoftwareItem>> = None;
@@ -341,13 +388,20 @@ pub async fn send_inventory(tx: mpsc::Sender<AgentMessage>, every: Duration) {
             }
             last_software = Some(items);
         }
+        if !updates.report(&tx).await {
+            return; // Session closed.
+        }
     }
 }
 
 /// Check now: refreshes metadata, re-checks, and sends Inventory and PendingUpdates if the
-/// check worked, then Done. Sent in this order on one Session, so the Server has stored the
-/// list before it sees Done.
-pub async fn check_updates(tx: mpsc::Sender<AgentMessage>, request_id: String) {
+/// check worked, re-checks the Software updates, then sends Done. Sent in this order on one
+/// Session, so the Server has stored the list before it sees Done.
+pub async fn check_updates(
+    tx: mpsc::Sender<AgentMessage>,
+    request_id: String,
+    updates: SoftwareUpdatesSent,
+) {
     crate::updates::refresh().await;
     let ok = match inventory().await {
         Ok((inv, pending)) if pending.known => {
@@ -363,6 +417,7 @@ pub async fn check_updates(tx: mpsc::Sender<AgentMessage>, request_id: String) {
             false
         }
     };
+    updates.report(&tx).await;
     let done = CheckUpdatesDone { request_id, ok };
     let _ = tx
         .send(message(agent_message::Message::CheckUpdatesDone(done)))
@@ -390,6 +445,7 @@ fn message(m: agent_message::Message) -> AgentMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use valencermm_proto::common::v1::{SoftwareUpdate, SoftwareUpdatesState};
 
     #[test]
     fn sampler_measures_this_machine() {
@@ -420,6 +476,54 @@ mod tests {
         let cpu = inv.cpu.unwrap();
         assert!(cpu.thread_count >= 1);
         assert!(inv.memory_total_bytes > 0);
+    }
+
+    fn updates(state: SoftwareUpdatesState, ids: &[&str], secs: i64) -> SoftwareUpdates {
+        SoftwareUpdates {
+            state: state as i32,
+            items: ids
+                .iter()
+                .map(|id| SoftwareUpdate {
+                    id: id.to_string(),
+                    ..Default::default()
+                })
+                .collect(),
+            collected_at: Some(prost_types::Timestamp {
+                seconds: secs,
+                nanos: 0,
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn software_updates_are_sent_only_when_they_change() {
+        use SoftwareUpdatesState::{Known, NotAvailable};
+        let (tx, mut rx) = mpsc::channel(10);
+        let sent = SoftwareUpdatesSent::default();
+        let count = |rx: &mut mpsc::Receiver<AgentMessage>| {
+            std::iter::from_fn(|| rx.try_recv().ok()).count()
+        };
+
+        assert!(sent.send(&tx, Some(updates(Known, &["A"], 1))).await);
+        assert_eq!(count(&mut rx), 1);
+        // Unchanged apart from the time.
+        sent.send(&tx, Some(updates(Known, &["A"], 2))).await;
+        assert_eq!(count(&mut rx), 0);
+        // A failed check sends nothing and keeps the state: the same list is still unchanged.
+        sent.send(&tx, None).await;
+        sent.send(&tx, Some(updates(Known, &["A"], 3))).await;
+        assert_eq!(count(&mut rx), 0);
+        sent.send(&tx, Some(updates(Known, &["A", "B"], 4))).await;
+        assert_eq!(count(&mut rx), 1);
+
+        // Not available is sent once per Session.
+        let sent = SoftwareUpdatesSent::default();
+        sent.send(&tx, Some(updates(NotAvailable, &[], 5))).await;
+        sent.send(&tx, Some(updates(NotAvailable, &[], 6))).await;
+        assert_eq!(count(&mut rx), 1);
+
+        drop(rx);
+        assert!(!sent.send(&tx, Some(updates(Known, &["A"], 7))).await);
     }
 
     #[test]

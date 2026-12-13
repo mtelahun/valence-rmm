@@ -12,7 +12,7 @@ use tonic::{Request, Response, Status};
 use uuid::Uuid;
 use valencermm_proto::common::v1::{
     CommandResult, DiskSample, InterfaceSample, Interpreter, Inventory, RebootPolicy, Sample,
-    ServiceState, SoftwareItem, UpdateResult, UpdateSelection, UpdateStatus,
+    ServiceState, SoftwareItem, SoftwareUpdate, UpdateResult, UpdateSelection, UpdateStatus,
 };
 use valencermm_proto::operator::v1::operator_service_server::OperatorService;
 use valencermm_proto::operator::v1::*;
@@ -1525,6 +1525,46 @@ impl OperatorService for OperatorApi {
                     },
                 )
                 .collect(),
+        }))
+    }
+
+    async fn list_software_updates(
+        &self,
+        req: Request<ListSoftwareUpdatesRequest>,
+    ) -> Result<Response<ListSoftwareUpdatesResponse>, Status> {
+        let operator = authenticate(&self.pool, &req).await?;
+        let id = parse_id(&req.into_inner().endpoint_id, "endpoint_id")?;
+        self.require_endpoint(&operator, id).await?;
+        let (state, collected_at): (Option<i32>, Option<DateTime<Utc>>) = sqlx::query_as(
+            "SELECT software_updates_state, software_updates_collected_at FROM endpoints
+             WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(internal)?
+        .ok_or_else(no_endpoint)?;
+        let rows: Vec<(String, String, String, String, String)> = sqlx::query_as(
+            "SELECT winget_id, name, installed, available, source FROM software_updates
+             WHERE endpoint_id = $1 ORDER BY lower(name), winget_id",
+        )
+        .bind(id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(internal)?;
+        Ok(Response::new(ListSoftwareUpdatesResponse {
+            state: state.unwrap_or_default(),
+            items: rows
+                .into_iter()
+                .map(|(id, name, installed, available, source)| SoftwareUpdate {
+                    id,
+                    name,
+                    installed,
+                    available,
+                    source,
+                })
+                .collect(),
+            collected_at: collected_at.map(ts),
         }))
     }
 
@@ -4097,6 +4137,7 @@ mod tests {
     use argon2::password_hash::{phc::PasswordHash, PasswordVerifier};
     use argon2::Argon2;
     use tonic::transport::{Certificate, Channel, ClientTlsConfig};
+    use valencermm_proto::common::v1::SoftwareUpdatesState;
     use valencermm_proto::operator::v1::operator_service_client::OperatorServiceClient;
 
     #[test]
@@ -5833,6 +5874,90 @@ mod tests {
             code(
                 client
                     .list_pending_updates(ask(Uuid::now_v7(), &admin))
+                    .await
+            ),
+            tonic::Code::NotFound
+        );
+    }
+
+    #[sqlx::test]
+    async fn list_software_updates_returns_the_list_and_is_access_controlled(pool: PgPool) {
+        let (mut client, pool) = start(pool).await;
+        let admin = login(&mut client, "admin", PASSWORD).await.unwrap();
+        add_user(&mut client, &admin, "eve").await;
+        let eve = login(&mut client, "eve", PASSWORD).await.unwrap();
+        let (env, ep) = (Uuid::now_v7(), Uuid::now_v7());
+        sqlx::query("INSERT INTO environments (id, name) VALUES ($1, 'lab')")
+            .bind(env)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO endpoints (id, environment_id, hostname) VALUES ($1, $2, 'h')")
+            .bind(ep)
+            .bind(env)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let ask = |id: Uuid, t: &str| {
+            authed(
+                ListSoftwareUpdatesRequest {
+                    endpoint_id: id.to_string(),
+                },
+                t,
+            )
+        };
+
+        let r = client
+            .list_software_updates(ask(ep, &admin))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            r.state,
+            SoftwareUpdatesState::Unspecified as i32,
+            "never reported"
+        );
+        assert!(r.collected_at.is_none());
+
+        crate::ingest::software_updates(
+            &pool,
+            ep,
+            &valencermm_proto::common::v1::SoftwareUpdates {
+                state: SoftwareUpdatesState::Known as i32,
+                items: ["zip.Zip", "Bash.Bash"]
+                    .into_iter()
+                    .map(|id| SoftwareUpdate {
+                        id: id.into(),
+                        name: id.into(),
+                        installed: "1".into(),
+                        available: "2".into(),
+                        source: "winget".into(),
+                    })
+                    .collect(),
+                collected_at: None,
+            },
+        )
+        .await
+        .unwrap();
+        let r = client
+            .list_software_updates(ask(ep, &admin))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(r.state, SoftwareUpdatesState::Known as i32);
+        assert!(r.collected_at.is_some());
+        let ids: Vec<_> = r.items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, ["Bash.Bash", "zip.Zip"]);
+        assert_eq!(r.items[0].available, "2");
+
+        assert_eq!(
+            code(client.list_software_updates(ask(ep, &eve)).await),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            code(
+                client
+                    .list_software_updates(ask(Uuid::now_v7(), &admin))
                     .await
             ),
             tonic::Code::NotFound

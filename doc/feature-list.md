@@ -32,6 +32,7 @@ Get information about the Endpoint:
 ## Installed Software
 - the last software list an Agent reported - name, version, publisher, architecture; `valencermm endpoint software <endpoint> [--name <text>]`
 - search across Endpoints - which Endpoints have a package whose name contains some text (any case; `%`, `_` and `\` match literally), optionally at one exact version or in one Environment; Administrators search every Environment, other Operators only their own, and an Environment they cannot reach is reported as not found; results are paged and ordered by name, version and Endpoint; `valencermm software search <name> [--version <v>] [--environment <env>]`; grouping by package and version (the web page's "Group by version" checkbox, or `valencermm software search <name> --by-version`, not combinable with `--version`) lists each package name and version with the number of distinct Endpoints that have that package at it, and clicking a row in the page shows its rows (searching that package name as a substring at that version)
+- Software updates (Windows) - the machine-wide applications winget can upgrade, from the winget source: id, name, installed and available version; the Agent checks hourly and on Check now, and sends the list only when it changes; shown on the Software tab above the installed software, `valencermm software updates <endpoint>`; read-only
 
 ## Monitoring
 real-time monitoring:

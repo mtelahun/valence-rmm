@@ -15,6 +15,8 @@ valencermm updates list web-01      # security Updates first
 valencermm updates check web-01     # refresh package metadata and re-check now (Online only)
 ```
 
+On Windows, Check now also re-checks the Software updates ([Software](software.md)).
+
 ## Install Updates on one Endpoint
 
 **Web UI:** on the **Updates** tab, click **Install**, choose **All pending Updates** or **Security Updates only**, and a reboot choice:
