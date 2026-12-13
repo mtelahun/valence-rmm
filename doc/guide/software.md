@@ -46,7 +46,7 @@ valencermm software install web-01 Git.Git --wait
 valencermm software installs web-01                # the history, newest first
 ```
 
-An id is 1 to 128 letters, digits, `.`, `_`, `+` or `-`; a request has at most 50 ids, and repeated ids count once. Give ids or `--all`, not both. `--all` installs exactly what the Software updates list shows at that moment.
+An id is 1 to 128 letters, digits, `.`, `_`, `+` or `-`, and does not start with `-`; a request has at most 50 ids, and repeated ids count once. Give ids or `--all`, not both. `--all` installs exactly what the Software updates list shows at that moment.
 
 The Agent runs the applications one at a time, in order, as SYSTEM, and gives each 30 minutes before it stops it. Each application ends in one of these results:
 

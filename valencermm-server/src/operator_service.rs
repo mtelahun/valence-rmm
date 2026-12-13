@@ -5576,7 +5576,16 @@ mod tests {
         };
 
         let mut bad: Vec<Vec<String>> = vec![vec![], vec![String::new()], vec!["a".repeat(129)]];
-        for id in ["a b", "a;b", "a&b", "a\"b", "a'b", "a\nb"] {
+        for id in [
+            "-a",
+            "--override",
+            "a b",
+            "a;b",
+            "a&b",
+            "a\"b",
+            "a'b",
+            "a\nb",
+        ] {
             bad.push(vec![id.into()]);
         }
         bad.push((0..51).map(|i| format!("App.N{i}")).collect());

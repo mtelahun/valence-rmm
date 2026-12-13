@@ -38,9 +38,11 @@ const REBOOT_REQUIRED: i32 = 0x8A15_0109_u32 as i32;
 const UPDATE_NOT_APPLICABLE: i32 = 0x8A15_002B_u32 as i32;
 const NO_APPLICATIONS_FOUND: i32 = 0x8A15_0014_u32 as i32;
 
-/// Whether `id` is a winget id that is safe to put on a command line. The Server checks the same.
+/// Whether `id` is a winget id that is safe to put on a command line (never led by `-`, which
+/// winget could read as an option). The Server checks the same.
 pub fn valid_id(id: &str) -> bool {
-    (1..=128).contains(&id.len())
+    !id.starts_with('-')
+        && (1..=128).contains(&id.len())
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
@@ -170,7 +172,7 @@ fn write_outcome(dir: &Path, outcome: &SoftwareInstallOutcome) -> std::io::Resul
     std::fs::write(&tmp, outcome.encode_to_vec())?;
     let target = dir.join("outcome.bin");
     if target.exists() {
-        return Ok(());
+        return std::fs::remove_file(tmp);
     }
     std::fs::rename(tmp, target)
 }

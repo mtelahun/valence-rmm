@@ -38,9 +38,11 @@ pub struct NewSoftwareInstall {
     pub all: bool,
 }
 
-/// Whether `id` is a winget id that is safe to put on a command line.
+/// Whether `id` is a winget id that is safe to put on a command line (never led by `-`, which
+/// winget could read as an option).
 pub fn valid_id(id: &str) -> bool {
-    (1..=MAX_ID_LEN).contains(&id.len())
+    !id.starts_with('-')
+        && (1..=MAX_ID_LEN).contains(&id.len())
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
