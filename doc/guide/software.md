@@ -87,6 +87,10 @@ Without `--wait` the command prints the request and exits 0 if the Server accept
 
 The Server refuses, and the command exits non-zero, when the Endpoint is **skipped (offline)**, **not available** (not Windows, or no winget), **rejected (busy)** (a Software install or an Update Install is running there), or, with `--all`, there is **nothing to install**. A refusal starts nothing and is shown in the history. Every accepted request is in the Audit log.
 
+### Held applications
+
+A winget Hold (`valencermm updates hold add --winget-id <id> ...`, see [Hold packages back](patching.md#hold-packages-back)) keeps one application out of installs and upgrades on an Endpoint or a whole Environment. The Server checks the Holds when it accepts the request, by hand, with **Upgrade all** or across an Environment: a held id is not sent to the Endpoint and its result is **held**, which is not a failure. **Upgrade all** simply skips held applications. When every id is held, the request is Finished at once and nothing runs. With `--wait`, the command exits 0 when every result is a success or held. A Hold added after a request was accepted does not stop it, and Holds do not stop an uninstall.
+
 ## Uninstall applications
 
 You can uninstall winget applications from one Windows Endpoint, one at a time, by exact winget id. It needs the same role as an install, and the Endpoint must be Online with an Agent recent enough to uninstall (protocol version 6). The Server must be upgraded before the CLI is used to uninstall: an older Server would install the ids, and the CLI then stops with an error.

@@ -417,6 +417,7 @@ pub fn software_install_result_text(r: &SoftwareInstallResult) -> String {
         Ok(SoftwareInstallResultKind::Cancelled) => "cancelled",
         Ok(SoftwareInstallResultKind::Uninstalled) => "uninstalled",
         Ok(SoftwareInstallResultKind::NotInstalled) => "not installed",
+        Ok(SoftwareInstallResultKind::Held) => "held",
         _ => "unknown",
     };
     let reboot = if r.reboot_required {
@@ -446,7 +447,7 @@ pub fn not_an_uninstall(r: &SoftwareInstallRecord) -> bool {
 }
 
 /// The `--wait` exit decision: finished, and every application installed, upgraded, already up
-/// to date, uninstalled or not installed.
+/// to date, uninstalled, not installed or held.
 pub fn software_install_succeeded(r: &SoftwareInstallRecord) -> bool {
     r.status == SoftwareInstallStatus::Finished as i32
         && !r.results.is_empty()
@@ -457,7 +458,8 @@ pub fn software_install_succeeded(r: &SoftwareInstallRecord) -> bool {
                     | SoftwareInstallResultKind::Upgraded
                     | SoftwareInstallResultKind::AlreadyUpToDate
                     | SoftwareInstallResultKind::Uninstalled
-                    | SoftwareInstallResultKind::NotInstalled)
+                    | SoftwareInstallResultKind::NotInstalled
+                    | SoftwareInstallResultKind::Held)
             )
         })
 }
@@ -964,6 +966,15 @@ mod tests {
                 &[K::Uninstalled, K::NotInstalled, bad]
             )));
         }
+        // Held is not a failure, also when nothing else ran.
+        assert!(software_install_succeeded(&record(finished, &[K::Held])));
+        assert!(software_install_succeeded(&record(
+            finished,
+            &[K::Installed, K::Held]
+        )));
+        assert!(
+            software_install_result_text(&record(finished, &[K::Held]).results[0]).contains("held")
+        );
         let mut uninstall = record(finished, &[K::NotInstalled]);
         uninstall.action = SoftwareInstallAction::Uninstall as i32;
         let table =

@@ -12,12 +12,13 @@ use valencermm_proto::agent::v1::{
 };
 use valencermm_proto::common::v1::{
     Inventory, SoftwareInstallAction, SoftwareInstallOutcome, SoftwareInstallRequest,
-    SoftwareUpdatesState,
+    SoftwareInstallResultKind, SoftwareUpdatesState,
 };
 use valencermm_proto::operator::v1::{SoftwareInstallRecord, SoftwareInstallStatus};
 
 use crate::audit;
-use crate::operator_service::ts;
+use crate::holds::matching_winget_hold;
+use crate::operator_service::{holds_for, ts};
 use crate::sessions::Sessions;
 use crate::update_installs::busy_with_update_install;
 
@@ -86,7 +87,8 @@ pub(crate) fn checked_ids(ids: Vec<String>) -> Result<Vec<String>, RequestError>
 
 /// Records the Software install and sends it to the Endpoint's live Session. Never queued: a
 /// refusal (Offline, not available, busy, nothing to install) is stored as a record in that
-/// status, sent nowhere and not audited. An uninstall also needs a Session at protocol version 6
+/// status, sent nowhere and not audited. An install skips the ids a winget Hold holds, read now:
+/// they are stored as held and not sent, and when all are held the record is Finished at once. An uninstall also needs a Session at protocol version 6
 /// or later (not available otherwise) and exact ids. Returns the record's id.
 pub async fn request(
     pool: &PgPool,
@@ -123,7 +125,7 @@ pub async fn request(
     let id = Uuid::now_v7();
     let (n, h, e) = (&new, &hostname, &explicit);
     let refuse = |status| async move {
-        insert(pool, id, n, h, e, status, None).await?;
+        insert(pool, id, n, h, e, &[], status, None).await?;
         Ok::<_, RequestError>(id)
     };
 
@@ -156,6 +158,23 @@ pub async fn request(
         explicit.clone()
     };
 
+    let held: Vec<String> = if uninstall {
+        Vec::new()
+    } else {
+        let holds = holds_for(pool, environment_id, Some(new.endpoint_id), false).await?;
+        let now = Utc::now();
+        ids.iter()
+            .filter(|i| matching_winget_hold(&holds, i, now).is_some())
+            .cloned()
+            .collect()
+    };
+    let sent: Vec<String> = ids.iter().filter(|i| !held.contains(i)).cloned().collect();
+    let status = if sent.is_empty() {
+        SoftwareInstallStatus::Finished
+    } else {
+        SoftwareInstallStatus::Running
+    };
+
     // The partial unique index decides "busy" between two Software installs, so two concurrent
     // requests cannot both pass. Stored before sending so a fast outcome always finds its row.
     match insert(
@@ -164,7 +183,8 @@ pub async fn request(
         &new,
         &hostname,
         &ids,
-        SoftwareInstallStatus::Running,
+        &held,
+        status,
         Some(environment_id),
     )
     .await
@@ -176,11 +196,14 @@ pub async fn request(
         Err(e) => return Err(e.into()),
     }
 
+    if sent.is_empty() {
+        return Ok(id);
+    }
     let message = ServerMessage {
         message: Some(server_message::Message::SoftwareInstall(
             SoftwareInstallRequest {
                 id: id.to_string(),
-                ids,
+                ids: sent,
                 action: new.action as i32,
             },
         )),
@@ -199,20 +222,29 @@ pub async fn request(
 
 /// Stores the record; with an `environment_id` (an accepted request) also its audit entry, in
 /// one transaction.
+#[allow(clippy::too_many_arguments)]
 async fn insert(
     pool: &PgPool,
     id: Uuid,
     new: &NewSoftwareInstall,
     hostname: &str,
     ids: &[String],
+    held: &[String],
     status: SoftwareInstallStatus,
     environment_id: Option<Uuid>,
 ) -> sqlx::Result<()> {
+    // Everything held: nothing runs, so the record is done now.
+    let finished = status == SoftwareInstallStatus::Finished;
+    let results = if finished {
+        merge_results(ids, held, Vec::new())
+    } else {
+        Vec::new()
+    };
     let mut tx = pool.begin().await?;
     sqlx::query(
         "INSERT INTO software_installs (id, endpoint_id, endpoint_hostname, operator_username,
-                                        status, ids, action)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+                                        status, ids, action, held_ids, results, finished_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, CASE WHEN $10 THEN now() END)",
     )
     .bind(id)
     .bind(new.endpoint_id)
@@ -221,6 +253,9 @@ async fn insert(
     .bind(status as i16)
     .bind(ids)
     .bind(new.action as i16)
+    .bind(held)
+    .bind(serde_json::Value::Array(results))
+    .bind(finished)
     .execute(&mut *tx)
     .await?;
     if environment_id.is_some() {
@@ -235,6 +270,7 @@ async fn insert(
                 detail: json!({
                     "software_install_id": id.to_string(),
                     "ids": ids,
+                    "held_ids": held,
                     "action": if new.action == SoftwareInstallAction::Uninstall {
                         "uninstall"
                     } else {
@@ -334,6 +370,31 @@ pub async fn cancel(
     Ok(())
 }
 
+/// One result per requested id, in order: HELD for a held id, else the next Agent result.
+/// Results beyond the Agent-run ids are kept at the end.
+fn merge_results(
+    ids: &[String],
+    held: &[String],
+    agent: Vec<serde_json::Value>,
+) -> Vec<serde_json::Value> {
+    let mut agent = agent.into_iter();
+    let mut merged: Vec<_> = ids
+        .iter()
+        .filter_map(|i| {
+            if held.contains(i) {
+                Some(
+                    json!({"winget_id": i, "kind": SoftwareInstallResultKind::Held as i32,
+                            "hresult": null, "reboot_required": false}),
+                )
+            } else {
+                agent.next()
+            }
+        })
+        .collect();
+    merged.extend(agent);
+    merged
+}
+
 /// Whether a Software install is unfinished on the Endpoint.
 pub async fn running(pool: &PgPool, endpoint_id: Uuid) -> sqlx::Result<bool> {
     sqlx::query_scalar(
@@ -364,6 +425,17 @@ pub async fn record_outcome(
                    "reboot_required": r.reboot_required})
         })
         .collect();
+    let Some((ids, held)): Option<(Vec<String>, Vec<String>)> = sqlx::query_as(
+        "SELECT ids, held_ids FROM software_installs WHERE id = $1 AND endpoint_id = $2",
+    )
+    .bind(id)
+    .bind(endpoint_id)
+    .fetch_optional(pool)
+    .await?
+    else {
+        return Ok(());
+    };
+    let results = merge_results(&ids, &held, results);
     let stored = sqlx::query(
         "UPDATE software_installs SET status = $3, results = $4, finished_at = $5
          WHERE id = $1 AND endpoint_id = $2 AND status = $6",

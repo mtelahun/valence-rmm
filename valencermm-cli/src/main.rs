@@ -981,10 +981,13 @@ enum HoldCmd {
         #[arg(long)]
         environment: Option<String>,
         /// A glob (`*`, `?`) for apt and dnf, a KB number for windows.
-        #[arg(long = "match")]
-        pattern: String,
-        #[arg(long)]
-        os: HoldOsArg,
+        #[arg(long = "match", requires = "os", conflicts_with = "winget_id")]
+        pattern: Option<String>,
+        #[arg(long, requires = "pattern", conflicts_with = "winget_id")]
+        os: Option<HoldOsArg>,
+        /// Hold one winget id exactly (any case), instead of --os and --match.
+        #[arg(long, required_unless_present_all = ["os", "pattern"])]
+        winget_id: Option<String>,
         /// Why, on one line.
         #[arg(long)]
         note: String,
@@ -2649,9 +2652,23 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                             environment,
                             pattern,
                             os,
+                            winget_id,
                             note,
                             until,
                         } => {
+                            // clap guarantees a winget id, or an os with a match.
+                            let (os, pattern) = match (winget_id, os, pattern) {
+                                (Some(id), ..) => (HoldOs::Winget, id),
+                                (None, Some(os), Some(p)) => (
+                                    match os {
+                                        HoldOsArg::Apt => HoldOs::Apt,
+                                        HoldOsArg::Dnf => HoldOs::Dnf,
+                                        HoldOsArg::Windows => HoldOs::Windows,
+                                    },
+                                    p,
+                                ),
+                                _ => unreachable!(),
+                            };
                             let expires_at = until.as_deref().map(parse_until).transpose()?;
                             let endpoint_id = match endpoint {
                                 Some(e) => Some(endpoint_by_ref(&mut api, &e).await?.id),
@@ -2664,11 +2681,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                             let req = api.req(CreateHoldRequest {
                                 environment_id: environment,
                                 endpoint_id,
-                                os: match os {
-                                    HoldOsArg::Apt => HoldOs::Apt,
-                                    HoldOsArg::Dnf => HoldOs::Dnf,
-                                    HoldOsArg::Windows => HoldOs::Windows,
-                                } as i32,
+                                os: os as i32,
                                 r#match: pattern,
                                 note,
                                 expires_at: expires_at.map(|t| prost_types::Timestamp {
@@ -3972,6 +3985,31 @@ mod tests {
             let got = value(&get(Some(sp.clone())), "last scheduled result").unwrap();
             assert!(got.starts_with(want), "{got}");
         }
+    }
+
+    #[test]
+    fn hold_add_takes_a_winget_id_or_an_os_and_match() {
+        let ok = |args: &[&str]| {
+            let mut v = vec![
+                "valencermm",
+                "updates",
+                "hold",
+                "add",
+                "--environment",
+                "prod",
+                "--note",
+                "n",
+            ];
+            v.extend(args);
+            Cli::try_parse_from(v).is_ok()
+        };
+        assert!(ok(&["--winget-id", "Foo.Bar"]));
+        assert!(ok(&["--os", "apt", "--match", "curl*"]));
+        assert!(!ok(&[]));
+        assert!(!ok(&["--os", "apt"]));
+        assert!(!ok(&["--match", "curl*"]));
+        assert!(!ok(&["--winget-id", "Foo.Bar", "--os", "apt"]));
+        assert!(!ok(&["--winget-id", "Foo.Bar", "--match", "x"]));
     }
 
     #[test]

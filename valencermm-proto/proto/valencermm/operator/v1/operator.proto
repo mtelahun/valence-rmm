@@ -1194,6 +1194,7 @@ enum HoldOs {
   HOLD_OS_APT = 1;
   HOLD_OS_DNF = 2;
   HOLD_OS_WINDOWS = 3;
+  HOLD_OS_WINGET = 4;
 }
 
 message Hold {
@@ -1202,7 +1203,7 @@ message Hold {
   // Unset for a Hold on the whole Environment.
   optional string endpoint_id = 3;
   HoldOs os = 4;
-  // A glob (apt, dnf) or a KB number (windows).
+  // A glob (apt, dnf), a KB number (windows) or one exact winget id (winget).
   string match = 5;
   string note = 6;
   optional google.protobuf.Timestamp expires_at = 7;

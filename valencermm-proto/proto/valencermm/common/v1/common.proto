@@ -305,6 +305,9 @@ enum SoftwareInstallResultKind {
   SOFTWARE_INSTALL_RESULT_KIND_UNINSTALLED = 9;
   // Uninstalls only: the application was not installed. Not a failure.
   SOFTWARE_INSTALL_RESULT_KIND_NOT_INSTALLED = 10;
+  // Set by the Server, never the Agent: a winget Hold kept the application out of the request.
+  // Not a failure.
+  SOFTWARE_INSTALL_RESULT_KIND_HELD = 11;
 }
 
 message SoftwareInstallResult {
