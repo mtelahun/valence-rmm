@@ -8,7 +8,7 @@ The software list the Agent last reported: name, version, publisher, architectur
 
 **Web UI:** the Endpoint's **Software** tab, under **Installed software**, filtered by name or publisher. To search across Endpoints, go to **Software** in the top bar: type part of a package name, optionally pick an Environment, and tick **Group by version** to count Endpoints per version.
 
-**CLI:** (to install on every Endpoint of an Environment, see [Install across an Environment](#install-across-an-environment))
+**CLI:**
 
 ```sh
 valencermm endpoint software web-01 --name openssl
@@ -37,7 +37,7 @@ It prints the winget id, name, installed and available version. If winget is not
 
 ## Install or upgrade software
 
-On a Windows Endpoint you can install winget applications, or upgrade the ones already installed, by winget id (the id in the Software updates list, such as `Git.Git`). The Endpoint must be Online and have winget.
+On a Windows Endpoint you can install winget applications, or upgrade the ones already installed, by winget id (the id in the Software updates list, such as `Git.Git`). The Endpoint must be Online and have winget. To install on every Endpoint of an Environment, see [Install across an Environment](#install-across-an-environment).
 
 **Web UI:** on the Endpoint's **Software** tab, when the Software updates list is known, tick the rows you want and click **Install selected**, or click **Upgrade all** for every row. To install an application that is not in the list, type its winget id into **Install application** (several ids separated by spaces or commas) and click **Install**. The Server's message appears under the field if an id is refused. The **Software installs** list below **Installed software** shows each request, newest first: who asked, when, its state (Running, Finished, or a refusal) and the result for each application, with a **Reboot required** badge where winget asked for a restart. It refreshes every 5 seconds while a request is running. Next to a **removed** result, **Install again** requests that application again.
 
