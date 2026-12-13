@@ -824,6 +824,7 @@ function SoftwareUpdates({ id, result, idle, reload, installed, failed }: { id: 
   const [selected, setSelected] = useState<string[]>([]);
   const [apps, setApps] = useState("");
   const [removals, setRemovals] = useState("");
+  const [removing, setRemoving] = useState(false);
   const [busy, setBusy] = useState(false);
   const [checking, setChecking] = useState(false);
   const [checked, setChecked] = useState("");
@@ -874,7 +875,8 @@ function SoftwareUpdates({ id, result, idle, reload, installed, failed }: { id: 
   function submitRemovals(e: Event) {
     e.preventDefault();
     if (!confirm(`Uninstall ${removalIds.join(", ")} on this Endpoint?`)) return;
-    void request({ ids: removalIds, action: SoftwareInstallAction.UNINSTALL }, () => setRemovals(""));
+    setRemoving(true);
+    void request({ ids: removalIds, action: SoftwareInstallAction.UNINSTALL }, () => setRemovals("")).finally(() => setRemoving(false));
   }
 
   const appIds = apps.split(/[\s,]+/).filter(Boolean);
@@ -896,7 +898,7 @@ function SoftwareUpdates({ id, result, idle, reload, installed, failed }: { id: 
           </p>
           <div class="toolbar" style="justify-content: flex-start">
             <button onClick={() => void request({ ids: selected })} disabled={busy || selected.length === 0}>
-              {busy ? "Installing…" : "Install selected"}
+              {busy && !removing ? "Installing…" : "Install selected"}
             </button>
             <button onClick={() => void request({ all: true })} disabled={busy}>
               Upgrade all
@@ -944,7 +946,7 @@ function SoftwareUpdates({ id, result, idle, reload, installed, failed }: { id: 
             Install application{" "}
             <input value={apps} placeholder="winget ids, separated by spaces or commas" onInput={(e) => setApps(e.currentTarget.value)} />
           </label>
-          <button type="submit" disabled={busy || appIds.length === 0}>{busy ? "Installing…" : "Install"}</button>
+          <button type="submit" disabled={busy || appIds.length === 0}>{busy && !removing ? "Installing…" : "Install"}</button>
         </form>
       )}
       {known && (
@@ -953,7 +955,7 @@ function SoftwareUpdates({ id, result, idle, reload, installed, failed }: { id: 
             Uninstall application{" "}
             <input value={removals} placeholder="winget ids, separated by spaces or commas" onInput={(e) => setRemovals(e.currentTarget.value)} />
           </label>
-          <button type="submit" disabled={busy || removalIds.length === 0}>{busy ? "Uninstalling…" : "Uninstall"}</button>
+          <button type="submit" disabled={busy || removalIds.length === 0}>{busy && removing ? "Uninstalling…" : "Uninstall"}</button>
         </form>
       )}
       {known && checked && <p class="muted">{checked}</p>}
