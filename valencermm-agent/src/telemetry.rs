@@ -395,8 +395,8 @@ pub async fn send_inventory(
 }
 
 /// Check now: refreshes metadata, re-checks, and sends Inventory and PendingUpdates if the
-/// check worked, re-checks the Software updates, then sends Done. Sent in this order on one Session, so the Server has stored the
-/// list before it sees Done.
+/// check worked, re-checks the Software updates, then sends Done. Sent in this order on one
+/// Session, so the Server has stored the list before it sees Done.
 pub async fn check_updates(
     tx: mpsc::Sender<AgentMessage>,
     request_id: String,

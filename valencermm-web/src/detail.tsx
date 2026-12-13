@@ -837,11 +837,11 @@ function SoftwareUpdates({ id, failed }: { id: string; failed: (e: unknown) => v
     <>
       <h3>Software updates</h3>
       {result.state === SoftwareUpdatesState.NOT_AVAILABLE && <p class="muted">winget not available on this Endpoint</p>}
-      {result.state === SoftwareUpdatesState.KNOWN && result.items.length === 0 && <p class="muted">No Software updates, as of {when(result.collectedAt)}.</p>}
+      {result.state === SoftwareUpdatesState.KNOWN && result.items.length === 0 && <p class="muted">No Software updates, as reported {ago(result.collectedAt!)}.</p>}
       {result.state === SoftwareUpdatesState.KNOWN && result.items.length > 0 && (
         <>
           <p class="muted">
-            {result.items.length} available, as of {when(result.collectedAt)}
+            {result.items.length} available, as reported {ago(result.collectedAt!)}
           </p>
           <div class="scroll">
             <table>
