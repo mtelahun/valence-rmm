@@ -1,7 +1,7 @@
 import { Fragment } from "preact";
 import { useEffect, useState } from "preact/hooks";
 import { timestampDate, timestampFromDate, type Timestamp } from "@bufbuild/protobuf/wkt";
-import { Interpreter, RebootPolicy, RebootRequired, ServiceStatus, SoftwareInstallResultKind, SoftwareUpdatesState, UpdateResultStatus, UpdateSelection, type ProcessInfo, type Sample, type SoftwareInstallResult, type SoftwareItem } from "./gen/valencermm/common/v1/common_pb";
+import { Interpreter, RebootPolicy, RebootRequired, ServiceStatus, SoftwareInstallAction, SoftwareInstallResultKind, SoftwareUpdatesState, UpdateResultStatus, UpdateSelection, type ProcessInfo, type Sample, type SoftwareInstallResult, type SoftwareItem } from "./gen/valencermm/common/v1/common_pb";
 import { AgentUpdateStatus, BehindReason, CommandStatus, ComplianceState, ScheduledRunState, SoftwareInstallStatus, UpdateInstallRebootState, UpdateInstallStatus, type AgentRelease, type CommandRecord, type Endpoint, type Environment, type ScheduledWindow, type ListPendingUpdatesResponse, type ListSoftwareUpdatesResponse, type SoftwareInstallRecord, type UpdateInstallRecord } from "./gen/valencermm/operator/v1/operator_pb";
 import { all, api, COMPLIANCE_LABELS, message, needsLogin, PERCENT_ERROR, SCHEDULED_RUN_LABELS, THRESHOLD_ERROR, thresholdMinutes, thresholdPercent, when } from "./api";
 
@@ -823,12 +823,14 @@ function Inventory({ endpoint }: { endpoint: Endpoint }) {
 function SoftwareUpdates({ id, result, idle, reload, installed, failed }: { id: string; result: ListSoftwareUpdatesResponse | undefined; idle: boolean; reload: () => void; installed: () => void; failed: (e: unknown) => void }) {
   const [selected, setSelected] = useState<string[]>([]);
   const [apps, setApps] = useState("");
+  const [removals, setRemovals] = useState("");
+  const [removing, setRemoving] = useState(false);
   const [busy, setBusy] = useState(false);
   const [checking, setChecking] = useState(false);
   const [checked, setChecked] = useState("");
   const [error, setError] = useState("");
 
-  async function request(req: { ids?: string[]; all?: boolean }, done?: () => void) {
+  async function request(req: { ids?: string[]; all?: boolean; action?: SoftwareInstallAction }, done?: () => void) {
     setBusy(true);
     setError("");
     try {
@@ -870,7 +872,15 @@ function SoftwareUpdates({ id, result, idle, reload, installed, failed }: { id: 
     void request({ ids: appIds }, () => setApps(""));
   }
 
+  function submitRemovals(e: Event) {
+    e.preventDefault();
+    if (!confirm(`Uninstall ${removalIds.join(", ")} on this Endpoint?`)) return;
+    setRemoving(true);
+    void request({ ids: removalIds, action: SoftwareInstallAction.UNINSTALL }, () => setRemovals("")).finally(() => setRemoving(false));
+  }
+
   const appIds = apps.split(/[\s,]+/).filter(Boolean);
+  const removalIds = removals.split(/[\s,]+/).filter(Boolean);
 
   if (!result || result.state === SoftwareUpdatesState.UNSPECIFIED) {
     return null; // Loading, or not reported yet.
@@ -888,7 +898,7 @@ function SoftwareUpdates({ id, result, idle, reload, installed, failed }: { id: 
           </p>
           <div class="toolbar" style="justify-content: flex-start">
             <button onClick={() => void request({ ids: selected })} disabled={busy || selected.length === 0}>
-              {busy ? "Installing…" : "Install selected"}
+              {busy && !removing ? "Installing…" : "Install selected"}
             </button>
             <button onClick={() => void request({ all: true })} disabled={busy}>
               Upgrade all
@@ -936,7 +946,16 @@ function SoftwareUpdates({ id, result, idle, reload, installed, failed }: { id: 
             Install application{" "}
             <input value={apps} placeholder="winget ids, separated by spaces or commas" onInput={(e) => setApps(e.currentTarget.value)} />
           </label>
-          <button type="submit" disabled={busy || appIds.length === 0}>{busy ? "Installing…" : "Install"}</button>
+          <button type="submit" disabled={busy || appIds.length === 0}>{busy && !removing ? "Installing…" : "Install"}</button>
+        </form>
+      )}
+      {known && (
+        <form class="stack" onSubmit={submitRemovals}>
+          <label>
+            Uninstall application{" "}
+            <input value={removals} placeholder="winget ids, separated by spaces or commas" onInput={(e) => setRemovals(e.currentTarget.value)} />
+          </label>
+          <button type="submit" disabled={busy || removalIds.length === 0}>{busy && removing ? "Uninstalling…" : "Uninstall"}</button>
         </form>
       )}
       {known && checked && <p class="muted">{checked}</p>}
@@ -1003,8 +1022,8 @@ function SoftwareInstalls({ id, reloads, installed, failed }: { id: string; relo
     }
   }
 
-  async function cancel(installId: string) {
-    if (!confirm("Cancel this Software install? The application running now finishes first; the rest are not started.")) return;
+  async function cancel(installId: string, uninstall: boolean) {
+    if (!confirm(`Cancel this ${uninstall ? "uninstall" : "Software install"}? The application running now finishes first; the rest are not started.`)) return;
     setBusy(true);
     setError("");
     try {
@@ -1048,6 +1067,7 @@ function SoftwareInstalls({ id, reloads, installed, failed }: { id: string; relo
               <tr>
                 <th>Requested by</th>
                 <th>Requested at</th>
+                <th>Action</th>
                 <th>State</th>
                 <th>Results</th>
               </tr>
@@ -1057,6 +1077,7 @@ function SoftwareInstalls({ id, reloads, installed, failed }: { id: string; relo
                 <tr key={i.id}>
                   <td>{i.operatorUsername}</td>
                   <td>{when(i.createdAt)}</td>
+                  <td>{i.action === SoftwareInstallAction.UNINSTALL ? "Uninstall" : "Install"}</td>
                   <td>
                     {SOFTWARE_INSTALL_STATE[i.status] ?? "Unknown"}
                     {i.cancelledBy !== undefined && (
@@ -1066,7 +1087,7 @@ function SoftwareInstalls({ id, reloads, installed, failed }: { id: string; relo
                     )}
                     {i.status === SoftwareInstallStatus.RUNNING && i.cancelledBy === undefined && (
                       <div>
-                        <button onClick={() => void cancel(i.id)} disabled={busy}>Cancel</button>
+                        <button onClick={() => void cancel(i.id, i.action === SoftwareInstallAction.UNINSTALL)} disabled={busy}>Cancel</button>
                       </div>
                     )}
                   </td>

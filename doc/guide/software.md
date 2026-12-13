@@ -89,7 +89,9 @@ The Server refuses, and the command exits non-zero, when the Endpoint is **skipp
 
 ## Uninstall applications
 
-You can uninstall winget applications from one Windows Endpoint, one at a time, by exact winget id. It needs the same role as an install, and the Endpoint must be Online with an Agent recent enough to uninstall (protocol version 6). The Server must be upgraded before the CLI is used to uninstall: an older Server would install the ids, and the CLI then stops with an error. The web UI does not offer uninstall yet.
+You can uninstall winget applications from one Windows Endpoint, one at a time, by exact winget id. It needs the same role as an install, and the Endpoint must be Online with an Agent recent enough to uninstall (protocol version 6). The Server must be upgraded before the CLI is used to uninstall: an older Server would install the ids, and the CLI then stops with an error.
+
+**Web:** on the Endpoint's Software page, type the winget ids (separated by spaces or commas) into **Uninstall application** and press **Uninstall**. The page asks you to confirm the ids before anything starts. The Software installs list has an **Action** column showing Install or Uninstall, and a running uninstall has the same **Cancel** button as an install.
 
 **CLI:**
 
@@ -104,6 +106,10 @@ With `--wait`, the command exits 0 only if every application is **uninstalled** 
 The Server refuses, and the command exits non-zero, when the Endpoint is **skipped (offline)**, **not available** (not Windows, no winget, or an Agent older than protocol version 6, which would install the ids instead), or **rejected (busy)** (a Software install or an Update Install is running there). While an uninstall runs, installs there are rejected as busy. A refusal starts nothing and is not in the Audit log; every accepted uninstall is, under the same action as an install, with the detail showing `uninstall`.
 
 ### Uninstall across an Environment
+
+**Web:** on the Environment's page, in **Install software**, choose **Uninstall**, type the winget ids and press **Uninstall…**. The page names the Environment and the number of Endpoints and asks you to confirm. The result lists each Endpoint's outcome.
+
+**CLI:**
 
 ```sh
 valencermm software uninstall --environment prod Git.Git Notepad++.Notepad++
