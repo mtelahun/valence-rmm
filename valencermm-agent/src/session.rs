@@ -27,7 +27,8 @@ use crate::update_install::{self, Installer};
 /// Sent in Hello; the Server refuses Agents below its minimum.
 /// 3: says its target in Hello and can update itself.
 /// 4: reports the Environment's watched services in Samples.
-pub const PROTOCOL_VERSION: u32 = 4;
+/// 5: can cancel a Software install.
+pub const PROTOCOL_VERSION: u32 = 5;
 /// Renew the certificate when it expires within this window.
 pub const RENEW_WITHIN: Duration = Duration::from_secs(30 * 86_400);
 const RENEW_CHECK_EVERY: Duration = Duration::from_secs(86_400);
@@ -203,6 +204,7 @@ pub async fn session_once(
                         tokio::spawn(software_installer.clone().request(req, tx.clone()));
                     }
                     Some(server_message::Message::SoftwareInstallAck(ack)) => software_installer.acknowledge(&ack.id).await,
+                    Some(server_message::Message::SoftwareInstallCancel(cancel)) => software_installer.cancel(&cancel.id),
                     // Restarts the Agent on success; an error goes back on this Session.
                     Some(server_message::Message::AgentUpdate(req)) => {
                         tokio::spawn(updater.clone().request(client.clone(), req, tx.clone()));

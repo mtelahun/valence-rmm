@@ -291,6 +291,8 @@ enum SoftwareInstallResultKind {
   SOFTWARE_INSTALL_RESULT_KIND_TIMED_OUT = 6;
   // An upgrade failed and the application is no longer listed.
   SOFTWARE_INSTALL_RESULT_KIND_REMOVED = 7;
+  // Never started because an Operator cancelled the install. Not a failure.
+  SOFTWARE_INSTALL_RESULT_KIND_CANCELLED = 8;
 }
 
 message SoftwareInstallResult {
@@ -303,7 +305,8 @@ message SoftwareInstallResult {
 }
 
 // Resent until the Server acknowledges it with SoftwareInstallAck. One result per requested id,
-// in order; an id the Agent did not get to (it was interrupted) is failed.
+// in order; an id the Agent did not get to is cancelled when an Operator cancelled the install,
+// and failed when it was interrupted.
 message SoftwareInstallOutcome {
   string id = 1;
   repeated SoftwareInstallResult results = 2;

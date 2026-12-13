@@ -962,6 +962,7 @@ const RESULT_KIND: Record<number, string> = {
   [SoftwareInstallResultKind.FAILED]: "failed",
   [SoftwareInstallResultKind.TIMED_OUT]: "timed out",
   [SoftwareInstallResultKind.REMOVED]: "removed",
+  [SoftwareInstallResultKind.CANCELLED]: "cancelled",
 };
 
 function SoftwareInstalls({ id, reloads, installed, failed }: { id: string; reloads: number; installed: () => void; failed: (e: unknown) => void }) {
@@ -991,6 +992,21 @@ function SoftwareInstalls({ id, reloads, installed, failed }: { id: string; relo
     setError("");
     try {
       await api.installSoftware({ endpointId: id, ids: [wingetId] });
+      installed();
+    } catch (err) {
+      if (needsLogin(err)) failed(err);
+      else setError(message(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function cancel(installId: string) {
+    if (!confirm("Cancel this Software install? The application running now finishes first; the rest are not started.")) return;
+    setBusy(true);
+    setError("");
+    try {
+      await api.cancelSoftwareInstall({ endpointId: id, id: installId });
       installed();
     } catch (err) {
       if (needsLogin(err)) failed(err);
@@ -1039,7 +1055,19 @@ function SoftwareInstalls({ id, reloads, installed, failed }: { id: string; relo
                 <tr key={i.id}>
                   <td>{i.operatorUsername}</td>
                   <td>{when(i.createdAt)}</td>
-                  <td>{SOFTWARE_INSTALL_STATE[i.status] ?? "Unknown"}</td>
+                  <td>
+                    {SOFTWARE_INSTALL_STATE[i.status] ?? "Unknown"}
+                    {i.cancelledBy !== undefined && (
+                      <div class="muted">
+                        {i.status === SoftwareInstallStatus.RUNNING ? "cancel requested" : "cancelled"} by {i.cancelledBy} at {when(i.cancelledAt)}
+                      </div>
+                    )}
+                    {i.status === SoftwareInstallStatus.RUNNING && i.cancelledBy === undefined && (
+                      <div>
+                        <button onClick={() => void cancel(i.id)} disabled={busy}>Cancel</button>
+                      </div>
+                    )}
+                  </td>
                   <td>
                     {i.results.length > 0
                       ? i.results.map((r) => (

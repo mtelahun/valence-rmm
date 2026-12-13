@@ -7,7 +7,9 @@ use prost::Message;
 use serde_json::json;
 use sqlx::PgPool;
 use uuid::Uuid;
-use valencermm_proto::agent::v1::{server_message, ServerMessage, SoftwareInstallAck};
+use valencermm_proto::agent::v1::{
+    server_message, ServerMessage, SoftwareInstallAck, SoftwareInstallCancel,
+};
 use valencermm_proto::common::v1::{
     Inventory, SoftwareInstallOutcome, SoftwareInstallRequest, SoftwareUpdatesState,
 };
@@ -18,6 +20,8 @@ use crate::operator_service::ts;
 use crate::sessions::Sessions;
 use crate::update_installs::busy_with_update_install;
 
+/// The first Agent protocol version that can cancel a Software install.
+pub const CANCEL_PROTOCOL_VERSION: u32 = 5;
 const MAX_IDS: usize = 50;
 const MAX_ID_LEN: usize = 128;
 
@@ -27,6 +31,16 @@ pub enum RequestError {
     NotFound,
     #[error("{0}")]
     Invalid(&'static str),
+    #[error(transparent)]
+    Db(#[from] sqlx::Error),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum CancelError {
+    #[error("no such Software install")]
+    NotFound,
+    #[error("{0}")]
+    Refused(&'static str),
     #[error(transparent)]
     Db(#[from] sqlx::Error),
 }
@@ -209,6 +223,92 @@ async fn insert(
     tx.commit().await
 }
 
+/// Asks the Agent to start no further application of a Running Software install; the one running
+/// finishes. Never stored for later: refused when the Endpoint is Offline or its Agent is too old.
+/// Already cancel-requested is a success that changes and sends nothing. The cancel is kept (and
+/// audited) only once the Session accepted it.
+pub async fn cancel(
+    pool: &PgPool,
+    sessions: &Sessions,
+    endpoint_id: Uuid,
+    install_id: Uuid,
+    operator_username: &str,
+) -> Result<(), CancelError> {
+    let state = || async {
+        sqlx::query_as::<_, (i16, Option<String>)>(
+            "SELECT status, cancelled_by FROM software_installs WHERE id = $1 AND endpoint_id = $2",
+        )
+        .bind(install_id)
+        .bind(endpoint_id)
+        .fetch_optional(pool)
+        .await
+    };
+    let (status, cancelled_by) = state().await?.ok_or(CancelError::NotFound)?;
+    if status != SoftwareInstallStatus::Running as i16 {
+        return Err(CancelError::Refused("the Software install is not running"));
+    }
+    if cancelled_by.is_some() {
+        return Ok(());
+    }
+    let Some(outbound) = sessions.sender(endpoint_id) else {
+        return Err(CancelError::Refused("Endpoint is Offline"));
+    };
+    if sessions
+        .protocol_version(endpoint_id)
+        .is_some_and(|v| v < CANCEL_PROTOCOL_VERSION)
+    {
+        return Err(CancelError::Refused("Agent too old to cancel"));
+    }
+    let (environment_id, hostname): (Uuid, String) =
+        sqlx::query_as("SELECT environment_id, hostname FROM endpoints WHERE id = $1")
+            .bind(endpoint_id)
+            .fetch_optional(pool)
+            .await?
+            .ok_or(CancelError::NotFound)?;
+    let mut tx = pool.begin().await?;
+    let set = sqlx::query(
+        "UPDATE software_installs SET cancelled_by = $2, cancelled_at = now()
+         WHERE id = $1 AND status = $3 AND cancelled_by IS NULL",
+    )
+    .bind(install_id)
+    .bind(operator_username)
+    .bind(SoftwareInstallStatus::Running as i16)
+    .execute(&mut *tx)
+    .await?;
+    if set.rows_affected() == 0 {
+        // Finished or cancelled by another Operator since the check.
+        return match state().await?.ok_or(CancelError::NotFound)? {
+            (_, Some(_)) => Ok(()),
+            _ => Err(CancelError::Refused("the Software install is not running")),
+        };
+    }
+    audit::record(
+        &mut *tx,
+        audit::Entry {
+            actor: operator_username,
+            action: audit::CANCEL_SOFTWARE_INSTALL,
+            environment_id: Some(environment_id),
+            target_id: Some(endpoint_id),
+            target_name: &hostname,
+            detail: json!({"software_install_id": install_id.to_string()}),
+        },
+    )
+    .await?;
+    let message = ServerMessage {
+        message: Some(server_message::Message::SoftwareInstallCancel(
+            SoftwareInstallCancel {
+                id: install_id.to_string(),
+            },
+        )),
+    };
+    // Sent before the commit: a Session that closed in between leaves no cancel and no audit entry.
+    if outbound.send(Ok(message)).await.is_err() {
+        return Err(CancelError::Refused("Endpoint is Offline"));
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
 /// Whether a Software install is unfinished on the Endpoint.
 pub async fn running(pool: &PgPool, endpoint_id: Uuid) -> sqlx::Result<bool> {
     sqlx::query_scalar(
@@ -290,10 +390,12 @@ pub struct Row {
     finished_at: Option<chrono::DateTime<Utc>>,
     ids: Vec<String>,
     results: serde_json::Value,
+    cancelled_by: Option<String>,
+    cancelled_at: Option<chrono::DateTime<Utc>>,
 }
 
 pub const SELECT: &str = "SELECT id, endpoint_id, endpoint_hostname, operator_username, status,
-        created_at, finished_at, ids, results FROM software_installs";
+        created_at, finished_at, ids, results, cancelled_by, cancelled_at FROM software_installs";
 
 impl Row {
     pub fn into_record(self) -> SoftwareInstallRecord {
@@ -312,6 +414,8 @@ impl Row {
             status: self.status.into(),
             finished_at: self.finished_at.map(ts),
             ids: self.ids,
+            cancelled_by: self.cancelled_by,
+            cancelled_at: self.cancelled_at.map(ts),
             results: results
                 .iter()
                 .map(|r| valencermm_proto::common::v1::SoftwareInstallResult {
