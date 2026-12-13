@@ -12,7 +12,8 @@ and `up` writes info.json there for factory/bin/ui-shot. `up` removes a stale in
 the same job id and port first, so a killed reviewer never blocks the next one.
 
 Seed: Environments `lab` and `office`, one Agent paired into `lab` (this machine, Online),
-watched services on `lab` (one missing, so a service down Alert opens), a saved Script, and
+watched services on `lab` (one missing, so a service down Alert opens), a saved Script, a
+static Windows Endpoint `win-01` in `lab` (Offline) with a known Software updates list, and
 Operators `admin` (Admin) and `viewer` (not an Admin, no Environments). Passwords are
 generated and kept in 0600 files next to info.json.
 """
@@ -206,12 +207,28 @@ def up(job, port):
     endpoint_id = json.loads(rr("--json", "endpoint", "list"))[0]["id"]
     wait_for("the service down Alert", lambda: json.loads(rr("--json", "alert", "list")), 240)
 
+    # A static Windows Endpoint with Software updates; the real Agent is Linux so cannot report them.
+    # Its Inventory is only os.family = "windows" (Inventory field 5, OsInfo field 2).
+    run(["docker", "exec", "-i", container, "psql", "-U", "postgres", "-h", "127.0.0.1", "-v", "ON_ERROR_STOP=1"],
+        input="""
+        INSERT INTO endpoints (id, environment_id, hostname, last_seen_at, software_updates_state, software_updates_collected_at)
+        SELECT '00000000-0000-4000-8000-000000000001', id, 'win-01', now(), 2, now() FROM environments WHERE name = 'lab';
+        INSERT INTO inventories (endpoint_id, collected_at, received_at, inventory)
+        VALUES ('00000000-0000-4000-8000-000000000001', now(), now(), '\\x2a09120777696e646f7773');
+        INSERT INTO software_updates (endpoint_id, winget_id, name, installed, available, source) VALUES
+        ('00000000-0000-4000-8000-000000000001', 'Git.Git', 'Git', '2.44.0', '2.47.1', 'winget'),
+        ('00000000-0000-4000-8000-000000000001', '7zip.7zip', '7-Zip', '23.01', '24.08', 'winget'),
+        ('00000000-0000-4000-8000-000000000001', 'Notepad++.Notepad++', 'Notepad++', '8.6.2', '8.7.4', 'winget');
+        """)
+    windows_id = "00000000-0000-4000-8000-000000000001"
+
     info = {"url": url, "agent_port": agent_port, "container": container, "endpoint_id": endpoint_id,
             "spki_sha256": spki_hash, "users": users, "server_log": str(log)}
     save(**info)
     print(f"ui-server: {url} is up for {job}")
     print(f"  sign in as admin or viewer; passwords: {users['admin']}, {users['viewer']}")
     print(f"  the Endpoint's page is /endpoints/{endpoint_id}")
+    print(f"  the Windows Endpoint's page is /endpoints/{windows_id}")
     print(f"  screenshots: factory/bin/ui-shot {job} {port} <out-dir> <route>...")
     print(f"  stop: factory/bin/ui-server down {job} {port}")
 
