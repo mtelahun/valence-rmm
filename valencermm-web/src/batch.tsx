@@ -1,5 +1,5 @@
 import { useEffect, useState } from "preact/hooks";
-import { Interpreter } from "./gen/valencermm/common/v1/common_pb";
+import { Interpreter, SoftwareInstallAction } from "./gen/valencermm/common/v1/common_pb";
 import { CommandStatus, SoftwareInstallStatus, type CommandRecord, type Endpoint, type Environment, type InstallSoftwareOnEnvironmentResponse, type RunCommandBatchResponse } from "./gen/valencermm/operator/v1/operator_pb";
 import { all, api, message, needsLogin } from "./api";
 import { decoder, INTERPRETERS, outcome } from "./detail";
@@ -284,6 +284,7 @@ const SOFTWARE_OUTCOMES = new Map([
 
 export function InstallSoftwareOnEnvironment({ environment, failed }: { environment: Environment; failed: (e: unknown) => void }) {
   const [count, setCount] = useState<number | undefined>(undefined);
+  const [uninstall, setUninstall] = useState(false);
   const [upgradeAll, setUpgradeAll] = useState(false);
   const [text, setText] = useState("");
   const [confirming, setConfirming] = useState(false);
@@ -307,7 +308,13 @@ export function InstallSoftwareOnEnvironment({ environment, failed }: { environm
   const run = async () => {
     setBusy(true);
     try {
-      setResult(await api.installSoftwareOnEnvironment({ environmentId: environment.id, ids: upgradeAll ? [] : ids, all: upgradeAll }));
+      setResult(
+        await api.installSoftwareOnEnvironment(
+          uninstall
+            ? { environmentId: environment.id, action: SoftwareInstallAction.UNINSTALL, uninstallIds: ids }
+            : { environmentId: environment.id, ids: upgradeAll ? [] : ids, all: upgradeAll },
+        ),
+      );
     } catch (err) {
       if (needsLogin(err)) failed(err);
       else {
@@ -322,7 +329,7 @@ export function InstallSoftwareOnEnvironment({ environment, failed }: { environm
   if (result) {
     return (
       <section>
-        <h3>Install software</h3>
+        <h3>{uninstall ? "Uninstall" : "Install"} software</h3>
         <div class="stack">
           <h4>Endpoints ({result.installs.length})</h4>
           {result.installs.length === 0 && <p class="muted">This Environment has no Endpoints.</p>}
@@ -344,7 +351,7 @@ export function InstallSoftwareOnEnvironment({ environment, failed }: { environm
                 setText("");
               }}
             >
-              Install another
+              {uninstall ? "Uninstall another" : "Install another"}
             </button>
           </div>
         </div>
@@ -354,7 +361,7 @@ export function InstallSoftwareOnEnvironment({ environment, failed }: { environm
 
   return (
     <section>
-      <h3>Install software</h3>
+      <h3>{uninstall ? "Uninstall" : "Install"} software</h3>
       {error && (
         <p class="error" role="alert">
           {error}
@@ -363,12 +370,12 @@ export function InstallSoftwareOnEnvironment({ environment, failed }: { environm
       {confirming ? (
         <div class="stack">
           <p>
-            {upgradeAll ? "Upgrade all listed Software updates" : `Install ${ids.join(", ")}`} on {environment.name} ({count === 1 ? "1 Endpoint" : `${count} Endpoints`})?
+            {uninstall ? `Uninstall ${ids.join(", ")}` : upgradeAll ? "Upgrade all listed Software updates" : `Install ${ids.join(", ")}`} on {environment.name} ({count === 1 ? "1 Endpoint" : `${count} Endpoints`})?
           </p>
           <p class="muted">Offline Endpoints, and Endpoints without winget, are skipped, never queued.</p>
           <div>
             <button type="button" class="danger" disabled={busy} onClick={() => void run()}>
-              {busy ? "Installing…" : "Install"}
+              {busy ? (uninstall ? "Uninstalling…" : "Installing…") : uninstall ? "Uninstall" : "Install"}
             </button>{" "}
             <button
               type="button"
@@ -404,16 +411,41 @@ export function InstallSoftwareOnEnvironment({ environment, failed }: { environm
           <div class="toolbar">
             <label>
               <input
-                type="checkbox"
-                checked={upgradeAll}
-                onChange={(e) => {
-                  setUpgradeAll(e.currentTarget.checked);
+                type="radio"
+                name="software-action"
+                checked={!uninstall}
+                onChange={() => {
+                  setUninstall(false);
                 }}
               />{" "}
-              Upgrade all
+              Install
             </label>
+            <label>
+              <input
+                type="radio"
+                name="software-action"
+                checked={uninstall}
+                onChange={() => {
+                  setUninstall(true);
+                  setUpgradeAll(false);
+                }}
+              />{" "}
+              Uninstall
+            </label>
+            {!uninstall && (
+              <label>
+                <input
+                  type="checkbox"
+                  checked={upgradeAll}
+                  onChange={(e) => {
+                    setUpgradeAll(e.currentTarget.checked);
+                  }}
+                />{" "}
+                Upgrade all
+              </label>
+            )}
             <button type="submit" disabled={count === undefined || count === 0 || (!upgradeAll && ids.length === 0)}>
-              Install…
+              {uninstall ? "Uninstall…" : "Install…"}
             </button>
           </div>
         </form>
