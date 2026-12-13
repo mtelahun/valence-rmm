@@ -28,7 +28,8 @@ use crate::update_install::{self, Installer};
 /// 3: says its target in Hello and can update itself.
 /// 4: reports the Environment's watched services in Samples.
 /// 5: can cancel a Software install.
-pub const PROTOCOL_VERSION: u32 = 5;
+/// 6: can uninstall applications with winget.
+pub const PROTOCOL_VERSION: u32 = 6;
 /// Renew the certificate when it expires within this window.
 pub const RENEW_WITHIN: Duration = Duration::from_secs(30 * 86_400);
 const RENEW_CHECK_EVERY: Duration = Duration::from_secs(86_400);

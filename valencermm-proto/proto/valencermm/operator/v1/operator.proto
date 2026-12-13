@@ -1107,6 +1107,9 @@ message InstallSoftwareRequest {
   repeated string ids = 2;
   // Every Software update the Endpoint lists now. Explicit `ids` are then ignored.
   bool all = 3;
+  // Unspecified is an install. An uninstall needs exact `ids` (not `all`) and an Agent that
+  // speaks protocol version 6 or later; otherwise the record is refused as not available.
+  valencermm.common.v1.SoftwareInstallAction action = 4;
 }
 
 message InstallSoftwareOnEnvironmentRequest {
@@ -1154,6 +1157,8 @@ message SoftwareInstallRecord {
   // The Operator who cancelled and when; absent when not cancelled.
   optional string cancelled_by = 10;
   optional google.protobuf.Timestamp cancelled_at = 11;
+  // Unspecified (records from before uninstall existed) is an install.
+  valencermm.common.v1.SoftwareInstallAction action = 12;
 }
 
 message CancelSoftwareInstallRequest {

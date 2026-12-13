@@ -8,7 +8,8 @@ use std::time::Duration;
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use tonic::Status;
 use valencermm_proto::common::v1::{
-    Interpreter, RebootPolicy, RebootRequired, UpdateResultStatus, UpdateSelection,
+    Interpreter, RebootPolicy, RebootRequired, SoftwareInstallAction, UpdateResultStatus,
+    UpdateSelection,
 };
 use valencermm_proto::operator::v1::*;
 
@@ -241,6 +242,19 @@ enum SoftwareCmd {
         /// Install on every Endpoint of this Environment (name or id).
         #[arg(long, conflicts_with = "wait")]
         environment: Option<String>,
+    },
+    /// Uninstall winget applications from one Windows Endpoint, one at a time, by exact winget
+    /// id. The Endpoint must be Online and its Agent recent enough. Never reboots.
+    Uninstall {
+        /// Endpoint id or hostname.
+        endpoint: String,
+        /// winget package ids, such as Git.Git.
+        #[arg(required = true)]
+        ids: Vec<String>,
+        /// Wait until it ends; exits 0 only if every application is uninstalled or was not
+        /// installed.
+        #[arg(long)]
+        wait: bool,
     },
     /// Software installs of an Endpoint, newest first.
     Installs {
@@ -1741,6 +1755,38 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     endpoint_id,
                     ids,
                     all,
+                    action: SoftwareInstallAction::Install as i32,
+                }))
+                .await
+                .map_err(status)?
+                .into_inner();
+            if !wait || !software_install_accepted(&r) {
+                println!("{}", render_software_install(&r, json));
+                return Ok(if software_install_accepted(&r) {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                });
+            }
+            return wait_for_software_install(&mut api, r.id, json).await;
+        }
+        Cmd::Software {
+            command:
+                SoftwareCmd::Uninstall {
+                    endpoint,
+                    ids,
+                    wait,
+                },
+        } => {
+            let mut api = Api::from_saved().await?;
+            let endpoint_id = endpoint_by_ref(&mut api, &endpoint).await?.id;
+            let r = api
+                .client
+                .install_software(api.req(InstallSoftwareRequest {
+                    endpoint_id,
+                    ids,
+                    all: false,
+                    action: SoftwareInstallAction::Uninstall as i32,
                 }))
                 .await
                 .map_err(status)?

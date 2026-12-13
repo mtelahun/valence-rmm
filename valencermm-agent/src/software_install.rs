@@ -18,7 +18,7 @@ use tokio::sync::{mpsc, Notify};
 use tokio::time::Instant;
 use valencermm_proto::agent::v1::{agent_message, AgentMessage, SoftwareInstallStarted};
 use valencermm_proto::common::v1::{
-    SoftwareInstallOutcome, SoftwareInstallRequest, SoftwareInstallResult,
+    SoftwareInstallAction, SoftwareInstallOutcome, SoftwareInstallRequest, SoftwareInstallResult,
     SoftwareInstallResultKind as Kind,
 };
 
@@ -65,6 +65,18 @@ pub fn map_exit(code: i32, installed_before: bool) -> (Kind, Option<i32>, bool) 
     }
 }
 
+/// The result, HRESULT and reboot flag of `winget uninstall`'s exit code. winget matches only
+/// installed packages, so "no applications found" here means it could not match the id at all
+/// (the `winget list` check before it is what tells not installed).
+pub fn map_uninstall_exit(code: i32) -> (Kind, Option<i32>, bool) {
+    match code {
+        0 => (Kind::Uninstalled, None, false),
+        REBOOT_REQUIRED => (Kind::Uninstalled, None, true),
+        NO_APPLICATIONS_FOUND => (Kind::NotFound, None, false),
+        other => (Kind::Failed, Some(other), false),
+    }
+}
+
 /// A failed upgrade is removed when the application is no longer listed. `listed` is None when
 /// the check itself failed. A failed fresh install is never removed.
 pub fn after_failure(installed_before: bool, listed: Option<bool>) -> Kind {
@@ -95,6 +107,9 @@ pub fn parse_listed(out: &str, id: &str) -> Option<bool> {
 struct Request {
     id: String,
     ids: Vec<String>,
+    /// Absent in a file written before uninstall existed: an install.
+    #[serde(default)]
+    uninstall: bool,
 }
 
 /// One line of `results.jsonl`.
@@ -208,6 +223,59 @@ fn task_name(id: &str) -> Option<String> {
     valid_install_id(id).then(|| format!("valencermm-software-{id}"))
 }
 
+/// What `winget list` says of one application: Some(true) when installed, None when it can't tell.
+async fn is_listed(winget_exe: &Path, id: &str) -> Option<bool> {
+    let deadline = Instant::now() + LIST_TIMEOUT;
+    let args = [
+        "list",
+        "--id",
+        id,
+        "--exact",
+        "--accept-source-agreements",
+        "--disable-interactivity",
+    ];
+    let (_, out) = winget::run(winget_exe, &args, deadline).await?;
+    parse_listed(&out, id)
+}
+
+/// Uninstalls one application; never reboots. Not installed is a result, not a failure: it is
+/// what `winget list` says before the uninstall runs.
+async fn uninstall_one(
+    winget_exe: &Path,
+    logs: &Path,
+    n: usize,
+    id: &str,
+) -> SoftwareInstallResult {
+    if is_listed(winget_exe, id).await == Some(false) {
+        return unrun(id, Kind::NotInstalled);
+    }
+    let log = logs.join(format!("{n}-{id}.log"));
+    let log = log.to_string_lossy();
+    let args = [
+        "uninstall",
+        "--id",
+        id,
+        "--exact",
+        "--silent",
+        "--accept-source-agreements",
+        "--disable-interactivity",
+        "--log",
+        &log,
+    ];
+    let deadline = Instant::now() + PER_APP;
+    let (kind, hresult, reboot_required) = match winget::run(winget_exe, &args, deadline).await {
+        Some((code, _)) => map_uninstall_exit(code),
+        None if Instant::now() >= deadline => (Kind::TimedOut, None, false),
+        None => (Kind::Failed, None, false),
+    };
+    SoftwareInstallResult {
+        winget_id: id.into(),
+        kind: kind as i32,
+        hresult,
+        reboot_required,
+    }
+}
+
 /// What a `winget` call for one application came to.
 async fn install_one(winget_exe: &Path, logs: &Path, n: usize, id: &str) -> SoftwareInstallResult {
     let list = || async {
@@ -280,11 +348,13 @@ pub async fn run_task(dir: &Path, id: &str) -> anyhow::Result<()> {
     let logs = task_dir.join("logs");
     std::fs::create_dir_all(&logs)?;
     let winget_exe = winget::locate();
+    let uninstall = request.uninstall;
     run_ids(&task_dir, &request, |n, winget_id| {
         let (exe, logs) = (&winget_exe, &logs);
         async move {
             // The Server checks this too; ids end up on a command line.
             match (exe, valid_id(&winget_id)) {
+                (Some(exe), true) if uninstall => uninstall_one(exe, logs, n, &winget_id).await,
                 (Some(exe), true) => install_one(exe, logs, n, &winget_id).await,
                 _ => unrun(&winget_id, Kind::Failed),
             }
@@ -374,6 +444,7 @@ impl SoftwareInstaller {
         }
         let request = Request {
             id: req.id.clone(),
+            uninstall: req.action() == SoftwareInstallAction::Uninstall,
             ids: req.ids,
         };
         let valid = !request.ids.is_empty() && request.ids.iter().all(|i| valid_id(i));
@@ -608,6 +679,7 @@ mod tests {
         let request = Request {
             id: ID.into(),
             ids: vec!["A.A".into(), "B.B".into(), "C.C".into()],
+            uninstall: false,
         };
         let outcome = settled(&request, dir.path());
         let got: Vec<_> = outcome
@@ -629,6 +701,7 @@ mod tests {
         Request {
             id: ID.into(),
             ids: vec!["A.A".into(), "B.B".into(), "C.C".into()],
+            uninstall: false,
         }
     }
 
@@ -701,6 +774,88 @@ mod tests {
     }
 
     #[test]
+    fn uninstall_exit_codes_map_to_results() {
+        let map = |code| map_uninstall_exit(code);
+        assert_eq!(map(0), (Kind::Uninstalled, None, false));
+        assert_eq!(map(REBOOT_REQUIRED), (Kind::Uninstalled, None, true));
+        assert_eq!(map(NO_APPLICATIONS_FOUND), (Kind::NotFound, None, false));
+        assert_eq!(
+            map(0x8A15_0004_u32 as i32),
+            (Kind::Failed, Some(0x8A15_0004_u32 as i32), false)
+        );
+        // An uninstall never reports an upgrade or a removal.
+        for code in [
+            0,
+            REBOOT_REQUIRED,
+            NO_APPLICATIONS_FOUND,
+            UPDATE_NOT_APPLICABLE,
+            1,
+            -1,
+        ] {
+            let kind = map(code).0;
+            assert!(![Kind::Removed, Kind::Installed, Kind::Upgraded].contains(&kind));
+        }
+    }
+
+    #[test]
+    fn the_action_is_kept_on_disk_and_a_legacy_request_is_an_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let request = Request {
+            id: ID.into(),
+            ids: vec!["A.A".into()],
+            uninstall: true,
+        };
+        std::fs::write(
+            dir.path().join("request.json"),
+            serde_json::to_vec(&request).unwrap(),
+        )
+        .unwrap();
+        // An Agent restart reads the file again.
+        assert!(read_request(dir.path()).unwrap().uninstall);
+        let legacy = format!(r#"{{"id": "{ID}", "ids": ["A.A"]}}"#);
+        std::fs::write(dir.path().join("request.json"), legacy).unwrap();
+        assert!(!read_request(dir.path()).unwrap().uninstall);
+    }
+
+    #[tokio::test]
+    async fn an_uninstall_request_is_recorded_with_its_action_and_a_cancel_stops_between_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let installer = SoftwareInstaller::new(dir.path());
+        let (tx, _rx) = mpsc::channel(4);
+        // Not Windows here, so it is recorded as failed, but its request keeps the action.
+        let req = SoftwareInstallRequest {
+            id: ID.into(),
+            ids: vec!["A.A".into(), "B.B".into()],
+            action: SoftwareInstallAction::Uninstall as i32,
+        };
+        installer.clone().request(req, tx).await;
+        assert!(read_request(&installer.task_dir(ID)).unwrap().uninstall);
+
+        let task = dir.path().join("cancel-between");
+        std::fs::create_dir_all(&task).unwrap();
+        let request = Request {
+            id: ID.into(),
+            ids: vec!["A.A".into(), "B.B".into(), "C.C".into()],
+            uninstall: true,
+        };
+        run_ids(&task, &request, |n, id| {
+            let task = task.clone();
+            async move {
+                if n == 0 {
+                    std::fs::File::create(cancel_marker(&task)).unwrap();
+                }
+                unrun(&id, Kind::NotInstalled)
+            }
+        })
+        .await
+        .unwrap();
+        let got: Vec<i32> = kinds(&task).into_iter().map(|(_, k)| k).collect();
+        let (not_installed, cancelled) = (Kind::NotInstalled as i32, Kind::Cancelled as i32);
+        assert_eq!(got, [not_installed, cancelled, cancelled]);
+        assert!(!got.contains(&(Kind::Removed as i32)));
+    }
+
+    #[test]
     fn a_cancel_for_an_unknown_or_finished_install_is_ignored() {
         let dir = tempfile::tempdir().unwrap();
         let installer = SoftwareInstaller::new(dir.path());
@@ -722,6 +877,7 @@ mod tests {
         let req = SoftwareInstallRequest {
             id: ID.into(),
             ids: vec!["Git.Git".into(), "a;b".into()],
+            action: 0,
         };
         installer.clone().request(req, tx).await;
         let unsent = installer.unsent();

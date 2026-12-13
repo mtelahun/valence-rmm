@@ -11,7 +11,8 @@ use valencermm_proto::agent::v1::{
     server_message, ServerMessage, SoftwareInstallAck, SoftwareInstallCancel,
 };
 use valencermm_proto::common::v1::{
-    Inventory, SoftwareInstallOutcome, SoftwareInstallRequest, SoftwareUpdatesState,
+    Inventory, SoftwareInstallAction, SoftwareInstallOutcome, SoftwareInstallRequest,
+    SoftwareUpdatesState,
 };
 use valencermm_proto::operator::v1::{SoftwareInstallRecord, SoftwareInstallStatus};
 
@@ -22,6 +23,8 @@ use crate::update_installs::busy_with_update_install;
 
 /// The first Agent protocol version that can cancel a Software install.
 pub const CANCEL_PROTOCOL_VERSION: u32 = 5;
+/// The first Agent protocol version that knows uninstall; an older one would install the ids.
+pub const UNINSTALL_PROTOCOL_VERSION: u32 = 6;
 const MAX_IDS: usize = 50;
 const MAX_ID_LEN: usize = 128;
 
@@ -50,6 +53,7 @@ pub struct NewSoftwareInstall {
     pub operator_username: String,
     pub ids: Vec<String>,
     pub all: bool,
+    pub action: SoftwareInstallAction,
 }
 
 /// Whether `id` is a winget id that is safe to put on a command line (never led by `-`, which
@@ -82,12 +86,19 @@ pub(crate) fn checked_ids(ids: Vec<String>) -> Result<Vec<String>, RequestError>
 
 /// Records the Software install and sends it to the Endpoint's live Session. Never queued: a
 /// refusal (Offline, not available, busy, nothing to install) is stored as a record in that
-/// status, sent nowhere and not audited. Returns the record's id.
+/// status, sent nowhere and not audited. An uninstall also needs a Session at protocol version 6
+/// or later (not available otherwise) and exact ids. Returns the record's id.
 pub async fn request(
     pool: &PgPool,
     sessions: &Sessions,
     new: NewSoftwareInstall,
 ) -> Result<Uuid, RequestError> {
+    let uninstall = new.action == SoftwareInstallAction::Uninstall;
+    if uninstall && new.all {
+        return Err(RequestError::Invalid(
+            "an uninstall needs exact ids, not all",
+        ));
+    }
     // Explicit ids are not even checked when `all` is set.
     let explicit = if new.all {
         Vec::new()
@@ -119,7 +130,11 @@ pub async fn request(
     let Some(outbound) = sessions.sender(new.endpoint_id) else {
         return refuse(SoftwareInstallStatus::SkippedOffline).await;
     };
-    if !windows || state != Some(SoftwareUpdatesState::Known as i32) {
+    let old_agent = uninstall
+        && sessions
+            .protocol_version(new.endpoint_id)
+            .is_none_or(|v| v < UNINSTALL_PROTOCOL_VERSION);
+    if !windows || state != Some(SoftwareUpdatesState::Known as i32) || old_agent {
         return refuse(SoftwareInstallStatus::NotAvailable).await;
     }
     if busy_with_update_install(pool, new.endpoint_id).await? {
@@ -166,6 +181,7 @@ pub async fn request(
             SoftwareInstallRequest {
                 id: id.to_string(),
                 ids,
+                action: new.action as i32,
             },
         )),
     };
@@ -195,8 +211,8 @@ async fn insert(
     let mut tx = pool.begin().await?;
     sqlx::query(
         "INSERT INTO software_installs (id, endpoint_id, endpoint_hostname, operator_username,
-                                        status, ids)
-         VALUES ($1, $2, $3, $4, $5, $6)",
+                                        status, ids, action)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)",
     )
     .bind(id)
     .bind(new.endpoint_id)
@@ -204,6 +220,7 @@ async fn insert(
     .bind(&new.operator_username)
     .bind(status as i16)
     .bind(ids)
+    .bind(new.action as i16)
     .execute(&mut *tx)
     .await?;
     if environment_id.is_some() {
@@ -215,7 +232,15 @@ async fn insert(
                 environment_id,
                 target_id: Some(new.endpoint_id),
                 target_name: hostname,
-                detail: json!({"software_install_id": id.to_string(), "ids": ids}),
+                detail: json!({
+                    "software_install_id": id.to_string(),
+                    "ids": ids,
+                    "action": if new.action == SoftwareInstallAction::Uninstall {
+                        "uninstall"
+                    } else {
+                        "install"
+                    },
+                }),
             },
         )
         .await?;
@@ -392,10 +417,11 @@ pub struct Row {
     results: serde_json::Value,
     cancelled_by: Option<String>,
     cancelled_at: Option<chrono::DateTime<Utc>>,
+    action: i16,
 }
 
 pub const SELECT: &str = "SELECT id, endpoint_id, endpoint_hostname, operator_username, status,
-        created_at, finished_at, ids, results, cancelled_by, cancelled_at FROM software_installs";
+        created_at, finished_at, ids, results, cancelled_by, cancelled_at, action FROM software_installs";
 
 impl Row {
     pub fn into_record(self) -> SoftwareInstallRecord {
@@ -416,6 +442,7 @@ impl Row {
             ids: self.ids,
             cancelled_by: self.cancelled_by,
             cancelled_at: self.cancelled_at.map(ts),
+            action: self.action.into(),
             results: results
                 .iter()
                 .map(|r| valencermm_proto::common::v1::SoftwareInstallResult {
