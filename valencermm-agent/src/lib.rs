@@ -7,6 +7,7 @@ pub mod service;
 pub mod services;
 pub mod session;
 pub mod software;
+pub mod software_install;
 pub mod state;
 mod system_tool;
 pub mod telemetry;

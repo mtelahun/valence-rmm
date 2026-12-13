@@ -139,6 +139,13 @@ service OperatorService {
   // busy Endpoint is not an error: the returned record is Skipped (Offline) or Rejected (busy).
   rpc InstallUpdates(InstallUpdatesRequest) returns (UpdateInstallRecord);
   rpc GetUpdateInstall(GetUpdateInstallRequest) returns (UpdateInstallRecord);
+  // Installs or upgrades winget applications on one Windows Endpoint. Refusals (Offline, not
+  // available, busy, nothing to install) are returned as a record in that state. Needs the same
+  // right as InstallUpdates. INVALID_ARGUMENT for a bad id list.
+  rpc InstallSoftware(InstallSoftwareRequest) returns (SoftwareInstallRecord);
+  rpc GetSoftwareInstall(GetSoftwareInstallRequest) returns (SoftwareInstallRecord);
+  // Newest first.
+  rpc ListSoftwareInstalls(ListSoftwareInstallsRequest) returns (ListSoftwareInstallsResponse);
   rpc ListUpdateInstalls(ListUpdateInstallsRequest) returns (ListUpdateInstallsResponse);
 
   // Exactly one of environment_id and endpoint_id. INVALID_ARGUMENT for an empty glob, a
@@ -1031,6 +1038,59 @@ message ListUpdateInstallsRequest {
 message ListUpdateInstallsResponse {
   repeated UpdateInstallRecord update_installs = 1;
   string next_page_token = 2;
+}
+
+// --- Software Installs ---
+
+message InstallSoftwareRequest {
+  string endpoint_id = 1;
+  // winget ids: 1 to 128 characters of A-Z a-z 0-9 . _ + -, at most 50, duplicates collapsed.
+  // Required unless `all`.
+  repeated string ids = 2;
+  // Every Software update the Endpoint lists now. Explicit `ids` are then ignored.
+  bool all = 3;
+}
+
+enum SoftwareInstallStatus {
+  SOFTWARE_INSTALL_STATUS_UNSPECIFIED = 0;
+  // Sent to the Agent; no outcome yet.
+  SOFTWARE_INSTALL_STATUS_RUNNING = 1;
+  SOFTWARE_INSTALL_STATUS_FINISHED = 2;
+  // The Endpoint had no live Session; nothing was sent.
+  SOFTWARE_INSTALL_STATUS_SKIPPED_OFFLINE = 3;
+  // The Endpoint is not Windows, or its Software updates are not available (no winget).
+  SOFTWARE_INSTALL_STATUS_NOT_AVAILABLE = 4;
+  // A Software install or an Update Install was unfinished on the Endpoint.
+  SOFTWARE_INSTALL_STATUS_REJECTED_BUSY = 5;
+  // `all` was set and the Endpoint lists no Software updates.
+  SOFTWARE_INSTALL_STATUS_NOTHING_TO_INSTALL = 6;
+}
+
+message SoftwareInstallRecord {
+  string id = 1;
+  string endpoint_id = 2;
+  // Kept so the record survives DeleteEndpoint.
+  string endpoint_hostname = 3;
+  string operator_username = 4;
+  google.protobuf.Timestamp created_at = 5;
+  SoftwareInstallStatus status = 6;
+  optional google.protobuf.Timestamp finished_at = 7;
+  // The requested ids, in order.
+  repeated string ids = 8;
+  // One per id once finished.
+  repeated valencermm.common.v1.SoftwareInstallResult results = 9;
+}
+
+message GetSoftwareInstallRequest {
+  string id = 1;
+}
+
+message ListSoftwareInstallsRequest {
+  string endpoint_id = 1;
+}
+
+message ListSoftwareInstallsResponse {
+  repeated SoftwareInstallRecord software_installs = 1;
 }
 
 // --- Holds ---

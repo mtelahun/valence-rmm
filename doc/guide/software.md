@@ -1,6 +1,6 @@
 # Software
 
-What is installed on an Endpoint, and on Windows which of it has a newer version available.
+What is installed on an Endpoint, and on Windows which of it has a newer version available, and installing or upgrading winget applications.
 
 ## Installed software
 
@@ -23,7 +23,7 @@ The search matches any part of the name, in any case. Admins search every Enviro
 
 On Windows Endpoints the Agent asks winget (the Windows Package Manager) which installed applications have a newer version in the winget source, and reports the list: winget id, name, installed and available version. It checks every hour and sends the list when it changes. **Check now** on the Updates tab, or `valencermm updates check`, also re-checks it ([Patching](patching.md)).
 
-Only machine-wide applications from the winget source are listed, and the list is read-only: ValenceRMM does not install them. Linux and macOS Endpoints have no Software updates.
+Only machine-wide applications from the winget source are listed, and the list is read-only here. To install or upgrade them, see below. Linux and macOS Endpoints have no Software updates.
 
 **Web UI:** the Endpoint's **Software** tab, above **Installed software**. It shows nothing until the Agent has reported. If the Endpoint has no winget, it says "winget not available on this Endpoint".
 
@@ -34,3 +34,32 @@ valencermm software updates web-01
 ```
 
 It prints the winget id, name, installed and available version. If winget is not available it says so, and if nothing needs updating it prints "No Software updates.".
+
+## Install or upgrade software
+
+On a Windows Endpoint you can install winget applications, or upgrade the ones already installed, by winget id (the id in the Software updates list, such as `Git.Git`). The Endpoint must be Online and have winget. This is CLI only for now.
+
+```sh
+valencermm software install web-01 Git.Git 7zip.7zip
+valencermm software install web-01 --all           # every application with a Software update
+valencermm software install web-01 Git.Git --wait
+valencermm software installs web-01                # the history, newest first
+```
+
+An id is 1 to 128 letters, digits, `.`, `_`, `+` or `-`, and does not start with `-`; a request has at most 50 ids, and repeated ids count once. Give ids or `--all`, not both. `--all` installs exactly what the Software updates list shows at that moment.
+
+The Agent runs the applications one at a time, in order, as SYSTEM, and gives each 30 minutes before it stops it. Each application ends in one of these results:
+
+- **installed**: it was not installed before.
+- **upgraded**: it was, and is now newer.
+- **already up to date**: nothing to do.
+- **not found**: winget has no application with that id.
+- **failed**: winget failed; the result shows its HRESULT.
+- **timed out**: it did not finish in 30 minutes.
+- **removed**: an upgrade failed and the application is now gone. Install it again with the same command.
+
+It never reboots the Endpoint. If winget says a restart is needed to finish, the result says **reboot required** and the Endpoint's Reboot required is set to yes.
+
+Without `--wait` the command prints the request and exits 0 if the Server accepted it. With `--wait` it waits for the end, prints the results, and exits 0 only if every application is installed, upgraded or already up to date.
+
+The Server refuses, and the command exits non-zero, when the Endpoint is **skipped (offline)**, **not available** (not Windows, or no winget), **rejected (busy)** (a Software install or an Update Install is running there), or, with `--all`, there is **nothing to install**. A refusal starts nothing and is shown in the history. Every accepted request is in the Audit log.

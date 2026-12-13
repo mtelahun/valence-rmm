@@ -14,8 +14,10 @@ use valencermm_proto::operator::v1::*;
 
 use output::{
     alert_details, bytes, details, parse_duration, parse_until, render_alerts,
-    render_notifications, render_software, render_software_matches, render_software_updates,
-    render_software_versions, render_updates, safe, time, watched_services_details, Table,
+    render_notifications, render_software, render_software_install, render_software_installs,
+    render_software_matches, render_software_updates, render_software_versions, render_updates,
+    safe, software_install_accepted, software_install_succeeded, time, watched_services_details,
+    Table,
 };
 use session::{connect, server_url, Api, Saved};
 
@@ -210,6 +212,27 @@ enum SoftwareCmd {
     },
     /// The Software updates winget reported for an Endpoint (Windows).
     Updates { endpoint: String },
+    /// Install or upgrade winget applications on a Windows Endpoint, one at a time. The
+    /// Endpoint must be Online. Never reboots.
+    Install {
+        /// Endpoint id or hostname.
+        endpoint: String,
+        /// winget package ids, such as Git.Git.
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        ids: Vec<String>,
+        /// Every application the Endpoint lists a Software update for.
+        #[arg(long)]
+        all: bool,
+        /// Wait until it ends; exits 0 only if every application is installed, upgraded or
+        /// already up to date.
+        #[arg(long)]
+        wait: bool,
+    },
+    /// Software installs of an Endpoint, newest first.
+    Installs {
+        /// Endpoint id or hostname.
+        endpoint: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1653,6 +1676,50 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             }
         }
         Cmd::Software {
+            command:
+                SoftwareCmd::Install {
+                    endpoint,
+                    ids,
+                    all,
+                    wait,
+                },
+        } => {
+            let mut api = Api::from_saved().await?;
+            let endpoint_id = endpoint_by_ref(&mut api, &endpoint).await?.id;
+            let r = api
+                .client
+                .install_software(api.req(InstallSoftwareRequest {
+                    endpoint_id,
+                    ids,
+                    all,
+                }))
+                .await
+                .map_err(status)?
+                .into_inner();
+            if !wait || !software_install_accepted(&r) {
+                println!("{}", render_software_install(&r, json));
+                return Ok(if software_install_accepted(&r) {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                });
+            }
+            return wait_for_software_install(&mut api, r.id, json).await;
+        }
+        Cmd::Software {
+            command: SoftwareCmd::Installs { endpoint },
+        } => {
+            let mut api = Api::from_saved().await?;
+            let endpoint_id = endpoint_by_ref(&mut api, &endpoint).await?.id;
+            let r = api
+                .client
+                .list_software_installs(api.req(ListSoftwareInstallsRequest { endpoint_id }))
+                .await
+                .map_err(status)?
+                .into_inner();
+            println!("{}", render_software_installs(&r.software_installs, json));
+        }
+        Cmd::Software {
             command: SoftwareCmd::Updates { endpoint },
         } => {
             let mut api = Api::from_saved().await?;
@@ -2622,6 +2689,31 @@ async fn wait_for(api: &mut Api, id: String, json: bool) -> anyhow::Result<ExitC
 /// Polls until the Update Install ends (and, with a reboot policy, its reboot state settles),
 /// prints it with each Update's result, and exits 0 only if it Succeeded and did not fail to
 /// reboot or come back.
+async fn wait_for_software_install(
+    api: &mut Api,
+    id: String,
+    json: bool,
+) -> anyhow::Result<ExitCode> {
+    loop {
+        let r = api
+            .client
+            .get_software_install(api.req(GetSoftwareInstallRequest { id: id.clone() }))
+            .await
+            .map_err(status)?
+            .into_inner();
+        if r.status == SoftwareInstallStatus::Running as i32 {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            continue;
+        }
+        println!("{}", render_software_install(&r, json));
+        return Ok(if software_install_succeeded(&r) {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        });
+    }
+}
+
 async fn wait_for_update_install(
     api: &mut Api,
     id: String,

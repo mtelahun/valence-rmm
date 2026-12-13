@@ -1,0 +1,326 @@
+//! Software installs: winget applications installed or upgraded on one Windows Endpoint. Sent
+//! over a live Session, run by the Agent apart from itself, outcome stored once and
+//! acknowledged on every receipt.
+
+use chrono::Utc;
+use prost::Message;
+use serde_json::json;
+use sqlx::PgPool;
+use uuid::Uuid;
+use valencermm_proto::agent::v1::{server_message, ServerMessage, SoftwareInstallAck};
+use valencermm_proto::common::v1::{
+    Inventory, SoftwareInstallOutcome, SoftwareInstallRequest, SoftwareUpdatesState,
+};
+use valencermm_proto::operator::v1::{SoftwareInstallRecord, SoftwareInstallStatus};
+
+use crate::audit;
+use crate::operator_service::ts;
+use crate::sessions::Sessions;
+use crate::update_installs::busy_with_update_install;
+
+const MAX_IDS: usize = 50;
+const MAX_ID_LEN: usize = 128;
+
+#[derive(Debug, thiserror::Error)]
+pub enum RequestError {
+    #[error("no such Endpoint")]
+    NotFound,
+    #[error("{0}")]
+    Invalid(&'static str),
+    #[error(transparent)]
+    Db(#[from] sqlx::Error),
+}
+
+pub struct NewSoftwareInstall {
+    pub endpoint_id: Uuid,
+    pub operator_username: String,
+    pub ids: Vec<String>,
+    pub all: bool,
+}
+
+/// Whether `id` is a winget id that is safe to put on a command line (never led by `-`, which
+/// winget could read as an option).
+pub fn valid_id(id: &str) -> bool {
+    !id.starts_with('-')
+        && (1..=MAX_ID_LEN).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
+}
+
+/// The ids without duplicates, in order, or why they are not acceptable.
+fn checked_ids(ids: Vec<String>) -> Result<Vec<String>, RequestError> {
+    let mut seen = std::collections::HashSet::new();
+    let ids: Vec<String> = ids.into_iter().filter(|i| seen.insert(i.clone())).collect();
+    if ids.is_empty() {
+        return Err(RequestError::Invalid("give at least one id, or all"));
+    }
+    if ids.iter().any(|i| !valid_id(i)) {
+        return Err(RequestError::Invalid(
+            "an id must be 1 to 128 characters of letters, digits, . _ + -",
+        ));
+    }
+    if ids.len() > MAX_IDS {
+        return Err(RequestError::Invalid("at most 50 ids per request"));
+    }
+    Ok(ids)
+}
+
+/// Records the Software install and sends it to the Endpoint's live Session. Never queued: a
+/// refusal (Offline, not available, busy, nothing to install) is stored as a record in that
+/// status, sent nowhere and not audited. Returns the record's id.
+pub async fn request(
+    pool: &PgPool,
+    sessions: &Sessions,
+    new: NewSoftwareInstall,
+) -> Result<Uuid, RequestError> {
+    // Explicit ids are not even checked when `all` is set.
+    let explicit = if new.all {
+        Vec::new()
+    } else {
+        checked_ids(new.ids.clone())?
+    };
+    let (environment_id, hostname, state, inventory): (Uuid, String, Option<i32>, Option<Vec<u8>>) =
+        sqlx::query_as(
+            "SELECT e.environment_id, e.hostname, e.software_updates_state,
+                    (SELECT inventory FROM inventories WHERE endpoint_id = e.id
+                     ORDER BY received_at DESC, id DESC LIMIT 1)
+             FROM endpoints e WHERE e.id = $1",
+        )
+        .bind(new.endpoint_id)
+        .fetch_optional(pool)
+        .await?
+        .ok_or(RequestError::NotFound)?;
+    let windows = inventory
+        .and_then(|b| Inventory::decode(b.as_slice()).ok())
+        .and_then(|i| i.os)
+        .is_some_and(|os| os.family == "windows");
+    let id = Uuid::now_v7();
+    let (n, h, e) = (&new, &hostname, &explicit);
+    let refuse = |status| async move {
+        insert(pool, id, n, h, e, status, None).await?;
+        Ok::<_, RequestError>(id)
+    };
+
+    let Some(outbound) = sessions.sender(new.endpoint_id) else {
+        return refuse(SoftwareInstallStatus::SkippedOffline).await;
+    };
+    if !windows || state != Some(SoftwareUpdatesState::Known as i32) {
+        return refuse(SoftwareInstallStatus::NotAvailable).await;
+    }
+    if busy_with_update_install(pool, new.endpoint_id).await? {
+        return refuse(SoftwareInstallStatus::RejectedBusy).await;
+    }
+    let ids = if new.all {
+        // The Software updates the Endpoint lists now (what ListSoftwareUpdates reads).
+        let listed: Vec<String> = sqlx::query_scalar(
+            "SELECT winget_id FROM software_updates WHERE endpoint_id = $1 ORDER BY winget_id",
+        )
+        .bind(new.endpoint_id)
+        .fetch_all(pool)
+        .await?;
+        if listed.is_empty() {
+            return refuse(SoftwareInstallStatus::NothingToInstall).await;
+        }
+        listed
+    } else {
+        explicit.clone()
+    };
+
+    // The partial unique index decides "busy" between two Software installs, so two concurrent
+    // requests cannot both pass. Stored before sending so a fast outcome always finds its row.
+    match insert(
+        pool,
+        id,
+        &new,
+        &hostname,
+        &ids,
+        SoftwareInstallStatus::Running,
+        Some(environment_id),
+    )
+    .await
+    {
+        Ok(()) => {}
+        Err(sqlx::Error::Database(db)) if db.is_unique_violation() => {
+            return refuse(SoftwareInstallStatus::RejectedBusy).await;
+        }
+        Err(e) => return Err(e.into()),
+    }
+
+    let message = ServerMessage {
+        message: Some(server_message::Message::SoftwareInstall(
+            SoftwareInstallRequest {
+                id: id.to_string(),
+                ids,
+            },
+        )),
+    };
+    if outbound.send(Ok(message)).await.is_err() {
+        // The Session closed between lookup and send: it never reached the Agent. The audit
+        // entry stays: the request was accepted.
+        sqlx::query("UPDATE software_installs SET status = $2 WHERE id = $1")
+            .bind(id)
+            .bind(SoftwareInstallStatus::SkippedOffline as i16)
+            .execute(pool)
+            .await?;
+    }
+    Ok(id)
+}
+
+/// Stores the record; with an `environment_id` (an accepted request) also its audit entry, in
+/// one transaction.
+async fn insert(
+    pool: &PgPool,
+    id: Uuid,
+    new: &NewSoftwareInstall,
+    hostname: &str,
+    ids: &[String],
+    status: SoftwareInstallStatus,
+    environment_id: Option<Uuid>,
+) -> sqlx::Result<()> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "INSERT INTO software_installs (id, endpoint_id, endpoint_hostname, operator_username,
+                                        status, ids)
+         VALUES ($1, $2, $3, $4, $5, $6)",
+    )
+    .bind(id)
+    .bind(new.endpoint_id)
+    .bind(hostname)
+    .bind(&new.operator_username)
+    .bind(status as i16)
+    .bind(ids)
+    .execute(&mut *tx)
+    .await?;
+    if environment_id.is_some() {
+        audit::record(
+            &mut *tx,
+            audit::Entry {
+                actor: &new.operator_username,
+                action: audit::INSTALL_SOFTWARE,
+                environment_id,
+                target_id: Some(new.endpoint_id),
+                target_name: hostname,
+                detail: json!({"software_install_id": id.to_string(), "ids": ids}),
+            },
+        )
+        .await?;
+    }
+    tx.commit().await
+}
+
+/// Whether a Software install is unfinished on the Endpoint.
+pub async fn running(pool: &PgPool, endpoint_id: Uuid) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM software_installs WHERE endpoint_id = $1 AND status = $2)",
+    )
+    .bind(endpoint_id)
+    .bind(SoftwareInstallStatus::Running as i16)
+    .fetch_one(pool)
+    .await
+}
+
+/// Stores an Agent outcome. Only the Endpoint it was sent to can end it, and only once: a resent
+/// outcome is ignored. A reboot-required result sets the Endpoint's Reboot required to yes, and
+/// the fresh Software updates are stored as the Agent's report of them is.
+pub async fn record_outcome(
+    pool: &PgPool,
+    endpoint_id: Uuid,
+    outcome: &SoftwareInstallOutcome,
+) -> sqlx::Result<()> {
+    let Ok(id) = outcome.id.parse::<Uuid>() else {
+        return Ok(()); // Not one of ours.
+    };
+    let results: Vec<_> = outcome
+        .results
+        .iter()
+        .map(|r| {
+            json!({"winget_id": r.winget_id, "kind": r.kind, "hresult": r.hresult,
+                   "reboot_required": r.reboot_required})
+        })
+        .collect();
+    let stored = sqlx::query(
+        "UPDATE software_installs SET status = $3, results = $4, finished_at = $5
+         WHERE id = $1 AND endpoint_id = $2 AND status = $6",
+    )
+    .bind(id)
+    .bind(endpoint_id)
+    .bind(SoftwareInstallStatus::Finished as i16)
+    .bind(serde_json::Value::Array(results))
+    .bind(crate::ingest::agent_time(outcome.finished_at.as_ref()))
+    .bind(SoftwareInstallStatus::Running as i16)
+    .execute(pool)
+    .await?;
+    if stored.rows_affected() == 0 {
+        return Ok(());
+    }
+    if outcome.results.iter().any(|r| r.reboot_required) {
+        sqlx::query(
+            "UPDATE endpoints SET reboot_required = $1, reboot_required_since = now()
+             WHERE id = $2",
+        )
+        .bind(valencermm_proto::common::v1::RebootRequired::Yes as i16)
+        .bind(endpoint_id)
+        .execute(pool)
+        .await?;
+    }
+    if let Some(updates) = &outcome.updates {
+        crate::ingest::software_updates(pool, endpoint_id, updates).await?;
+    }
+    Ok(())
+}
+
+/// The acknowledgement of a stored outcome, sent on every receipt.
+pub fn ack(id: String) -> ServerMessage {
+    ServerMessage {
+        message: Some(server_message::Message::SoftwareInstallAck(
+            SoftwareInstallAck { id },
+        )),
+    }
+}
+
+#[derive(sqlx::FromRow)]
+pub struct Row {
+    id: Uuid,
+    pub endpoint_id: Uuid,
+    endpoint_hostname: String,
+    operator_username: String,
+    status: i16,
+    created_at: chrono::DateTime<Utc>,
+    finished_at: Option<chrono::DateTime<Utc>>,
+    ids: Vec<String>,
+    results: serde_json::Value,
+}
+
+pub const SELECT: &str = "SELECT id, endpoint_id, endpoint_hostname, operator_username, status,
+        created_at, finished_at, ids, results FROM software_installs";
+
+impl Row {
+    pub fn into_record(self) -> SoftwareInstallRecord {
+        let field = |r: &serde_json::Value, k: &str| r.get(k).cloned().unwrap_or_default();
+        let results = self
+            .results
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        SoftwareInstallRecord {
+            id: self.id.to_string(),
+            endpoint_id: self.endpoint_id.to_string(),
+            endpoint_hostname: self.endpoint_hostname,
+            operator_username: self.operator_username,
+            created_at: Some(ts(self.created_at)),
+            status: self.status.into(),
+            finished_at: self.finished_at.map(ts),
+            ids: self.ids,
+            results: results
+                .iter()
+                .map(|r| valencermm_proto::common::v1::SoftwareInstallResult {
+                    winget_id: field(r, "winget_id").as_str().unwrap_or_default().into(),
+                    kind: field(r, "kind").as_i64().unwrap_or_default() as i32,
+                    hresult: field(r, "hresult").as_i64().map(|n| n as i32),
+                    reboot_required: field(r, "reboot_required").as_bool().unwrap_or_default(),
+                })
+                .collect(),
+        }
+    }
+}

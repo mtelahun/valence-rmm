@@ -9,6 +9,7 @@ pub const REVOKE_ENDPOINT: &str = "revoke_endpoint";
 pub const DELETE_ENVIRONMENT: &str = "delete_environment";
 pub const DELETE_ENDPOINT: &str = "delete_endpoint";
 pub const INSTALL_UPDATES: &str = "install_updates";
+pub const INSTALL_SOFTWARE: &str = "install_software";
 pub const UPDATE_AGENT: &str = "update_agent";
 pub const CREATE_HOLD: &str = "create_hold";
 pub const REMOVE_HOLD: &str = "remove_hold";

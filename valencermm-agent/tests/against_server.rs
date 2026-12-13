@@ -164,8 +164,16 @@ async fn heartbeats_keep_the_session_alive(pool: PgPool) {
 
     let outbox = Arc::new(valencermm_agent::commands::Outbox::default());
     let installer = Installer::new(dir.path(), update_install::System);
+    let software_installer = valencermm_agent::software_install::SoftwareInstaller::new(dir.path());
     let session = tokio::spawn(async move {
-        session::session_once(&paired, &outbox, &installer, &Default::default()).await
+        session::session_once(
+            &paired,
+            &outbox,
+            &installer,
+            &software_installer,
+            &Default::default(),
+        )
+        .await
     });
     eventually("Endpoint Online", || server.sessions.is_online(ep)).await;
     // Three times the offline timeout: without heartbeats the Server would have closed it.

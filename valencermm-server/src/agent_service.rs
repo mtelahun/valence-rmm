@@ -19,7 +19,7 @@ use valencermm_proto::agent::v1::{
 use crate::auth::internal;
 use crate::ca::{Ca, IssuedCert};
 use crate::sessions::{Registration, Sessions, Settings};
-use crate::{agent_updates, commands, ingest, pairing, update_installs};
+use crate::{agent_updates, commands, ingest, pairing, software_installs, update_installs};
 
 /// Agents older than this protocol version are refused at Hello.
 pub const MIN_PROTOCOL_VERSION: u32 = 1;
@@ -271,6 +271,20 @@ async fn run_session(
                         }
                         Err(e) => log_err(Err(e)),
                     },
+                    Err(e) => log_err(Err(e)),
+                }
+            }
+            // The record is Running from the moment it is sent, so this is only a sign of life.
+            Some(agent_message::Message::SoftwareInstallStarted(_)) => {}
+            Some(agent_message::Message::SoftwareInstallOutcome(outcome)) => {
+                // Acknowledged on every receipt (duplicates too) once stored, as for Update
+                // Installs.
+                match software_installs::record_outcome(&pool, endpoint_id, &outcome).await {
+                    Ok(()) => {
+                        if let Some(outbound) = sessions.sender(endpoint_id) {
+                            let _ = outbound.send(Ok(software_installs::ack(outcome.id))).await;
+                        }
+                    }
                     Err(e) => log_err(Err(e)),
                 }
             }

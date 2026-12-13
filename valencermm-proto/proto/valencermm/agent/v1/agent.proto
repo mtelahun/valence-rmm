@@ -64,6 +64,9 @@ message AgentMessage {
     // The Agent could not update itself; it keeps running its current version.
     AgentUpdateFailed agent_update_failed = 13;
     valencermm.common.v1.SoftwareUpdates software_updates = 14;
+    SoftwareInstallStarted software_install_started = 15;
+    // Resent until the Server acknowledges it with SoftwareInstallAck.
+    valencermm.common.v1.SoftwareInstallOutcome software_install_outcome = 16;
   }
 }
 
@@ -89,6 +92,11 @@ message UpdateInstallStarted {
   string id = 1;
 }
 
+// The Software install's one-shot task has started.
+message SoftwareInstallStarted {
+  string id = 1;
+}
+
 message ServerMessage {
   oneof message {
     HelloAck hello_ack = 1;
@@ -98,6 +106,8 @@ message ServerMessage {
     UpdateInstallAck update_install_ack = 5;
     CheckUpdatesRequest check_updates_request = 6;
     AgentUpdateRequest agent_update = 7;
+    valencermm.common.v1.SoftwareInstallRequest software_install = 8;
+    SoftwareInstallAck software_install_ack = 9;
   }
 }
 
@@ -160,4 +170,9 @@ message DownloadAgentRequest {
 
 message DownloadAgentChunk {
   bytes data = 1;
+}
+
+// The Server stored the SoftwareInstallOutcome with this id; the Agent stops resending it.
+message SoftwareInstallAck {
+  string id = 1;
 }
