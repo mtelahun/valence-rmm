@@ -29,6 +29,7 @@ use crate::operators::{
 };
 use crate::pairing;
 use crate::sessions::{LiveError, Sessions};
+use crate::software_installs::{self, NewSoftwareInstall};
 use crate::update_installs::{self, NewUpdateInstall, RequestError};
 use crate::update_policy_runs;
 use crate::update_window;
@@ -2089,6 +2090,71 @@ impl OperatorService for OperatorApi {
         }))
     }
 
+    async fn install_software(
+        &self,
+        req: Request<InstallSoftwareRequest>,
+    ) -> Result<Response<SoftwareInstallRecord>, Status> {
+        let operator = authenticate(&self.pool, &req).await?;
+        let req = req.into_inner();
+        let endpoint_id = parse_id(&req.endpoint_id, "endpoint_id")?;
+        self.require_endpoint(&operator, endpoint_id).await?;
+        let new = NewSoftwareInstall {
+            endpoint_id,
+            operator_username: operator.username,
+            ids: req.ids,
+            all: req.all,
+        };
+        let id = match software_installs::request(&self.pool, &self.sessions, new).await {
+            Ok(id) => id,
+            Err(software_installs::RequestError::NotFound) => return Err(no_endpoint()),
+            Err(e @ software_installs::RequestError::Invalid(_)) => {
+                return Err(Status::invalid_argument(e.to_string()))
+            }
+            Err(software_installs::RequestError::Db(e)) => return Err(internal(e)),
+        };
+        Ok(Response::new(self.software_install(id).await?))
+    }
+
+    async fn get_software_install(
+        &self,
+        req: Request<GetSoftwareInstallRequest>,
+    ) -> Result<Response<SoftwareInstallRecord>, Status> {
+        let operator = authenticate(&self.pool, &req).await?;
+        let id = parse_id(&req.into_inner().id, "id")?;
+        let record = self.software_install(id).await?;
+        // As for Update Installs: a deleted Endpoint's records are for Admins only.
+        self.require_endpoint(&operator, record.endpoint_id.parse().map_err(internal)?)
+            .await
+            .map_err(|e| match e.code() {
+                tonic::Code::NotFound => Status::permission_denied("that Endpoint was deleted"),
+                _ => e,
+            })?;
+        Ok(Response::new(record))
+    }
+
+    async fn list_software_installs(
+        &self,
+        req: Request<ListSoftwareInstallsRequest>,
+    ) -> Result<Response<ListSoftwareInstallsResponse>, Status> {
+        let operator = authenticate(&self.pool, &req).await?;
+        let endpoint_id = parse_id(&req.into_inner().endpoint_id, "endpoint_id")?;
+        self.require_endpoint(&operator, endpoint_id).await?;
+        let rows: Vec<software_installs::Row> = sqlx::query_as(&format!(
+            "{} WHERE endpoint_id = $1 ORDER BY id DESC",
+            software_installs::SELECT
+        ))
+        .bind(endpoint_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(internal)?;
+        Ok(Response::new(ListSoftwareInstallsResponse {
+            software_installs: rows
+                .into_iter()
+                .map(software_installs::Row::into_record)
+                .collect(),
+        }))
+    }
+
     async fn list_audit_log(
         &self,
         req: Request<ListAuditLogRequest>,
@@ -3979,6 +4045,17 @@ impl OperatorApi {
         Ok(rows.into_iter().map(agent_update_from_row).collect())
     }
 
+    async fn software_install(&self, id: Uuid) -> Result<SoftwareInstallRecord, Status> {
+        let row: software_installs::Row =
+            sqlx::query_as(&format!("{} WHERE id = $1", software_installs::SELECT))
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(internal)?
+                .ok_or_else(|| Status::not_found("no such Software install"))?;
+        Ok(row.into_record())
+    }
+
     async fn update_install(&self, id: Uuid) -> Result<UpdateInstallRecord, Status> {
         let row: UpdateInstallRow =
             sqlx::query_as(&format!("{UPDATE_INSTALL_SELECT} WHERE id = $1"))
@@ -4085,7 +4162,7 @@ fn parse_id(s: &str, field: &str) -> Result<Uuid, Status> {
         .map_err(|_| Status::invalid_argument(format!("{field} is not a valid id")))
 }
 
-fn ts(t: DateTime<Utc>) -> prost_types::Timestamp {
+pub(crate) fn ts(t: DateTime<Utc>) -> prost_types::Timestamp {
     prost_types::Timestamp {
         seconds: t.timestamp(),
         nanos: t.timestamp_subsec_nanos() as i32,
@@ -5316,6 +5393,338 @@ mod tests {
             .unwrap();
     }
 
+    /// A Windows Endpoint with winget, whose Software updates are `ids`.
+    async fn windows_with_software_updates(pool: &PgPool, ep: Uuid, ids: &[&str]) {
+        set_os_family(pool, ep, "windows").await;
+        sqlx::query("UPDATE endpoints SET software_updates_state = 2 WHERE id = $1")
+            .bind(ep)
+            .execute(pool)
+            .await
+            .unwrap();
+        for id in ids {
+            sqlx::query(
+                "INSERT INTO software_updates (endpoint_id, winget_id, name, installed, available, source)
+                 VALUES ($1, $2, $2, '1', '2', 'winget')",
+            )
+            .bind(ep)
+            .bind(id)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+    }
+
+    async fn software_install_audits(pool: &PgPool) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action = 'install_software'")
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    #[sqlx::test]
+    async fn software_install_refusals_are_stored_and_send_nothing(pool: PgPool) {
+        let (mut client, pool, sessions) = start_with_sessions(pool).await;
+        let token = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let eps = env_and_endpoints(&pool, &["off", "lin", "nowinget", "busy", "empty"]).await;
+        let install = |ep: Uuid, all: bool| {
+            authed(
+                InstallSoftwareRequest {
+                    endpoint_id: ep.to_string(),
+                    ids: if all { vec![] } else { vec!["Git.Git".into()] },
+                    all,
+                },
+                &token,
+            )
+        };
+        let status = |r: SoftwareInstallRecord| r.status;
+
+        // Offline.
+        windows_with_software_updates(&pool, eps[0], &["A.A"]).await;
+        let r = client
+            .install_software(install(eps[0], false))
+            .await
+            .unwrap();
+        assert_eq!(
+            status(r.into_inner()),
+            SoftwareInstallStatus::SkippedOffline as i32
+        );
+
+        // Not Windows, and Windows without winget.
+        let (mut rx1, _reg1) = online(&sessions, eps[1]);
+        set_os_family(&pool, eps[1], "linux").await;
+        let r = client
+            .install_software(install(eps[1], false))
+            .await
+            .unwrap();
+        assert_eq!(
+            status(r.into_inner()),
+            SoftwareInstallStatus::NotAvailable as i32
+        );
+        let (mut rx2, _reg2) = online(&sessions, eps[2]);
+        set_os_family(&pool, eps[2], "windows").await;
+        sqlx::query("UPDATE endpoints SET software_updates_state = 1 WHERE id = $1")
+            .bind(eps[2])
+            .execute(&pool)
+            .await
+            .unwrap();
+        let r = client
+            .install_software(install(eps[2], false))
+            .await
+            .unwrap();
+        assert_eq!(
+            status(r.into_inner()),
+            SoftwareInstallStatus::NotAvailable as i32
+        );
+
+        // A running Update Install, then a running Software install.
+        let (mut rx3, _reg3) = online(&sessions, eps[3]);
+        windows_with_software_updates(&pool, eps[3], &["A.A"]).await;
+        sqlx::query(
+            "INSERT INTO update_installs (id, endpoint_id, endpoint_hostname, operator_username,
+                                          selection, reboot, status)
+             VALUES ($1, $2, 'busy', 'x', 1, 1, 2)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(eps[3])
+        .execute(&pool)
+        .await
+        .unwrap();
+        let r = client
+            .install_software(install(eps[3], false))
+            .await
+            .unwrap();
+        assert_eq!(
+            status(r.into_inner()),
+            SoftwareInstallStatus::RejectedBusy as i32
+        );
+        sqlx::query("UPDATE update_installs SET status = 3")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let first = client
+            .install_software(install(eps[3], false))
+            .await
+            .unwrap();
+        assert_eq!(
+            status(first.into_inner()),
+            SoftwareInstallStatus::Running as i32
+        );
+        let r = client
+            .install_software(install(eps[3], false))
+            .await
+            .unwrap();
+        assert_eq!(
+            status(r.into_inner()),
+            SoftwareInstallStatus::RejectedBusy as i32
+        );
+        // ...which also makes an Update Install busy.
+        let r = client
+            .install_updates(authed(
+                InstallUpdatesRequest {
+                    endpoint_id: eps[3].to_string(),
+                    security_only: false,
+                    reboot: RebootPolicy::Never as i32,
+                },
+                &token,
+            ))
+            .await;
+        assert_eq!(
+            r.unwrap().into_inner().status,
+            UpdateInstallStatus::RejectedBusy as i32
+        );
+
+        // `all` with nothing listed.
+        let (mut rx4, _reg4) = online(&sessions, eps[4]);
+        windows_with_software_updates(&pool, eps[4], &[]).await;
+        let r = client
+            .install_software(install(eps[4], true))
+            .await
+            .unwrap();
+        assert_eq!(
+            status(r.into_inner()),
+            SoftwareInstallStatus::NothingToInstall as i32
+        );
+
+        for rx in [&mut rx1, &mut rx2, &mut rx4] {
+            assert!(rx.try_recv().is_err(), "nothing is sent for a refusal");
+        }
+        // Only the one that started sent a request, and only it was audited.
+        assert!(matches!(
+            rx3.try_recv().unwrap().unwrap().message,
+            Some(server_message::Message::SoftwareInstall(_))
+        ));
+        assert!(rx3.try_recv().is_err());
+        assert_eq!(software_install_audits(&pool).await, 1);
+    }
+
+    #[sqlx::test]
+    async fn software_install_all_and_ids_are_validated_and_audited(pool: PgPool) {
+        let (mut client, pool, sessions) = start_with_sessions(pool).await;
+        let token = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let ep = env_and_endpoints(&pool, &["w"]).await[0];
+        windows_with_software_updates(&pool, ep, &["B.B", "A.A"]).await;
+        let (mut rx, _reg) = online(&sessions, ep);
+        let install = |ids: Vec<String>, all: bool| {
+            authed(
+                InstallSoftwareRequest {
+                    endpoint_id: ep.to_string(),
+                    ids,
+                    all,
+                },
+                &token,
+            )
+        };
+
+        let mut bad: Vec<Vec<String>> = vec![vec![], vec![String::new()], vec!["a".repeat(129)]];
+        for id in ["a b", "a;b", "a&b", "a\"b", "a'b", "a\nb"] {
+            bad.push(vec![id.into()]);
+        }
+        bad.push((0..51).map(|i| format!("App.N{i}")).collect());
+        for ids in bad {
+            let e = client.install_software(install(ids.clone(), false)).await;
+            assert_eq!(
+                e.unwrap_err().code(),
+                tonic::Code::InvalidArgument,
+                "{ids:?}"
+            );
+        }
+        let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM software_installs")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!((stored, software_install_audits(&pool).await), (0, 0));
+        assert!(rx.try_recv().is_err());
+
+        // `all` sends exactly the listed ids (explicit ids are ignored), and is audited once.
+        let r = client
+            .install_software(install(vec!["Ignored.Id".into()], true))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(r.status, SoftwareInstallStatus::Running as i32);
+        assert_eq!(r.ids, ["A.A", "B.B"]);
+        let Some(server_message::Message::SoftwareInstall(sent)) =
+            rx.recv().await.unwrap().unwrap().message
+        else {
+            panic!("expected a SoftwareInstall");
+        };
+        assert_eq!(
+            (sent.id.as_str(), sent.ids),
+            (r.id.as_str(), vec!["A.A".to_string(), "B.B".into()])
+        );
+        let (actor, target, detail): (String, Uuid, serde_json::Value) = sqlx::query_as(
+            "SELECT actor, target_id, detail FROM audit_log WHERE action = 'install_software'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!((actor.as_str(), target), ("admin", ep));
+        assert_eq!(detail["ids"], json!(["A.A", "B.B"]));
+    }
+
+    #[sqlx::test]
+    async fn software_install_outcome_is_stored_once_and_listed(pool: PgPool) {
+        use valencermm_proto::common::v1::{
+            SoftwareInstallOutcome, SoftwareInstallResult, SoftwareInstallResultKind,
+        };
+        let (mut client, pool, sessions) = start_with_sessions(pool).await;
+        let token = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let eps = env_and_endpoints(&pool, &["w", "other"]).await;
+        windows_with_software_updates(&pool, eps[0], &["A.A"]).await;
+        let (_rx, _reg) = online(&sessions, eps[0]);
+        let reboot = |pool: PgPool, ep: Uuid| async move {
+            sqlx::query_scalar::<_, Option<i16>>(
+                "SELECT reboot_required FROM endpoints WHERE id = $1",
+            )
+            .bind(ep)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        };
+        let result = |id: &str, kind: SoftwareInstallResultKind, reboot_required: bool| {
+            SoftwareInstallResult {
+                winget_id: id.into(),
+                kind: kind as i32,
+                hresult: None,
+                reboot_required,
+            }
+        };
+
+        for (with_reboot, expected) in [(false, None), (true, Some(RebootRequired::Yes as i16))] {
+            let first = client
+                .install_software(authed(
+                    InstallSoftwareRequest {
+                        endpoint_id: eps[0].to_string(),
+                        ids: vec!["A.A".into()],
+                        all: false,
+                    },
+                    &token,
+                ))
+                .await
+                .unwrap()
+                .into_inner();
+            let outcome = SoftwareInstallOutcome {
+                id: first.id.clone(),
+                results: vec![
+                    result("A.A", SoftwareInstallResultKind::Installed, with_reboot),
+                    SoftwareInstallResult {
+                        hresult: Some(-1),
+                        ..result("B.B", SoftwareInstallResultKind::Failed, false)
+                    },
+                ],
+                finished_at: Some(ts(Utc::now())),
+                ..Default::default()
+            };
+            software_installs::record_outcome(&pool, eps[0], &outcome)
+                .await
+                .unwrap();
+            // A resent outcome, and one from another Endpoint, change nothing.
+            let changed = SoftwareInstallOutcome {
+                results: vec![],
+                ..outcome.clone()
+            };
+            software_installs::record_outcome(&pool, eps[0], &changed)
+                .await
+                .unwrap();
+            software_installs::record_outcome(&pool, eps[1], &changed)
+                .await
+                .unwrap();
+            let got = client
+                .get_software_install(authed(GetSoftwareInstallRequest { id: first.id }, &token))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(got.status, SoftwareInstallStatus::Finished as i32);
+            assert!(got.finished_at.is_some());
+            assert_eq!(got.results, outcome.results);
+            assert_eq!(reboot(pool.clone(), eps[0]).await, expected);
+        }
+        let listed = client
+            .list_software_installs(authed(
+                ListSoftwareInstallsRequest {
+                    endpoint_id: eps[0].to_string(),
+                },
+                &token,
+            ))
+            .await
+            .unwrap()
+            .into_inner()
+            .software_installs;
+        assert_eq!(listed.len(), 2);
+        assert!(listed[0].id > listed[1].id, "newest first");
+        let other = client
+            .list_software_installs(authed(
+                ListSoftwareInstallsRequest {
+                    endpoint_id: eps[1].to_string(),
+                },
+                &token,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(other.software_installs.is_empty());
+    }
+
     #[sqlx::test]
     async fn update_installs_accept_every_reboot_policy_and_report_the_reboot_state(pool: PgPool) {
         let (mut client, pool, sessions) = start_with_sessions(pool).await;
@@ -6410,7 +6819,12 @@ mod tests {
         env: Uuid,
     ) -> Vec<(&'static str, bool)> {
         let ep = Uuid::now_v7();
-        let (cmd, pt, ui) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        let (cmd, pt, ui, si) = (
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+        );
         sqlx::query("INSERT INTO endpoints (id, environment_id, hostname) VALUES ($1, $2, 'h')")
             .bind(ep)
             .bind(env)
@@ -6447,12 +6861,23 @@ mod tests {
         .execute(pool)
         .await
         .unwrap();
-        let (env, ep, cmd, pt, ui) = (
+        sqlx::query(
+            "INSERT INTO software_installs (id, endpoint_id, endpoint_hostname, operator_username,
+                                            status)
+             VALUES ($1, $2, 'h', 'x', 2)",
+        )
+        .bind(si)
+        .bind(ep)
+        .execute(pool)
+        .await
+        .unwrap();
+        let (env, ep, cmd, pt, ui, si) = (
             env.to_string(),
             ep.to_string(),
             cmd.to_string(),
             pt.to_string(),
             ui.to_string(),
+            si.to_string(),
         );
         let denied = |r: Result<(), Status>| {
             r.err()
@@ -6670,6 +7095,45 @@ mod tests {
                                 endpoint_id: Some(ep.clone()),
                                 page_size: 0,
                                 page_token: String::new(),
+                            },
+                            token,
+                        ))
+                        .await
+                        .map(drop),
+                ),
+            ),
+            (
+                "install_software",
+                denied(
+                    client
+                        .install_software(authed(
+                            InstallSoftwareRequest {
+                                endpoint_id: ep.clone(),
+                                ids: vec!["Git.Git".into()],
+                                all: false,
+                            },
+                            token,
+                        ))
+                        .await
+                        .map(drop),
+                ),
+            ),
+            (
+                "get_software_install",
+                denied(
+                    client
+                        .get_software_install(authed(GetSoftwareInstallRequest { id: si }, token))
+                        .await
+                        .map(drop),
+                ),
+            ),
+            (
+                "list_software_installs",
+                denied(
+                    client
+                        .list_software_installs(authed(
+                            ListSoftwareInstallsRequest {
+                                endpoint_id: ep.clone(),
                             },
                             token,
                         ))

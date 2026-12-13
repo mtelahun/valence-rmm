@@ -19,6 +19,7 @@ pub mod pairing;
 pub mod resource_alerts;
 pub mod service_alerts;
 pub mod sessions;
+pub mod software_installs;
 pub mod update_installs;
 pub mod update_policy_runs;
 pub mod update_window;

@@ -33,6 +33,18 @@ pub enum RequestError {
     Db(#[from] sqlx::Error),
 }
 
+/// Whether an Update Install is unfinished on the Endpoint.
+pub async fn busy_with_update_install(pool: &PgPool, endpoint_id: Uuid) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM update_installs WHERE endpoint_id = $1 AND status IN ($2, $3))",
+    )
+    .bind(endpoint_id)
+    .bind(UpdateInstallStatus::Requested as i16)
+    .bind(UpdateInstallStatus::Running as i16)
+    .fetch_one(pool)
+    .await
+}
+
 pub struct NewUpdateInstall {
     pub endpoint_id: Uuid,
     pub operator_username: String,
@@ -106,6 +118,19 @@ pub async fn request(
         .await?;
         return Ok((id, UpdateInstallStatus::SkippedOffline));
     };
+    // A running Software install also makes this one busy.
+    if crate::software_installs::running(pool, new.endpoint_id).await? {
+        insert(
+            pool,
+            id,
+            environment_id,
+            &new,
+            &held,
+            UpdateInstallStatus::RejectedBusy,
+        )
+        .await?;
+        return Ok((id, UpdateInstallStatus::RejectedBusy));
+    }
     // The partial unique index decides "busy", so two concurrent requests cannot both pass.
     // Stored before sending so a fast "started" or outcome always finds its row.
     match insert(

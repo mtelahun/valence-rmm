@@ -267,6 +267,52 @@ message UpdateResult {
   optional int32 exit_code = 3;
 }
 
+// An Operator's request to install or upgrade winget applications on a Windows Endpoint. Runs at
+// most once.
+message SoftwareInstallRequest {
+  // Server-generated UUIDv7.
+  string id = 1;
+  // Validated by the Server and again by the Agent: winget ids, run one at a time, in order.
+  repeated string ids = 2;
+}
+
+enum SoftwareInstallResultKind {
+  SOFTWARE_INSTALL_RESULT_KIND_UNSPECIFIED = 0;
+  // The application was not installed before.
+  SOFTWARE_INSTALL_RESULT_KIND_INSTALLED = 1;
+  // The application was installed before.
+  SOFTWARE_INSTALL_RESULT_KIND_UPGRADED = 2;
+  SOFTWARE_INSTALL_RESULT_KIND_ALREADY_UP_TO_DATE = 3;
+  SOFTWARE_INSTALL_RESULT_KIND_NOT_FOUND = 4;
+  // winget exited with another code (`hresult`), or could not be run: when winget cannot be found
+  // on the Endpoint the outcome still finishes, with every id failed and no `hresult`.
+  SOFTWARE_INSTALL_RESULT_KIND_FAILED = 5;
+  // The 30 minutes for this application ran out and its process tree was killed.
+  SOFTWARE_INSTALL_RESULT_KIND_TIMED_OUT = 6;
+  // An upgrade failed and the application is no longer listed.
+  SOFTWARE_INSTALL_RESULT_KIND_REMOVED = 7;
+}
+
+message SoftwareInstallResult {
+  string winget_id = 1;
+  SoftwareInstallResultKind kind = 2;
+  // winget's exit code (the HRESULT), set when failed or removed.
+  optional int32 hresult = 3;
+  // winget said a reboot is needed to finish. The Agent never reboots.
+  bool reboot_required = 4;
+}
+
+// Resent until the Server acknowledges it with SoftwareInstallAck. One result per requested id,
+// in order; an id the Agent did not get to (it was interrupted) is failed.
+message SoftwareInstallOutcome {
+  string id = 1;
+  repeated SoftwareInstallResult results = 2;
+  google.protobuf.Timestamp started_at = 3;
+  google.protobuf.Timestamp finished_at = 4;
+  // The fresh Software updates check after the install; absent when it failed.
+  optional SoftwareUpdates updates = 5;
+}
+
 enum RebootRequired {
   REBOOT_REQUIRED_UNSPECIFIED = 0;
   REBOOT_REQUIRED_YES = 1;
