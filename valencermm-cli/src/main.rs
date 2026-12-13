@@ -244,17 +244,23 @@ enum SoftwareCmd {
         environment: Option<String>,
     },
     /// Uninstall winget applications from one Windows Endpoint, one at a time, by exact winget
-    /// id. The Endpoint must be Online and its Agent recent enough. Never reboots.
+    /// id. The Endpoint must be Online and its Agent recent enough. Never reboots. With
+    /// --environment, do it on every Endpoint of that Environment instead: all the positionals
+    /// are then ids, and a table shows each Endpoint's outcome (exit 0 even if some were
+    /// refused). A Server too old to uninstall across an Environment refuses and starts nothing.
     Uninstall {
-        /// Endpoint id or hostname.
+        /// Endpoint id or hostname (with --environment, the first id).
         endpoint: String,
         /// winget package ids, such as Git.Git.
-        #[arg(required = true)]
+        #[arg(required_unless_present = "environment")]
         ids: Vec<String>,
         /// Wait until it ends; exits 0 only if every application is uninstalled or was not
         /// installed.
         #[arg(long)]
         wait: bool,
+        /// Uninstall on every Endpoint of this Environment (name or id).
+        #[arg(long, conflicts_with = "wait")]
+        environment: Option<String>,
     },
     /// Software installs of an Endpoint, newest first.
     Installs {
@@ -1735,6 +1741,8 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                         environment_id,
                         ids,
                         all,
+                        action: SoftwareInstallAction::Install as i32,
+                        uninstall_ids: Vec::new(),
                     }))
                     .await
                     .map_err(status)?
@@ -1776,9 +1784,28 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     endpoint,
                     ids,
                     wait,
+                    environment,
                 },
         } => {
             let mut api = Api::from_saved().await?;
+            if let Some(environment) = environment {
+                // Every positional is an id here, so `endpoint` holds the first one.
+                let ids: Vec<String> = std::iter::once(endpoint).chain(ids).collect();
+                let environment_id = environment_id(&mut api, &environment).await?;
+                let r = api
+                    .client
+                    .install_software_on_environment(
+                        api.req(uninstall_on_environment_request(environment_id, ids)),
+                    )
+                    .await
+                    .map_err(environment_uninstall_error)?
+                    .into_inner();
+                println!(
+                    "{}",
+                    render_environment_software_installs(&r.installs, json)
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
             let endpoint_id = endpoint_by_ref(&mut api, &endpoint).await?.id;
             let r = api
                 .client
@@ -3342,6 +3369,39 @@ fn status(s: Status) -> anyhow::Error {
     anyhow::anyhow!("{} ({:?})", s.message(), s.code())
 }
 
+/// The ids go in `uninstall_ids`, not `ids`: a Server that does not know the action then sees
+/// no ids and refuses, instead of installing them on every Endpoint.
+fn uninstall_on_environment_request(
+    environment_id: String,
+    ids: Vec<String>,
+) -> InstallSoftwareOnEnvironmentRequest {
+    InstallSoftwareOnEnvironmentRequest {
+        environment_id,
+        ids: Vec::new(),
+        all: false,
+        action: SoftwareInstallAction::Uninstall as i32,
+        uninstall_ids: ids,
+    }
+}
+
+/// `access`, plus a hint for the codes a Server too old to uninstall across an Environment
+/// answers with (it also means a bad id on a current Server, so the hint says "may").
+fn environment_uninstall_error(s: Status) -> anyhow::Error {
+    let hint = matches!(
+        s.code(),
+        tonic::Code::InvalidArgument | tonic::Code::Unimplemented
+    );
+    let e = access(s);
+    if hint {
+        anyhow::anyhow!(
+            "{e}\nA Server too old to uninstall across an Environment also refuses this way. \
+             Nothing was started. If the ids are valid, upgrade the Server."
+        )
+    } else {
+        e
+    }
+}
+
 /// `status`, but a denied Environment gets a plain message. For the Alert, Notification and
 /// software commands.
 fn access(s: Status) -> anyhow::Error {
@@ -3937,6 +3997,43 @@ mod tests {
         };
         assert!(cancel(&["web-01", "0198c6d4"]));
         assert!(!cancel(&["web-01"]));
+    }
+
+    #[test]
+    fn software_uninstall_parses_endpoint_and_environment_forms() {
+        let ok = |args: &[&str]| {
+            let mut v = vec!["valencermm", "software", "uninstall"];
+            v.extend(args);
+            Cli::try_parse_from(v).is_ok()
+        };
+        assert!(ok(&["--environment", "prod", "Git.Git"]));
+        assert!(ok(&["--environment", "prod", "Git.Git", "Vim.Vim"]));
+        assert!(ok(&["web-01", "Git.Git", "--wait"]));
+        assert!(!ok(&["--environment", "prod"]));
+        assert!(!ok(&["web-01"]));
+        assert!(!ok(&["--environment", "prod", "--wait", "Git.Git"]));
+        assert!(!ok(&["--environment", "prod", "--all"]));
+    }
+
+    #[test]
+    fn environment_uninstall_request_keeps_ids_out_of_ids() {
+        let r = uninstall_on_environment_request("env".into(), vec!["Git.Git".into()]);
+        assert_eq!(r.action, SoftwareInstallAction::Uninstall as i32);
+        assert_eq!(r.uninstall_ids, ["Git.Git"]);
+        assert!(r.ids.is_empty());
+        assert!(!r.all);
+    }
+
+    #[test]
+    fn environment_uninstall_error_hints_only_for_refusal_codes() {
+        for code in [tonic::Code::InvalidArgument, tonic::Code::Unimplemented] {
+            let e = environment_uninstall_error(Status::new(code, "give at least one id"));
+            let text = format!("{e}");
+            assert!(text.contains("give at least one id"));
+            assert!(text.contains("too old to uninstall across an Environment"));
+        }
+        let e = environment_uninstall_error(Status::permission_denied("no"));
+        assert!(!format!("{e}").contains("too old"));
     }
 
     #[test]

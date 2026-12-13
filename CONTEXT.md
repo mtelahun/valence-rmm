@@ -81,7 +81,7 @@ An Operator's request that an Online Endpoint refresh its package metadata and r
 _Avoid_: Scan, refresh job
 
 **Update Install**:
-An Operator's request to install Updates on one Endpoint, ending in a result per Update. Runs apart from the Agent so it outlives an Agent restart, and is never killed. Installing across an Environment creates one Update Install per Endpoint. Has a reboot policy (never; if required, which reboots only when the Endpoint reports a reboot is required; or always, which reboots after every finished install) and, beside its result, a reboot state.
+An Operator's request to install Updates on one Endpoint, ending in a result per Update. Runs apart from the Agent so it outlives an Agent restart, and is never killed. Installing or uninstalling across an Environment creates one Update Install per Endpoint. Has a reboot policy (never; if required, which reboots only when the Endpoint reports a reboot is required; or always, which reboots after every finished install) and, beside its result, a reboot state.
 _Avoid_: Patch job, deployment
 
 **Reboot state**:

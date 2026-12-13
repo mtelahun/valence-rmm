@@ -1010,6 +1010,21 @@ mod tests {
         assert!(lines[1].contains("i-1"));
         assert!(lines[2].contains("web-02") && lines[2].contains("rejected (busy)"));
         assert!(!lines[2].contains("i-1"));
+        // Uninstall records read the same way.
+        let mut started = record(S::Running, &[]);
+        started.action = SoftwareInstallAction::Uninstall as i32;
+        started.id = "u-1".into();
+        started.endpoint_hostname = "web-01".into();
+        let mut refused = record(S::NotAvailable, &[]);
+        refused.action = SoftwareInstallAction::Uninstall as i32;
+        refused.endpoint_hostname = "web-02".into();
+        let table = render_environment_software_installs(&[started, refused], false);
+        let lines: Vec<&str> = table.lines().collect();
+        assert!(
+            lines[1].contains("started") && lines[1].contains("u-1"),
+            "{table}"
+        );
+        assert!(lines[2].contains("not available") && !lines[2].contains("u-1"));
         assert!(software_install_accepted(&record(S::Running, &[])));
         assert!(!software_install_accepted(&record(S::RejectedBusy, &[])));
         let text = render_software_install(&record(finished, &[K::Installed, K::Failed]), false);
