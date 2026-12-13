@@ -57,9 +57,22 @@ pub async fn check() -> Option<SoftwareUpdates> {
     })
 }
 
+/// The absolute path of this machine's `winget.exe`, if it has one.
+pub fn locate() -> Option<PathBuf> {
+    let arch = if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else {
+        "x64"
+    };
+    resolve(
+        &Path::new(&std::env::var_os("ProgramW6432")?).join("WindowsApps"),
+        arch,
+    )
+}
+
 /// Runs winget with stdout captured, and returns (exit code, stdout). On the deadline the whole
 /// process tree is killed (winget starts helpers) and the result is None.
-async fn run(winget: &Path, args: &[&str], deadline: Instant) -> Option<(i32, String)> {
+pub(crate) async fn run(winget: &Path, args: &[&str], deadline: Instant) -> Option<(i32, String)> {
     let mut child = Command::new(winget)
         .args(args)
         .stdin(std::process::Stdio::null())

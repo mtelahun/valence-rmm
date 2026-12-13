@@ -19,6 +19,7 @@ use valencermm_proto::agent::v1::{
 use crate::commands::{self, Outbox};
 use crate::pairing::host;
 use crate::self_update::{self, Updater};
+use crate::software_install::SoftwareInstaller;
 use crate::state::Paired;
 use crate::telemetry;
 use crate::update_install::{self, Installer};
@@ -44,13 +45,17 @@ pub async fn run(dir: &Path) -> anyhow::Result<()> {
     // Sessions.
     let installer = Installer::new(dir, update_install::System);
     tokio::spawn(installer.clone().reattach());
+    let software_installer = SoftwareInstaller::new(dir);
+    tokio::spawn(software_installer.clone().reattach());
     let updater = Arc::new(Updater::default());
     let mut backoff = BACKOFF_MIN;
     loop {
         let started = Instant::now();
         // Reload each time: the certificate may have been renewed.
         let result = match Paired::load(dir) {
-            Ok(paired) => session_once(&paired, &outbox, &installer, &updater).await,
+            Ok(paired) => {
+                session_once(&paired, &outbox, &installer, &software_installer, &updater).await
+            }
             Err(e) => Err(e),
         };
         match result {
@@ -89,6 +94,7 @@ pub async fn session_once(
     paired: &Paired,
     outbox: &Arc<Outbox>,
     installer: &Arc<Installer<update_install::System>>,
+    software_installer: &Arc<SoftwareInstaller>,
     updater: &Arc<Updater>,
 ) -> anyhow::Result<()> {
     let mut client = AgentServiceClient::new(connect(paired).await?);
@@ -144,6 +150,7 @@ pub async fn session_once(
     let mut sent: HashSet<String> = HashSet::new();
     send_new_results(&tx, outbox, &mut sent).await?;
     send_update_install_outcome(&tx, installer).await?;
+    send_software_install_outcomes(&tx, software_installer).await?;
 
     loop {
         tokio::select! {
@@ -151,9 +158,11 @@ pub async fn session_once(
                 tx.send(message(agent_message::Message::Heartbeat(Heartbeat {}))).await?;
                 // Resent until acknowledged: the Server ignores duplicates.
                 send_update_install_outcome(&tx, installer).await?;
+                send_software_install_outcomes(&tx, software_installer).await?;
             }
             _ = outbox.added.notified() => send_new_results(&tx, outbox, &mut sent).await?,
             _ = installer.ready.notified() => send_update_install_outcome(&tx, installer).await?,
+            _ = software_installer.ready.notified() => send_software_install_outcomes(&tx, software_installer).await?,
             _ = renew_check.tick() => {
                 if let Err(e) = renew_if_due(&mut client, paired, RENEW_WITHIN).await {
                     eprintln!("certificate renewal failed (will retry): {e:#}");
@@ -189,6 +198,11 @@ pub async fn session_once(
                         tokio::spawn(installer.clone().request(req, tx.clone()));
                     }
                     Some(server_message::Message::UpdateInstallAck(ack)) => installer.acknowledge(&ack.id, ack.reboot_deferred, &tx).await,
+                    // Runs apart from the Session too; the outcome is recorded and resent.
+                    Some(server_message::Message::SoftwareInstall(req)) => {
+                        tokio::spawn(software_installer.clone().request(req, tx.clone()));
+                    }
+                    Some(server_message::Message::SoftwareInstallAck(ack)) => software_installer.acknowledge(&ack.id).await,
                     // Restarts the Agent on success; an error goes back on this Session.
                     Some(server_message::Message::AgentUpdate(req)) => {
                         tokio::spawn(updater.clone().request(client.clone(), req, tx.clone()));
@@ -249,6 +263,28 @@ async fn send_update_install_outcome(
 ) -> anyhow::Result<()> {
     if let Some(outcome) = installer.unsent() {
         tx.send(message(agent_message::Message::UpdateInstallOutcome(
+            outcome,
+        )))
+        .await?;
+    }
+    Ok(())
+}
+
+/// Resent until acknowledged. The Installed software goes first, once, so the Server has it when
+/// it stores the outcome.
+async fn send_software_install_outcomes(
+    tx: &mpsc::Sender<AgentMessage>,
+    installer: &SoftwareInstaller,
+) -> anyhow::Result<()> {
+    for outcome in installer.unsent() {
+        if installer.first_report(&outcome.id) {
+            let software = crate::software::collect().await;
+            if software.known {
+                tx.send(message(agent_message::Message::InstalledSoftware(software)))
+                    .await?;
+            }
+        }
+        tx.send(message(agent_message::Message::SoftwareInstallOutcome(
             outcome,
         )))
         .await?;

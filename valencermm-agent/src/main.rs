@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
-use valencermm_agent::{pairing, service, session, state};
+use valencermm_agent::{pairing, service, session, software_install, state};
 
 #[derive(Parser)]
 #[command(version, about = "ValenceRMM Agent")]
@@ -38,6 +38,9 @@ enum Command {
     Service,
     /// Keep a Session open with the Server (what the service runs).
     Run,
+    /// What the one-shot scheduled task of a Software install runs.
+    #[command(hide = true)]
+    SoftwareInstallRun { id: String },
 }
 
 #[tokio::main]
@@ -75,6 +78,9 @@ async fn main() -> anyhow::Result<()> {
         #[cfg(windows)]
         Command::Service => return service::run_as_service(&cli.state_dir),
         Command::Run => session::run(&cli.state_dir).await?,
+        Command::SoftwareInstallRun { id } => {
+            software_install::run_task(&cli.state_dir, &id).await?
+        }
     }
     Ok(())
 }
