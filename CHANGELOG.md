@@ -6,6 +6,9 @@
 
 - Software updates on Windows Endpoints: the Agent reports what winget can upgrade (web UI
   Software tab, `valencermm software updates <endpoint>`). Read-only.
+- Install or upgrade winget applications on one Windows Endpoint:
+  `valencermm software install <endpoint> (<id>... | --all) [--wait]` and
+  `valencermm software installs <endpoint>`. Never reboots.
 - An Operator guide (`doc/guide/`), a security document (`doc/security.md`), a
   documentation index (`doc/README.md`) and `SECURITY.md` for reporting vulnerabilities.
 - `compose.yaml` runs the Server with its own Postgres 17 container

@@ -6,7 +6,7 @@ For Operators: how to do things, in the web UI and with the `valencermm` CLI. Re
 
 1. [Getting started](guide/getting-started.md): sign in, create an Environment, pair an Endpoint
 2. [Endpoints and inventory](guide/endpoints.md): find Endpoints, Inventory, Tags, revoke and delete
-3. [Software](guide/software.md): installed software, search across Endpoints, Software updates on Windows
+3. [Software](guide/software.md): installed software, search across Endpoints, Software updates and installing software on Windows
 4. [Patching](guide/patching.md): pending Updates, Update Installs, Update policies, Holds, Compliance
 5. [Monitoring and Alerts](guide/monitoring-and-alerts.md): Samples, watched services, Alert kinds, thresholds, handling Alerts
 6. [Notifications](guide/notifications.md): recipients, email, webhooks

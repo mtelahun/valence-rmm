@@ -52,6 +52,7 @@ Webhook URLs must be `https`. Before each post the Server resolves the host and 
 | See Endpoints, Inventory, software, Samples, Alerts | all Environments | yes |
 | Run Commands (as root or SYSTEM) | yes | yes |
 | Install Updates, set the Update policy and Holds | yes | yes |
+| Install Software: start Software installs of winget applications (Windows) | yes | yes |
 | Create and revoke Pairing Tokens | yes | yes |
 | Update Agents, revoke and delete Endpoints | yes | yes |
 | Resolve, snooze and annotate Alerts | yes | yes |
@@ -78,7 +79,7 @@ Everything is in Postgres, except the Agent CA in the state directory.
 | Update window results and scheduled runs | 1 year |
 | Audit log | 1 year |
 | Notifications | 30 days |
-| Endpoints, installed software, Software updates (the latest list only), pending Updates, Update Installs, Alerts, Holds, Pairing Token hashes | until deleted |
+| Endpoints, installed software, Software updates (the latest list only), pending Updates, Update Installs, Software installs, Alerts, Holds, Pairing Token hashes | until deleted |
 | Operators, password hashes, webhook URLs and secrets | until deleted |
 
 Command output can contain anything a script printed, including secrets. Treat the database and its backups as sensitive.
@@ -103,6 +104,6 @@ Stated plainly, so you can decide whether they matter for you:
 - **Scripts are global.** Every Operator can read every saved Script.
 - **The Pairing Token is on the command line.** The install one-liner contains it, so it can stay in shell history and be seen in the process list while it runs.
 - **The CA key is unencrypted on disk**, protected only by file permissions.
-- **Software updates are partial.** Only machine-wide applications from the winget source are covered, and Microsoft does not support running the winget CLI as SYSTEM, which the Agent does.
+- **Software updates are partial.** Only machine-wide applications from the winget source are covered, and Microsoft does not support running the winget CLI as SYSTEM, which the Agent does. Software installs run the winget installers as SYSTEM, and a failed upgrade can leave the application removed.
 - **Webhook signatures have no timestamp**, so a captured post can be replayed. Receivers should ignore digests they have already processed.
 - **Logs go to standard error** (the systemd journal) without structured fields.
