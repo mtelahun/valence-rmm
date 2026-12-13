@@ -1,8 +1,8 @@
 import { Fragment } from "preact";
 import { useEffect, useState } from "preact/hooks";
 import { timestampDate, timestampFromDate, type Timestamp } from "@bufbuild/protobuf/wkt";
-import { Interpreter, RebootPolicy, RebootRequired, ServiceStatus, UpdateResultStatus, UpdateSelection, type ProcessInfo, type Sample, type SoftwareItem } from "./gen/valencermm/common/v1/common_pb";
-import { AgentUpdateStatus, BehindReason, CommandStatus, ComplianceState, ScheduledRunState, UpdateInstallRebootState, UpdateInstallStatus, type AgentRelease, type CommandRecord, type Endpoint, type Environment, type ScheduledWindow, type ListPendingUpdatesResponse, type UpdateInstallRecord } from "./gen/valencermm/operator/v1/operator_pb";
+import { Interpreter, RebootPolicy, RebootRequired, ServiceStatus, SoftwareUpdatesState, UpdateResultStatus, UpdateSelection, type ProcessInfo, type Sample, type SoftwareItem } from "./gen/valencermm/common/v1/common_pb";
+import { AgentUpdateStatus, BehindReason, CommandStatus, ComplianceState, ScheduledRunState, UpdateInstallRebootState, UpdateInstallStatus, type AgentRelease, type CommandRecord, type Endpoint, type Environment, type ScheduledWindow, type ListPendingUpdatesResponse, type ListSoftwareUpdatesResponse, type UpdateInstallRecord } from "./gen/valencermm/operator/v1/operator_pb";
 import { all, api, COMPLIANCE_LABELS, message, needsLogin, PERCENT_ERROR, SCHEDULED_RUN_LABELS, THRESHOLD_ERROR, thresholdMinutes, thresholdPercent, when } from "./api";
 
 const RANGES: [number, string][] = [
@@ -130,7 +130,7 @@ export function EndpointDetail({ id, tab = "overview", onSessionEnded }: { id: s
       ) : tab === "alerts" ? (
         <AlertSettings key={endpoint.id} endpoint={endpoint} saved={load} failed={failed} />
       ) : tab === "software" ? (
-        <Software id={id} failed={failed} />
+        <Software id={id} windows={endpoint.inventory?.os?.family === "windows"} failed={failed} />
       ) : (
         <>
           <div class="columns">
@@ -819,7 +819,59 @@ function Inventory({ endpoint }: { endpoint: Endpoint }) {
   );
 }
 
-function Software({ id, failed }: { id: string; failed: (e: unknown) => void }) {
+// What winget reports as updatable on a Windows Endpoint. Read-only: nothing here installs.
+function SoftwareUpdates({ id, failed }: { id: string; failed: (e: unknown) => void }) {
+  const [result, setResult] = useState<ListSoftwareUpdatesResponse | undefined>(undefined);
+
+  useEffect(() => {
+    api
+      .listSoftwareUpdates({ endpointId: id })
+      .then(setResult)
+      .catch(failed);
+  }, [id]);
+
+  if (!result || result.state === SoftwareUpdatesState.UNSPECIFIED) {
+    return null; // Loading, or not reported yet.
+  }
+  return (
+    <>
+      <h3>Software updates</h3>
+      {result.state === SoftwareUpdatesState.NOT_AVAILABLE && <p class="muted">winget not available on this Endpoint</p>}
+      {result.state === SoftwareUpdatesState.KNOWN && result.items.length === 0 && <p class="muted">No Software updates, as of {when(result.collectedAt)}.</p>}
+      {result.state === SoftwareUpdatesState.KNOWN && result.items.length > 0 && (
+        <>
+          <p class="muted">
+            {result.items.length} available, as of {when(result.collectedAt)}
+          </p>
+          <div class="scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>winget id</th>
+                  <th>Name</th>
+                  <th>Installed → available</th>
+                </tr>
+              </thead>
+              <tbody>
+                {result.items.map((i) => (
+                  <tr key={i.id}>
+                    <td>{i.id}</td>
+                    <td>{i.name}</td>
+                    <td>
+                      {i.installed} → {i.available}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </>
+      )}
+    </>
+  );
+}
+
+function Software({ id, windows, failed }: { id: string; windows: boolean; failed: (e: unknown) => void }) {
   const [result, setResult] = useState<{ items: SoftwareItem[]; at: Timestamp | undefined } | undefined>(undefined);
   const [filter, setFilter] = useState("");
 
@@ -837,8 +889,9 @@ function Software({ id, failed }: { id: string; failed: (e: unknown) => void }) 
 
   return (
     <section>
+      {windows && <SoftwareUpdates id={id} failed={failed} />}
       <div class="toolbar">
-        <h3>Software</h3>
+        <h3>Installed software</h3>
         {result && result.items.length > 0 && (
           <input
             type="search"

@@ -28,7 +28,7 @@ The page has tabs:
 | **Scheduled patching** | The next Update window and the last scheduled run ([Patching](patching.md)) |
 | **Updates** | Pending Updates, Install, and the Update Install history |
 | **Alerts** | Alerts on or off, and this Endpoint's offline, CPU, memory and disk thresholds (empty uses the Environment's); see [Monitoring and alerts](monitoring-and-alerts.md) |
-| **Software** | Installed software, with a filter |
+| **Software** | Installed software, with a filter, and on Windows the Software updates ([Software](software.md)) |
 
 **CLI:** `valencermm endpoint show <endpoint>` prints the same facts in one place: Inventory, Compliance, scheduled patching and watched services.
 
@@ -46,23 +46,6 @@ Tags are free-text labels (up to 32 characters, 20 per Endpoint) for filtering.
 valencermm endpoint tag web-01 add production
 valencermm endpoint tag web-01 rm production
 ```
-
-## Installed software
-
-The software list the Agent last reported: name, version, publisher, architecture.
-
-**Web UI:** the Endpoint's **Software** tab, filtered by name or publisher. To search across Endpoints, go to **Software** in the top bar: type part of a package name, optionally pick an Environment, and tick **Group by version** to count Endpoints per version.
-
-**CLI:**
-
-```sh
-valencermm endpoint software web-01 --name openssl
-valencermm software search openssl                     # every Endpoint with a matching package
-valencermm software search openssl --version 3.0.13-1
-valencermm software search openssl --by-version        # Endpoints counted per version
-```
-
-The search matches any part of the name, in any case. Admins search every Environment; other Operators only their own.
 
 ## Revoke or delete an Endpoint
 

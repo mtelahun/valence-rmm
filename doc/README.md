@@ -5,13 +5,14 @@
 For Operators: how to do things, in the web UI and with the `valencermm` CLI. Read them in this order the first time.
 
 1. [Getting started](guide/getting-started.md): sign in, create an Environment, pair an Endpoint
-2. [Endpoints and inventory](guide/endpoints.md): find Endpoints, Inventory, Tags, installed software, revoke and delete
-3. [Patching](guide/patching.md): pending Updates, Update Installs, Update policies, Holds, Compliance
-4. [Monitoring and Alerts](guide/monitoring-and-alerts.md): Samples, watched services, Alert kinds, thresholds, handling Alerts
-5. [Notifications](guide/notifications.md): recipients, email, webhooks
-6. [Commands and Scripts](guide/commands-and-scripts.md): run scripts on one Endpoint or an Environment, saved Scripts
-7. [Operators and access](guide/operators-and-access.md): roles, Operators, membership, passwords, the Audit log
-8. [Agent updates](guide/agent-updates.md): update Agents from the Server
+2. [Endpoints and inventory](guide/endpoints.md): find Endpoints, Inventory, Tags, revoke and delete
+3. [Software](guide/software.md): installed software, search across Endpoints, Software updates on Windows
+4. [Patching](guide/patching.md): pending Updates, Update Installs, Update policies, Holds, Compliance
+5. [Monitoring and Alerts](guide/monitoring-and-alerts.md): Samples, watched services, Alert kinds, thresholds, handling Alerts
+6. [Notifications](guide/notifications.md): recipients, email, webhooks
+7. [Commands and Scripts](guide/commands-and-scripts.md): run scripts on one Endpoint or an Environment, saved Scripts
+8. [Operators and access](guide/operators-and-access.md): roles, Operators, membership, passwords, the Audit log
+9. [Agent updates](guide/agent-updates.md): update Agents from the Server
 
 ## Running the Server
 

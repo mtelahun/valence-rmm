@@ -14,8 +14,8 @@ use valencermm_proto::operator::v1::*;
 
 use output::{
     alert_details, bytes, details, parse_duration, parse_until, render_alerts,
-    render_notifications, render_software, render_software_matches, render_software_versions,
-    render_updates, safe, time, watched_services_details, Table,
+    render_notifications, render_software, render_software_matches, render_software_updates,
+    render_software_versions, render_updates, safe, time, watched_services_details, Table,
 };
 use session::{connect, server_url, Api, Saved};
 
@@ -140,7 +140,7 @@ enum Cmd {
         #[command(subcommand)]
         command: AlertCmd,
     },
-    /// Search installed software across Endpoints.
+    /// Search installed software across Endpoints, or list an Endpoint's Software updates.
     Software {
         #[command(subcommand)]
         command: SoftwareCmd,
@@ -208,6 +208,8 @@ enum SoftwareCmd {
         #[arg(long, conflicts_with = "version")]
         by_version: bool,
     },
+    /// The Software updates winget reported for an Endpoint (Windows).
+    Updates { endpoint: String },
 }
 
 #[derive(Subcommand)]
@@ -1649,6 +1651,19 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     println!("{}", alert_details(&a, now, json));
                 }
             }
+        }
+        Cmd::Software {
+            command: SoftwareCmd::Updates { endpoint },
+        } => {
+            let mut api = Api::from_saved().await?;
+            let endpoint_id = endpoint_by_ref(&mut api, &endpoint).await?.id;
+            let r = api
+                .client
+                .list_software_updates(api.req(ListSoftwareUpdatesRequest { endpoint_id }))
+                .await
+                .map_err(access)?
+                .into_inner();
+            println!("{}", render_software_updates(&r, json));
         }
         Cmd::Software {
             command:
@@ -3276,6 +3291,8 @@ mod tests {
         ])
         .is_ok());
         assert!(parse(&["software", "search"]).is_err());
+        assert!(parse(&["software", "updates", "host"]).is_ok());
+        assert!(parse(&["software", "updates"]).is_err());
         assert!(parse(&["software", "search", "ssl", "--by-version"]).is_ok());
         assert!(parse(&[
             "software",

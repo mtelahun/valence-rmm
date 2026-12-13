@@ -109,6 +109,8 @@ service OperatorService {
 
   // The last known installed software of an Endpoint, by name.
   rpc ListInstalledSoftware(ListInstalledSoftwareRequest) returns (ListInstalledSoftwareResponse);
+  // The Software updates winget last reported for an Endpoint.
+  rpc ListSoftwareUpdates(ListSoftwareUpdatesRequest) returns (ListSoftwareUpdatesResponse);
   rpc SearchInstalledSoftware(SearchInstalledSoftwareRequest) returns (SearchInstalledSoftwareResponse);
   // The same search without the version filter, counted per version: one row per version with the
   // number of distinct Endpoints that have a matching package at it.
@@ -792,6 +794,18 @@ message ListInstalledSoftwareResponse {
   // when it changes and when its Session starts.
   google.protobuf.Timestamp reported_at = 1;
   repeated valencermm.common.v1.SoftwareItem items = 2;
+}
+
+message ListSoftwareUpdatesRequest {
+  string endpoint_id = 1;
+}
+
+message ListSoftwareUpdatesResponse {
+  // UNSPECIFIED when the Agent has never reported.
+  valencermm.common.v1.SoftwareUpdatesState state = 1;
+  repeated valencermm.common.v1.SoftwareUpdate items = 2;
+  // When the list last changed; unset when never reported.
+  google.protobuf.Timestamp collected_at = 3;
 }
 
 message SearchInstalledSoftwareRequest {

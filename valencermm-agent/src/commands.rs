@@ -143,7 +143,7 @@ async fn read_capped(mut reader: impl AsyncRead + Unpin, out: Captured) {
 }
 
 #[cfg(unix)]
-async fn kill_tree(pid: u32) {
+pub(crate) async fn kill_tree(pid: u32) {
     // The script leads its own process group; a negative pid signals the whole group.
     // SAFETY: kill() has no memory effects; pid comes from our own child.
     unsafe {
@@ -152,7 +152,7 @@ async fn kill_tree(pid: u32) {
 }
 
 #[cfg(windows)]
-async fn kill_tree(pid: u32) {
+pub(crate) async fn kill_tree(pid: u32) {
     // taskkill /T kills the process and every descendant.
     let _ = tokio::process::Command::new(system_tool("taskkill"))
         .args(["/T", "/F", "/PID", &pid.to_string()])

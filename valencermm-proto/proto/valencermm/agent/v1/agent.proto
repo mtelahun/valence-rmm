@@ -63,6 +63,7 @@ message AgentMessage {
     valencermm.common.v1.InstalledSoftware installed_software = 12;
     // The Agent could not update itself; it keeps running its current version.
     AgentUpdateFailed agent_update_failed = 13;
+    valencermm.common.v1.SoftwareUpdates software_updates = 14;
   }
 }
 
