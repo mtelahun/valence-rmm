@@ -412,7 +412,7 @@ export function InstallSoftwareOnEnvironment({ environment, failed }: { environm
               />{" "}
               Upgrade all
             </label>
-            <button type="submit" disabled={count === undefined}>
+            <button type="submit" disabled={count === undefined || count === 0 || (!upgradeAll && ids.length === 0)}>
               Install…
             </button>
           </div>
