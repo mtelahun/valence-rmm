@@ -12,7 +12,7 @@ and `up` writes info.json there for factory/bin/ui-shot. `up` removes a stale in
 the same job id and port first, so a killed reviewer never blocks the next one.
 
 Seed: Environments `lab` and `office`, one Agent paired into `lab` (this machine, Online),
-watched services on `lab` (one missing, so a service down Alert opens), a saved Script, a
+watched services on `lab` (one stopped, so a service down Alert opens), a saved Script, a
 static Windows Endpoint `win-01` in `lab` (Offline) with a known Software updates list, and
 Operators `admin` (Admin) and `viewer` (not an Admin, no Environments). Passwords are
 generated and kept in 0600 files next to info.json.
@@ -194,13 +194,15 @@ def up(job, port):
        input=Path(users["admin"]).read_text())
     rr("env", "create", "lab")
     rr("env", "create", "office")
+    # Before the Agent starts: it gets the watched list only when its Session opens. A missing
+    # unit reports not found and opens no Alert; systemd-tmpfiles-clean is a stopped oneshot.
+    rr("env", "watch-services", "lab", "--watch-service", "cron.service",
+       "--watch-service", "systemd-tmpfiles-clean.service")
     secret = json.loads(rr("--json", "pairing-token", "create", "lab"))["secret"]
     run([agent, "pair", secret, "--server", f"localhost:{agent_port}",
          "--ca-fingerprint", fingerprint, "--state-dir", str(state / "agent")])
     pids.append(spawn([agent, "run", "--state-dir", str(state / "agent")], state / "agent.log"))
     save()
-    rr("env", "watch-services", "lab", "--watch-service", "cron.service",
-       "--watch-service", "no-such-svc.service")
     rr("script", "add", "disk-usage", "--interpreter", "sh", "-c", "df -h /")
     wait_for("the Agent to come Online",
              lambda: json.loads(rr("--json", "endpoint", "list", "--online")))
