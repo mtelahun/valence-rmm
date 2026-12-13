@@ -131,8 +131,8 @@ A newer version of an installed application that a package source (winget) offer
 _Avoid_: Update (alone), patch, package
 
 **Software install**:
-An Operator's request to install applications, or upgrade them to the latest version, on one Endpoint from a package source (winget), one at a time, ending in a result per application. Runs apart from the Agent so it outlives an Agent restart, but an application that takes longer than 30 minutes is stopped. Never reboots: an application that needs one sets the Endpoint's Reboot required. Installing across an Environment creates one Software install per Endpoint. An Operator can cancel a running one: the application already started still finishes, and those not yet started end _cancelled_, which is not a failure. Not an Update Install.
-_Avoid_: Update Install, deployment, package install
+An Operator's request to install applications, upgrade them to the latest version, or uninstall them, on one Endpoint from a package source (winget), one at a time, ending in a result per application. One request either installs or uninstalls, never both. Runs apart from the Agent so it outlives an Agent restart, but an application that takes longer than 30 minutes is stopped. Never reboots: an application that needs one sets the Endpoint's Reboot required. Installing across an Environment creates one Software install per Endpoint. An Operator can cancel a running one: the application already started still finishes, and those not yet started end _cancelled_, which is not a failure. Not an Update Install.
+_Avoid_: Update Install, deployment, package install, removal (a _removed_ result means a failed upgrade left the application gone)
 
 **Inventory**:
 The descriptive snapshot of an Endpoint: hardware, OS, network and update status. Contrast with a Sample, which is a point-in-time measurement.
