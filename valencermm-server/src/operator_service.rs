@@ -2292,9 +2292,25 @@ impl OperatorService for OperatorApi {
         let req = req.into_inner();
         let environment_id = parse_id(&req.environment_id, "environment_id")?;
         self.require_environment(&operator, environment_id).await?;
+        let uninstall = req.action == SoftwareInstallAction::Uninstall as i32;
         // Checked once so a bad request starts nothing on any Endpoint.
-        if !req.all {
-            software_installs::checked_ids(req.ids.clone())
+        let ids = if uninstall {
+            // An older Server would install `ids`, so an uninstall must not use them.
+            if req.all || !req.ids.is_empty() {
+                return Err(Status::invalid_argument(
+                    "an uninstall takes exact ids in uninstall_ids, not ids or all",
+                ));
+            }
+            req.uninstall_ids.clone()
+        } else if !req.uninstall_ids.is_empty() {
+            return Err(Status::invalid_argument(
+                "uninstall_ids is only for an uninstall",
+            ));
+        } else {
+            req.ids.clone()
+        };
+        if uninstall || !req.all {
+            software_installs::checked_ids(ids.clone())
                 .map_err(|e| Status::invalid_argument(e.to_string()))?;
         }
         let endpoints: Vec<(Uuid,)> = sqlx::query_as(
@@ -2309,9 +2325,13 @@ impl OperatorService for OperatorApi {
             let new = NewSoftwareInstall {
                 endpoint_id,
                 operator_username: operator.username.clone(),
-                ids: req.ids.clone(),
+                ids: ids.clone(),
                 all: req.all,
-                action: SoftwareInstallAction::Install,
+                action: if uninstall {
+                    SoftwareInstallAction::Uninstall
+                } else {
+                    SoftwareInstallAction::Install
+                },
             };
             match software_installs::request(&self.pool, &self.sessions, new).await {
                 Ok(id) => resp.installs.push(self.software_install(id).await?),
@@ -6208,6 +6228,8 @@ mod tests {
             environment_id: env.to_string(),
             ids: ids.iter().map(|i| i.to_string()).collect(),
             all,
+            action: 0,
+            uninstall_ids: Vec::new(),
         }
     }
 
@@ -6331,6 +6353,185 @@ mod tests {
         }
         assert_eq!(software_install_count(&pool).await, 0);
         assert_eq!(software_install_audits(&pool).await, 0);
+    }
+
+    fn uninstall_on_env(env: Uuid, ids: &[&str]) -> InstallSoftwareOnEnvironmentRequest {
+        InstallSoftwareOnEnvironmentRequest {
+            action: SoftwareInstallAction::Uninstall as i32,
+            uninstall_ids: ids.iter().map(|i| i.to_string()).collect(),
+            ..install_on_env(env, &[], false)
+        }
+    }
+
+    #[sqlx::test]
+    async fn software_uninstall_on_environment_reports_each_endpoint(pool: PgPool) {
+        let (mut client, pool, sessions) = start_with_sessions(pool).await;
+        let token = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let eps = env_and_endpoints(
+            &pool,
+            &[
+                "a-run",
+                "b-off",
+                "c-lin",
+                "d-busy",
+                "e-nowinget",
+                "f-v5",
+                "g-run",
+            ],
+        )
+        .await;
+        let env = env_of(&pool, eps[0]).await;
+        let mut rxs = Vec::new();
+        let mut regs = Vec::new();
+        for (i, ep) in eps.iter().enumerate() {
+            if i == 1 {
+                continue;
+            }
+            let (tx, rx) = tokio::sync::mpsc::channel(8);
+            regs.push(sessions.register(*ep, tx, if i == 5 { 5 } else { 6 }));
+            rxs.push((i, rx));
+        }
+        for i in [0, 1, 3, 5, 6] {
+            windows_with_software_updates(&pool, eps[i], &["A.A"]).await;
+        }
+        set_os_family(&pool, eps[2], "linux").await;
+        set_os_family(&pool, eps[4], "windows").await;
+        sqlx::query(
+            "INSERT INTO update_installs (id, endpoint_id, endpoint_hostname, operator_username,
+                                          selection, reboot, status)
+             VALUES ($1, $2, 'd-busy', 'x', 1, 1, 2)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(eps[3])
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let r = client
+            .install_software_on_environment(authed(uninstall_on_env(env, &["Git.Git"]), &token))
+            .await
+            .unwrap()
+            .into_inner();
+        use SoftwareInstallStatus as S;
+        let got: Vec<(String, i32, i32)> = r
+            .installs
+            .iter()
+            .map(|i| (i.endpoint_hostname.clone(), i.status, i.action))
+            .collect();
+        let un = SoftwareInstallAction::Uninstall as i32;
+        assert_eq!(
+            got,
+            vec![
+                ("a-run".to_string(), S::Running as i32, un),
+                ("b-off".to_string(), S::SkippedOffline as i32, un),
+                ("c-lin".to_string(), S::NotAvailable as i32, un),
+                ("d-busy".to_string(), S::RejectedBusy as i32, un),
+                ("e-nowinget".to_string(), S::NotAvailable as i32, un),
+                ("f-v5".to_string(), S::NotAvailable as i32, un),
+                ("g-run".to_string(), S::Running as i32, un),
+            ]
+        );
+        for (i, rx) in &mut rxs {
+            if *i == 0 || *i == 6 {
+                match rx.try_recv().unwrap().unwrap().message {
+                    Some(server_message::Message::SoftwareInstall(m)) => {
+                        assert_eq!(m.action, un);
+                        assert_eq!(m.ids, ["Git.Git"]);
+                    }
+                    other => panic!("{other:?}"),
+                }
+            } else {
+                assert!(rx.try_recv().is_err(), "nothing is sent to endpoint {i}");
+            }
+        }
+        assert_eq!(software_install_audits(&pool).await, 2);
+        let uninstall_audits: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit_log WHERE detail->>'action' = 'uninstall'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(uninstall_audits, 2);
+    }
+
+    #[sqlx::test]
+    async fn software_uninstall_on_environment_bad_requests_start_nothing(pool: PgPool) {
+        let (mut client, pool, sessions) = start_with_sessions(pool).await;
+        let token = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let eps = env_and_endpoints(&pool, &["a"]).await;
+        let env = env_of(&pool, eps[0]).await;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let _reg = sessions.register(eps[0], tx, 6);
+        windows_with_software_updates(&pool, eps[0], &["A.A"]).await;
+        let empty_env = Uuid::now_v7();
+        sqlx::query("INSERT INTO environments (id, name) VALUES ($1, 'empty')")
+            .bind(empty_env)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let too_many: Vec<String> = (0..51).map(|i| format!("App.N{i}")).collect();
+        let too_many: Vec<&str> = too_many.iter().map(String::as_str).collect();
+        let mut reqs = vec![
+            InstallSoftwareOnEnvironmentRequest {
+                all: true,
+                ..uninstall_on_env(env, &["Git.Git"])
+            },
+            InstallSoftwareOnEnvironmentRequest {
+                all: true,
+                ..uninstall_on_env(empty_env, &[])
+            },
+            InstallSoftwareOnEnvironmentRequest {
+                ids: vec!["Git.Git".into()],
+                ..uninstall_on_env(env, &["Git.Git"])
+            },
+            InstallSoftwareOnEnvironmentRequest {
+                ids: vec!["Git.Git".into()],
+                ..uninstall_on_env(env, &[])
+            },
+            InstallSoftwareOnEnvironmentRequest {
+                uninstall_ids: vec!["Git.Git".into()],
+                ..install_on_env(env, &["Git.Git"], false)
+            },
+        ];
+        for ids in [&[][..], &["-bad"][..], &too_many[..]] {
+            reqs.push(uninstall_on_env(env, ids));
+        }
+        for req in reqs {
+            assert_eq!(
+                code(
+                    client
+                        .install_software_on_environment(authed(req, &token))
+                        .await
+                ),
+                tonic::Code::InvalidArgument
+            );
+        }
+        assert!(rx.try_recv().is_err());
+        assert_eq!(software_install_count(&pool).await, 0);
+        assert_eq!(software_install_audits(&pool).await, 0);
+    }
+
+    #[sqlx::test]
+    async fn software_uninstall_on_environment_refuses_non_members(pool: PgPool) {
+        let (mut client, pool, _sessions) = start_with_sessions(pool).await;
+        let eps = env_and_endpoints(&pool, &["a"]).await;
+        let env = env_of(&pool, eps[0]).await;
+        operators::add_operator(&pool, "bob", PASSWORD, "bob@example.com")
+            .await
+            .unwrap();
+        let bob = login(&mut client, "bob", PASSWORD).await.unwrap();
+        assert_eq!(
+            code(
+                client
+                    .install_software_on_environment(authed(
+                        uninstall_on_env(env, &["Git.Git"]),
+                        &bob
+                    ))
+                    .await
+            ),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(software_install_count(&pool).await, 0);
     }
 
     #[sqlx::test]

@@ -146,9 +146,10 @@ service OperatorService {
   // available, busy, nothing to install) are returned as a record in that state. Needs the same
   // right as InstallUpdates. INVALID_ARGUMENT for a bad id list.
   rpc InstallSoftware(InstallSoftwareRequest) returns (SoftwareInstallRecord);
-  // Runs one Software install per Endpoint of an Environment, ordered by hostname then id. Each
-  // returned record's status is that Endpoint's outcome (refusals are not errors). The ids are
-  // checked once before any Endpoint is touched: INVALID_ARGUMENT for a bad id list. Needs the
+  // Runs one Software install (or uninstall, with `action`) per Endpoint of an Environment,
+  // ordered by hostname then id. Each returned record's status is that Endpoint's outcome
+  // (refusals are not errors). The ids are checked once before any Endpoint is touched:
+  // INVALID_ARGUMENT for a bad id list. Needs the
   // same access to the Environment as RunCommandBatch.
   rpc InstallSoftwareOnEnvironment(InstallSoftwareOnEnvironmentRequest)
       returns (InstallSoftwareOnEnvironmentResponse);
@@ -1119,6 +1120,14 @@ message InstallSoftwareOnEnvironmentRequest {
   repeated string ids = 2;
   // Every Software update each Endpoint lists now. Explicit `ids` are then ignored.
   bool all = 3;
+  // Unspecified is an install. An uninstall takes its ids in `uninstall_ids`, with `ids` empty
+  // and `all` false (INVALID_ARGUMENT otherwise). Each Endpoint is refused as not available
+  // unless its Agent speaks protocol version 6 or later.
+  valencermm.common.v1.SoftwareInstallAction action = 4;
+  // The winget ids to uninstall, same rules as `ids`. Separate from `ids` on purpose: a Server
+  // that does not know `action` drops this field too, sees no ids and refuses, instead of
+  // installing the ids on every Endpoint.
+  repeated string uninstall_ids = 5;
 }
 
 message InstallSoftwareOnEnvironmentResponse {

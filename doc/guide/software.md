@@ -97,11 +97,21 @@ You can uninstall winget applications from one Windows Endpoint, one at a time, 
 valencermm software uninstall web-01 Git.Git Notepad++.Notepad++ --wait
 ```
 
-Ids follow the install rules (up to 50, repeats count once); there is no `--all` and no `--environment`. The command never reboots the Endpoint. The result of each application is one of: **uninstalled**, **not installed** (the application was not there, which is not a failure), **not found** (winget could not match the id), **failed** (with winget's HRESULT), **timed out** (30 minutes), or **cancelled** (see below). A result that needs a reboot says so. Uninstalls appear in `valencermm software installs`, whose **action** column shows install or uninstall. A running uninstall can be cancelled like an install. After it ends the Agent re-checks the Software updates and sends a fresh Installed software list.
+Ids follow the install rules (up to 50, repeats count once); there is no `--all`. The command never reboots the Endpoint. The result of each application is one of: **uninstalled**, **not installed** (the application was not there, which is not a failure), **not found** (winget could not match the id), **failed** (with winget's HRESULT), **timed out** (30 minutes), or **cancelled** (see below). A result that needs a reboot says so. Uninstalls appear in `valencermm software installs`, whose **action** column shows install or uninstall. A running uninstall can be cancelled like an install. After it ends the Agent re-checks the Software updates and sends a fresh Installed software list.
 
 With `--wait`, the command exits 0 only if every application is **uninstalled** or **not installed**; failed, not found, timed out and cancelled exit non-zero. Without `--wait` it exits 0 when the Server accepted the request.
 
 The Server refuses, and the command exits non-zero, when the Endpoint is **skipped (offline)**, **not available** (not Windows, no winget, or an Agent older than protocol version 6, which would install the ids instead), or **rejected (busy)** (a Software install or an Update Install is running there). While an uninstall runs, installs there are rejected as busy. A refusal starts nothing and is not in the Audit log; every accepted uninstall is, under the same action as an install, with the detail showing `uninstall`.
+
+### Uninstall across an Environment
+
+```sh
+valencermm software uninstall --environment prod Git.Git Notepad++.Notepad++
+```
+
+This starts the same uninstall on every Endpoint of the Environment (name or id) and prints a table with each Endpoint's outcome: **started** with its install id, or the refusal (**skipped (offline)**, **not available**, **rejected (busy)**). Every positional is an id, and at least one is needed; the id rules above apply. There is no `--all` or `--wait`. The command exits 0 whenever the Server handled the request, even if some Endpoints were refused. To follow or cancel one Endpoint's uninstall, use `valencermm software installs <endpoint>` and `valencermm software cancel <endpoint> <install-id>` with the id from the table. Each started uninstall is in the Audit log.
+
+A Server too old to uninstall across an Environment refuses the command (invalid argument or unimplemented) and starts nothing on any Endpoint; the command then prints the Server's message and a hint to upgrade the Server. That is different from the one-Endpoint command above, where an older Server installs the ids.
 
 ## Cancel a running install
 
