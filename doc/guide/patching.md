@@ -61,11 +61,12 @@ Holds are managed from the CLI only:
 ```sh
 valencermm updates hold add --environment "Home" --os apt --match 'linux-image-*' --note "kernel freeze until the 20th" --until 2026-12-20
 valencermm updates hold add --endpoint web-01 --os windows --match KB5034441 --note "breaks the recovery partition"
+valencermm updates hold add --environment "Home" --winget-id Mozilla.Firefox --note "wait for the 2.0 review"
 valencermm updates holds --environment "Home"
 valencermm updates hold remove <id>
 ```
 
-`--match` is a glob (`*`, `?`) for apt and dnf, or a KB number for Windows.
+`--match` is a glob (`*`, `?`) for apt and dnf, or a KB number for Windows. `--winget-id` holds one winget application by its exact id (any case, no wildcards) and replaces `--os` and `--match`; `updates holds` lists it with os `winget`. A winget Hold only affects Software installs (see [Install or upgrade software](software.md#install-or-upgrade-software)), never Updates, and the other Holds never affect Software installs.
 
 ## Compliance
 

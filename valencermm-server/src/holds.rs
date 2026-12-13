@@ -27,11 +27,28 @@ pub fn matching_hold<'a>(
         .min_by_key(|h| (h.endpoint_id.is_none(), at(&h.created_at)))
 }
 
+/// The active winget Hold on exactly `winget_id` (ASCII case-insensitive): an Endpoint Hold before
+/// an Environment Hold, then the earliest created.
+pub fn matching_winget_hold<'a>(
+    holds: &'a [Hold],
+    winget_id: &str,
+    now: DateTime<Utc>,
+) -> Option<&'a Hold> {
+    holds
+        .iter()
+        .filter(|h| {
+            h.os() == HoldOs::Winget
+                && is_active(h, now)
+                && h.r#match.eq_ignore_ascii_case(winget_id)
+        })
+        .min_by_key(|h| (h.endpoint_id.is_none(), at(&h.created_at)))
+}
+
 fn matches(hold: &Hold, install_key: &str) -> bool {
-    if hold.os() == HoldOs::Windows {
-        has_kb(install_key, &hold.r#match)
-    } else {
-        glob(hold.r#match.as_bytes(), install_key.as_bytes())
+    match hold.os() {
+        HoldOs::Winget => false,
+        HoldOs::Windows => has_kb(install_key, &hold.r#match),
+        _ => glob(hold.r#match.as_bytes(), install_key.as_bytes()),
     }
 }
 
@@ -85,7 +102,13 @@ pub fn validate(
     let pattern = pattern.trim();
     let note = note.trim();
     let pattern = match os {
-        HoldOs::Unspecified => return Err("os must be apt, dnf or windows"),
+        HoldOs::Unspecified => return Err("os must be apt, dnf, windows or winget"),
+        HoldOs::Winget => {
+            if !crate::software_installs::valid_id(pattern) {
+                return Err("a winget id must be 1 to 128 characters of letters, digits, . _ + -");
+            }
+            pattern.to_owned()
+        }
         HoldOs::Windows => {
             let digits = pattern.get(2..).unwrap_or("");
             if !pattern.get(..2).unwrap_or("").eq_ignore_ascii_case("kb")
@@ -138,6 +161,32 @@ pub fn validate_tag(tag: &str) -> Result<String, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn winget_holds_match_one_id_only() {
+        let now = Utc::now();
+        let holds = [
+            hold(HoldOs::Winget, "Foo.Bar", false, 1),
+            hold(HoldOs::Apt, "*", false, 1),
+            hold(HoldOs::Windows, "KB1", false, 1),
+        ];
+        assert!(matching_winget_hold(&holds, "foo.bar", now).is_some());
+        assert!(matching_winget_hold(&holds, "Foo.Baz", now).is_none());
+        assert!(matching_winget_hold(&holds[1..], "Foo.Bar", now).is_none());
+        assert!(matching_hold(&holds[..1], "Foo.Bar", now).is_none());
+        let now_secs = now.timestamp();
+        let mut expired = hold(HoldOs::Winget, "Foo.Bar", false, 1);
+        expired.expires_at = Some(prost_types::Timestamp {
+            seconds: now_secs - 5,
+            nanos: 0,
+        });
+        assert!(matching_winget_hold(&[expired], "Foo.Bar", now).is_none());
+        let ok = |m: &str| validate(HoldOs::Winget, m, "n", None, now).map(|(p, _)| p);
+        assert_eq!(ok(" Mozilla.Firefox "), Ok("Mozilla.Firefox".into()));
+        for bad in ["", &"a".repeat(129), "-x", "a b", "Foo.*"] {
+            assert!(ok(bad).is_err(), "{bad:?}");
+        }
+    }
 
     #[test]
     fn tag_validation() {

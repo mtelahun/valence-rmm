@@ -6632,6 +6632,179 @@ mod tests {
     }
 
     #[sqlx::test]
+    async fn winget_holds_keep_ids_out_of_an_install_and_merge_the_outcome(pool: PgPool) {
+        use valencermm_proto::common::v1::{
+            SoftwareInstallOutcome, SoftwareInstallResult, SoftwareInstallResultKind as K,
+        };
+        let (mut client, pool, sessions) = start_with_sessions(pool).await;
+        let token = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let eps = env_and_endpoints(&pool, &["a", "b"]).await;
+        let env: Uuid = sqlx::query_scalar("SELECT environment_id FROM endpoints WHERE id = $1")
+            .bind(eps[0])
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        for ep in &eps {
+            windows_with_software_updates(&pool, *ep, &["A.A", "B.B", "C.C"]).await;
+        }
+        let (mut rx0, _r0) = online(&sessions, eps[0]);
+        let (tx1, mut rx1) = tokio::sync::mpsc::channel(8);
+        let _r1 = sessions.register(eps[1], tx1, 6); // Uninstall needs version 6.
+                                                     // An Endpoint Hold (any case) on one Endpoint, an expired-by-removal Hold, a bad id.
+        add_hold(
+            &mut client,
+            &token,
+            None,
+            Some(eps[0]),
+            HoldOs::Winget,
+            "b.b",
+            "n",
+            None,
+        )
+        .await
+        .unwrap();
+        let gone = add_hold(
+            &mut client,
+            &token,
+            Some(env),
+            None,
+            HoldOs::Winget,
+            "C.C",
+            "n",
+            None,
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        client
+            .remove_hold(authed(RemoveHoldRequest { id: gone.id }, &token))
+            .await
+            .unwrap();
+        for bad in ["Foo.*", "", "-x", "a b"] {
+            let e = add_hold(
+                &mut client,
+                &token,
+                Some(env),
+                None,
+                HoldOs::Winget,
+                bad,
+                "n",
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(e.code(), tonic::Code::InvalidArgument, "{bad}");
+        }
+        let install = |ep: Uuid, ids: &[&str], all: bool, action: i32| InstallSoftwareRequest {
+            endpoint_id: ep.to_string(),
+            ids: ids.iter().map(|i| i.to_string()).collect(),
+            all,
+            action,
+        };
+        let r = client
+            .install_software(authed(
+                install(eps[0], &["A.A", "B.B", "C.C"], false, 0),
+                &token,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(r.status, SoftwareInstallStatus::Running as i32);
+        assert_eq!(r.ids, ["A.A", "B.B", "C.C"]);
+        match rx0.try_recv().unwrap().unwrap().message {
+            Some(server_message::Message::SoftwareInstall(m)) => assert_eq!(m.ids, ["A.A", "C.C"]),
+            other => panic!("{other:?}"),
+        }
+        let result = |id: &str, kind: K| SoftwareInstallResult {
+            winget_id: id.into(),
+            kind: kind as i32,
+            hresult: None,
+            reboot_required: false,
+        };
+        let outcome = SoftwareInstallOutcome {
+            id: r.id.clone(),
+            results: vec![result("A.A", K::Installed), result("C.C", K::Cancelled)],
+            finished_at: Some(ts(Utc::now())),
+            ..Default::default()
+        };
+        software_installs::record_outcome(&pool, eps[0], &outcome)
+            .await
+            .unwrap();
+        let resent = SoftwareInstallOutcome {
+            results: vec![],
+            ..outcome.clone()
+        };
+        software_installs::record_outcome(&pool, eps[0], &resent)
+            .await
+            .unwrap();
+        let got = client
+            .get_software_install(authed(GetSoftwareInstallRequest { id: r.id }, &token))
+            .await
+            .unwrap()
+            .into_inner();
+        let kinds: Vec<_> = got
+            .results
+            .iter()
+            .map(|x| (x.winget_id.as_str(), x.kind))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                ("A.A", K::Installed as i32),
+                ("B.B", K::Held as i32),
+                ("C.C", K::Cancelled as i32)
+            ]
+        );
+        // The other Endpoint has no Hold on B.B: Upgrade all sends everything.
+        client
+            .install_software(authed(install(eps[1], &[], true, 0), &token))
+            .await
+            .unwrap();
+        match rx1.try_recv().unwrap().unwrap().message {
+            Some(server_message::Message::SoftwareInstall(m)) => {
+                assert_eq!(m.ids, ["A.A", "B.B", "C.C"])
+            }
+            other => panic!("{other:?}"),
+        }
+        // An Environment Hold on every id: Upgrade all on a free Endpoint is Finished, sent nowhere.
+        sqlx::query("UPDATE software_installs SET status = $1, finished_at = now()")
+            .bind(SoftwareInstallStatus::Finished as i16)
+            .execute(&pool)
+            .await
+            .unwrap();
+        for id in ["A.A", "B.B", "C.C"] {
+            add_hold(
+                &mut client,
+                &token,
+                Some(env),
+                None,
+                HoldOs::Winget,
+                id,
+                "n",
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        let all_held = client
+            .install_software(authed(install(eps[1], &[], true, 0), &token))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(all_held.status, SoftwareInstallStatus::Finished as i32);
+        assert!(all_held.finished_at.is_some());
+        assert!(all_held.results.iter().all(|x| x.kind == K::Held as i32));
+        assert_eq!(all_held.results.len(), 3);
+        assert!(rx1.try_recv().is_err());
+        // An uninstall ignores Holds.
+        client
+            .install_software(authed(install(eps[1], &["A.A"], false, 2), &token))
+            .await
+            .unwrap();
+        assert!(rx1.try_recv().is_ok());
+    }
+
+    #[sqlx::test]
     async fn software_install_outcome_is_stored_once_and_listed(pool: PgPool) {
         use valencermm_proto::common::v1::{
             SoftwareInstallOutcome, SoftwareInstallResult, SoftwareInstallResultKind,
