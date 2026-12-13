@@ -130,7 +130,7 @@ export function EndpointDetail({ id, tab = "overview", onSessionEnded }: { id: s
       ) : tab === "alerts" ? (
         <AlertSettings key={endpoint.id} endpoint={endpoint} saved={load} failed={failed} />
       ) : tab === "software" ? (
-        <Software id={id} windows={endpoint.inventory?.os?.family === "windows"} failed={failed} />
+        <Software id={id} windows={endpoint.inventory?.os?.family === "windows"} idle={endpoint.revoked || !endpoint.online} failed={failed} />
       ) : (
         <>
           <div class="columns">
@@ -820,7 +820,7 @@ function Inventory({ endpoint }: { endpoint: Endpoint }) {
 }
 
 // What winget reports as updatable on a Windows Endpoint, with the controls that install them.
-function SoftwareUpdates({ id, result, reload, installed, failed }: { id: string; result: ListSoftwareUpdatesResponse | undefined; reload: () => void; installed: () => void; failed: (e: unknown) => void }) {
+function SoftwareUpdates({ id, result, idle, reload, installed, failed }: { id: string; result: ListSoftwareUpdatesResponse | undefined; idle: boolean; reload: () => void; installed: () => void; failed: (e: unknown) => void }) {
   const [selected, setSelected] = useState<string[]>([]);
   const [apps, setApps] = useState("");
   const [busy, setBusy] = useState(false);
@@ -848,7 +848,10 @@ function SoftwareUpdates({ id, result, reload, installed, failed }: { id: string
     setError("");
     api
       .checkUpdates({ endpointId: id })
-      .then(reload)
+      .then(() => {
+        setSelected([]);
+        reload();
+      })
       .catch((e: unknown) => {
         setError(message(e));
       })
@@ -878,14 +881,14 @@ function SoftwareUpdates({ id, result, reload, installed, failed }: { id: string
           <p class="muted">
             {result.items.length} available, as reported {ago(result.collectedAt!)}
           </p>
-          <div class="toolbar">
+          <div class="toolbar" style="justify-content: flex-start">
             <button onClick={() => void request({ ids: selected })} disabled={busy || selected.length === 0}>
               {busy ? "Installing…" : "Install selected"}
             </button>
             <button onClick={() => void request({ all: true })} disabled={busy}>
               Upgrade all
             </button>
-            <button onClick={checkNow} disabled={checking}>
+            <button onClick={checkNow} disabled={checking || idle}>
               {checking ? "Checking…" : "Check now"}
             </button>
           </div>
@@ -998,8 +1001,8 @@ function SoftwareInstalls({ id, reloads, installed, failed }: { id: string; relo
     const bad = r.kind === SoftwareInstallResultKind.FAILED || r.kind === SoftwareInstallResultKind.REMOVED;
     return (
       <>
-        <span class={bad ? "error" : warn ? "warn" : undefined}>{label}{hresult}</span>
-        {r.rebootRequired && <span class="badge">Reboot required</span>}
+        <span class={bad ? "error" : warn ? "warn" : undefined}>{label}{hresult}</span>{" "}
+        {r.rebootRequired && <span class="badge">Reboot required</span>}{" "}
         {r.kind === SoftwareInstallResultKind.REMOVED && (
           <button onClick={() => void installAgain(r.wingetId)} disabled={busy}>Install again</button>
         )}
@@ -1050,7 +1053,7 @@ function SoftwareInstalls({ id, reloads, installed, failed }: { id: string; relo
   );
 }
 
-function Software({ id, windows, failed }: { id: string; windows: boolean; failed: (e: unknown) => void }) {
+function Software({ id, windows, idle, failed }: { id: string; windows: boolean; idle: boolean; failed: (e: unknown) => void }) {
   const [result, setResult] = useState<{ items: SoftwareItem[]; at: Timestamp | undefined } | undefined>(undefined);
   const [filter, setFilter] = useState("");
   const [updates, setUpdates] = useState<ListSoftwareUpdatesResponse | undefined>(undefined);
@@ -1076,7 +1079,7 @@ function Software({ id, windows, failed }: { id: string; windows: boolean; faile
 
   return (
     <section>
-      {windows && <SoftwareUpdates id={id} result={updates} reload={() => setUpdateLoads((n) => n + 1)} installed={() => setInstallLoads((n) => n + 1)} failed={failed} />}
+      {windows && <SoftwareUpdates id={id} result={updates} idle={idle} reload={() => setUpdateLoads((n) => n + 1)} installed={() => setInstallLoads((n) => n + 1)} failed={failed} />}
       <div class="toolbar">
         <h3>Installed software</h3>
         {result && result.items.length > 0 && (
