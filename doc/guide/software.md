@@ -37,7 +37,7 @@ It prints the winget id, name, installed and available version. If winget is not
 
 ## Install or upgrade software
 
-On a Windows Endpoint you can install winget applications, or upgrade the ones already installed, by winget id (the id in the Software updates list, such as `Git.Git`). The Endpoint must be Online and have winget. This is CLI only for now.
+On a Windows Endpoint you can install winget applications, or upgrade the ones already installed, by winget id (the id in the Software updates list, such as `Git.Git`). The Endpoint must be Online and have winget. This is a CLI command; to install on every Endpoint of an Environment, see [Install across an Environment](#install-across-an-environment).
 
 ```sh
 valencermm software install web-01 Git.Git 7zip.7zip
@@ -63,3 +63,18 @@ It never reboots the Endpoint. If winget says a restart is needed to finish, the
 Without `--wait` the command prints the request and exits 0 if the Server accepted it. With `--wait` it waits for the end, prints the results, and exits 0 only if every application is installed, upgraded or already up to date.
 
 The Server refuses, and the command exits non-zero, when the Endpoint is **skipped (offline)**, **not available** (not Windows, or no winget), **rejected (busy)** (a Software install or an Update Install is running there), or, with `--all`, there is **nothing to install**. A refusal starts nothing and is shown in the history. Every accepted request is in the Audit log.
+
+## Install across an Environment
+
+You can start the same install on every Endpoint of an Environment. You need access to the Environment, as for Run on Environment.
+
+In the web UI, open the Environment's overview and find **Install software**. Enter winget ids (one per line, or separated by spaces or commas), or tick **Upgrade all** to install what each Endpoint's Software updates list shows. Select **Install…**, check the Environment and the number of Endpoints, and confirm. The result lists each Endpoint with its outcome. A started Endpoint's hostname links to its Software tab. **Install another** starts over.
+
+```sh
+valencermm software install --environment prod Git.Git 7zip.7zip
+valencermm software install --environment prod --all
+```
+
+With `--environment` (a name or id) every argument is an id, so give ids or `--all`, not both. The same id rules and the 50-id limit apply, and are checked once before any Endpoint is touched: a bad id starts nothing. There is no `--wait`; follow a started install with `valencermm software installs <endpoint>`.
+
+Each Endpoint has its own outcome: **started**, **skipped (offline)**, **not available**, **rejected (busy)**, or, with `--all`, **nothing to install**. The command prints a table with the Endpoint, its outcome and, for a started install, the install id. A refusal is not an error: the command exits 0 whenever the Server handled the request. Every started install has its own entry in the Audit log.
