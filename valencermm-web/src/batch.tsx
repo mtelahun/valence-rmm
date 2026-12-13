@@ -276,7 +276,6 @@ export function RunOnEnvironment({ environment, failed }: { environment: Environ
 
 const SOFTWARE_OUTCOMES = new Map([
   [SoftwareInstallStatus.RUNNING, "started"],
-  [SoftwareInstallStatus.FINISHED, "finished"],
   [SoftwareInstallStatus.SKIPPED_OFFLINE, "skipped (offline)"],
   [SoftwareInstallStatus.NOT_AVAILABLE, "not available"],
   [SoftwareInstallStatus.REJECTED_BUSY, "rejected (busy)"],
@@ -327,12 +326,15 @@ export function InstallSoftwareOnEnvironment({ environment, failed }: { environm
         <div class="stack">
           <h4>Endpoints ({result.installs.length})</h4>
           {result.installs.length === 0 && <p class="muted">This Environment has no Endpoints.</p>}
-          {result.installs.map((i) => (
-            <p key={i.id}>
-              {i.status === SoftwareInstallStatus.RUNNING ? <a href={`#/endpoints/${i.endpointId}/software`}>{i.endpointHostname}</a> : i.endpointHostname} ·{" "}
-              <strong>{SOFTWARE_OUTCOMES.get(i.status)}</strong>
-            </p>
-          ))}
+          {result.installs.map((i) => {
+            const hostname = i.endpointHostname || <span class="muted">(not reported yet)</span>;
+            return (
+              <p key={i.id}>
+                {i.status === SoftwareInstallStatus.RUNNING ? <a href={`#/endpoints/${i.endpointId}/software`}>{hostname}</a> : hostname} ·{" "}
+                <strong>{SOFTWARE_OUTCOMES.get(i.status)}</strong>
+              </p>
+            );
+          })}
           <div>
             <button
               type="button"
