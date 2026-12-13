@@ -1,10 +1,50 @@
 import { useEffect, useRef, useState } from "preact/hooks";
-import type { Environment, InstalledSoftwareMatch, VersionCount } from "./gen/valencermm/operator/v1/operator_pb";
+import type {
+  Environment,
+  InstalledSoftwareMatch,
+  SearchSoftwareUpdatesResponse,
+  VersionCount,
+} from "./gen/valencermm/operator/v1/operator_pb";
+import { timestampDate } from "@bufbuild/protobuf/wkt";
 import { all, api, message, needsLogin } from "./api";
 
 type Query = { name: string; version: string; environment: string };
 
 export function Software({ onSessionEnded }: { onSessionEnded: () => void }) {
+  const [view, setView] = useState<"installed" | "updates">("installed");
+  return (
+    <main>
+      <h2>Software</h2>
+      <nav class="tabs" aria-label="Software views">
+        {(
+          [
+            ["installed", "Installed software"],
+            ["updates", "Software updates"],
+          ] as const
+        ).map(([key, label]) => (
+          <a
+            key={key}
+            href="#/software"
+            aria-current={view === key ? "page" : undefined}
+            onClick={(e) => {
+              e.preventDefault();
+              setView(key);
+            }}
+          >
+            {label}
+          </a>
+        ))}
+      </nav>
+      {view === "installed" ? (
+        <InstalledSoftware onSessionEnded={onSessionEnded} />
+      ) : (
+        <SoftwareUpdates onSessionEnded={onSessionEnded} />
+      )}
+    </main>
+  );
+}
+
+function InstalledSoftware({ onSessionEnded }: { onSessionEnded: () => void }) {
   const [environments, setEnvironments] = useState<Environment[]>([]);
   const [name, setName] = useState("");
   const [version, setVersion] = useState("");
@@ -106,8 +146,7 @@ export function Software({ onSessionEnded }: { onSessionEnded: () => void }) {
   };
 
   return (
-    <main>
-      <h2>Software</h2>
+    <>
       <form class="inline" onSubmit={submit}>
         <label>
           Name
@@ -225,6 +264,174 @@ export function Software({ onSessionEnded }: { onSessionEnded: () => void }) {
           {loading ? "Loading…" : "Load more"}
         </button>
       )}
-    </main>
+    </>
+  );
+}
+
+type UpdatesQuery = { text: string; environment: string; groupByApplication: boolean };
+
+function SoftwareUpdates({ onSessionEnded }: { onSessionEnded: () => void }) {
+  const [environments, setEnvironments] = useState<Environment[]>([]);
+  const [text, setText] = useState("");
+  const [environmentId, setEnvironmentId] = useState("");
+  const [grouped, setGrouped] = useState(false);
+  const [query, setQuery] = useState<UpdatesQuery | undefined>(undefined);
+  const [result, setResult] = useState<SearchSoftwareUpdatesResponse | undefined>(undefined);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const latest = useRef(0);
+
+  const failed = (e: unknown) => {
+    if (needsLogin(e)) onSessionEnded();
+    else setError(message(e));
+  };
+
+  useEffect(() => {
+    all(async (pageToken) => {
+      const r = await api.listEnvironments({ pageToken });
+      return { items: r.environments, next: r.nextPageToken };
+    })
+      .then(setEnvironments)
+      .catch(failed);
+  }, []);
+
+  const run = (q: UpdatesQuery, pageToken: string) => {
+    const id = ++latest.current;
+    setLoading(true);
+    setError("");
+    api
+      .searchSoftwareUpdates({ ...q, pageToken })
+      .then((r) => {
+        if (id !== latest.current) return;
+        setResult((prev) =>
+          pageToken && prev ? { ...r, matches: [...prev.matches, ...r.matches] } : r,
+        );
+      })
+      .catch((e) => {
+        if (id !== latest.current) return;
+        if (!pageToken) setResult(undefined);
+        failed(e);
+      })
+      .finally(() => {
+        if (id === latest.current) setLoading(false);
+      });
+  };
+
+  const submit = (e: Event) => {
+    e.preventDefault();
+    const q = { text: text.trim(), environment: environmentId, groupByApplication: grouped };
+    setQuery(q);
+    setResult(undefined);
+    run(q, "");
+  };
+
+  return (
+    <>
+      <form class="inline" onSubmit={submit}>
+        <label>
+          Search
+          <input value={text} onInput={(e) => setText(e.currentTarget.value)} />
+        </label>
+        <label>
+          Environment
+          <select value={environmentId} onChange={(e) => setEnvironmentId(e.currentTarget.value)}>
+            <option value="">All Environments</option>
+            {environments.map((env) => (
+              <option key={env.id} value={env.id}>
+                {env.name}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label class="check">
+          <input
+            type="checkbox"
+            checked={grouped}
+            onChange={(e) => setGrouped(e.currentTarget.checked)}
+          />
+          Group by application
+        </label>
+        <button type="submit" disabled={loading}>
+          Search
+        </button>
+      </form>
+      {error && (
+        <p class="error" role="alert">
+          {error}
+        </p>
+      )}
+      {!query ? (
+        <p class="muted">Search Software updates by winget id or name; leave it empty for all.</p>
+      ) : result === undefined ? (
+        loading && <p class="muted">Loading…</p>
+      ) : (query.groupByApplication ? result.groups : result.matches).length === 0 ? (
+        <p class="muted">No Software updates match.</p>
+      ) : query.groupByApplication ? (
+        <div class="scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Winget id</th>
+                <th>Name</th>
+                <th>Endpoints</th>
+                <th>Available</th>
+              </tr>
+            </thead>
+            <tbody>
+              {result.groups.map((g) => (
+                <tr key={g.wingetId}>
+                  <td>{g.wingetId}</td>
+                  <td>{g.name}</td>
+                  <td>{g.endpointCount}</td>
+                  <td>{g.newestAvailable}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : (
+        <div class="scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Hostname</th>
+                <th>Environment</th>
+                <th>Winget id</th>
+                <th>Name</th>
+                <th>Installed</th>
+                <th>Available</th>
+                <th>Reported</th>
+              </tr>
+            </thead>
+            <tbody>
+              {result.matches.map((m, i) => (
+                <tr key={i}>
+                  <td>
+                    <a href={`#/endpoints/${m.endpointId}`}>{m.hostname}</a>
+                  </td>
+                  <td>{m.environment}</td>
+                  <td>{m.wingetId}</td>
+                  <td>{m.name}</td>
+                  <td>{m.installed}</td>
+                  <td>{m.available}</td>
+                  <td>{m.reportedAt ? timestampDate(m.reportedAt).toLocaleString() : ""}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {query && result?.nextPageToken && (
+        <button type="button" disabled={loading} onClick={() => run(query, result.nextPageToken)}>
+          {loading ? "Loading…" : "Load more"}
+        </button>
+      )}
+      {result && (
+        <p class="muted">
+          {result.endpointsWithoutList} Endpoint(s) left out: no known Software updates list (not
+          Windows, no winget, or never reported).
+        </p>
+      )}
+    </>
   );
 }

@@ -35,6 +35,24 @@ valencermm software updates web-01
 
 It prints the winget id, name, installed and available version. If winget is not available it says so, and if nothing needs updating it prints "No Software updates.".
 
+### Search Software updates across Endpoints
+
+Find which Endpoints have an update for an application, from the lists the Agents last reported. Nothing is sent to the Endpoints.
+
+**Web UI:** **Software** in the top bar, then **Software updates** (the other choice is **Installed software**). Type part of a winget id or name, in any case, or leave it empty for every application. Optionally pick an Environment. Tick **Group by application** for one row per application with the number of Endpoints and the newest available version, newest first; otherwise there is one row per Endpoint and application. **Load more** shows further rows.
+
+**CLI:**
+
+```sh
+valencermm software search git --updates                      # one row per Endpoint and application
+valencermm software search git --updates --by-application     # one row per application
+valencermm software search "" --updates --environment lab    # empty text matches everything
+```
+
+The table shows hostname, Environment, winget id, name, installed -> available version and when the Endpoint reported. Grouped, it shows winget id, name, Endpoints and the newest available version. Admins search every Environment; other Operators only their own.
+
+The last line says how many Endpoints were left out because they have no known list: not Windows, no winget, or never reported. An Endpoint that reported an empty list is not counted. The count ignores the search text.
+
 ## Install or upgrade software
 
 On a Windows Endpoint you can install winget applications, or upgrade the ones already installed, by winget id (the id in the Software updates list, such as `Git.Git`). The Endpoint must be Online and have winget. To install on every Endpoint of an Environment, see [Install across an Environment](#install-across-an-environment).

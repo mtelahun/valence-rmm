@@ -1,5 +1,6 @@
 //! The Operator port's gRPC service (used by the CLI directly and the web UI via grpc-web).
 
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -1603,6 +1604,138 @@ impl OperatorService for OperatorApi {
                 })
                 .collect(),
         }))
+    }
+
+    async fn search_software_updates(
+        &self,
+        req: Request<SearchSoftwareUpdatesRequest>,
+    ) -> Result<Response<SearchSoftwareUpdatesResponse>, Status> {
+        let operator = authenticate(&self.pool, &req).await?;
+        let req = req.into_inner();
+        let offset: i64 = match req.page_token.as_str() {
+            "" => 0,
+            t => t
+                .parse::<u32>()
+                .map_err(|_| Status::invalid_argument("page_token is not valid"))?
+                .into(),
+        };
+        let page = Page::new(req.page_size, "")?;
+        let (environment_id, pattern) = self
+            .software_filter(&operator, &req.environment, req.text.trim())
+            .await?;
+        let endpoints_without_list: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM endpoints e
+             WHERE e.software_updates_state IS DISTINCT FROM 2
+               AND ($1::uuid IS NULL OR e.environment_id = $1)
+               AND ($2 OR e.environment_id IN (SELECT environment_id FROM environment_members WHERE operator_id = $3))",
+        )
+        .bind(environment_id)
+        .bind(operator.is_admin)
+        .bind(operator.id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(internal)?;
+        let mut response = SearchSoftwareUpdatesResponse {
+            endpoints_without_list: endpoints_without_list as u32,
+            ..Default::default()
+        };
+        // shortcut: offset paging, slow on deep pages; switch to a keyset if results ever run to
+        // many thousands of rows. Grouped mode reads every match, unpaged.
+        let rows: Vec<(String, Uuid, String, String, String, String, String, Option<DateTime<Utc>>)> =
+            sqlx::query_as(
+                "SELECT e.hostname, e.id, v.name, u.winget_id, u.name, u.installed, u.available,
+                        e.software_updates_collected_at
+                 FROM software_updates u
+                 JOIN endpoints e ON e.id = u.endpoint_id
+                 JOIN environments v ON v.id = e.environment_id
+                 WHERE (lower(u.winget_id) LIKE '%' || lower($1) || '%' ESCAPE '\\'
+                        OR lower(u.name) LIKE '%' || lower($1) || '%' ESCAPE '\\')
+                   AND ($2::uuid IS NULL OR e.environment_id = $2)
+                   AND ($3 OR e.environment_id IN (SELECT environment_id FROM environment_members WHERE operator_id = $4))
+                 ORDER BY u.name, u.winget_id, e.hostname, e.id
+                 LIMIT $5 OFFSET $6",
+            )
+            .bind(&pattern)
+            .bind(environment_id)
+            .bind(operator.is_admin)
+            .bind(operator.id)
+            .bind(if req.group_by_application { i64::MAX } else { page.fetch() })
+            .bind(if req.group_by_application { 0 } else { offset })
+            .fetch_all(&self.pool)
+            .await
+            .map_err(internal)?;
+        if req.group_by_application {
+            // winget id -> (name, Endpoints, newest available)
+            let mut groups: BTreeMap<String, (String, HashSet<Uuid>, String)> = BTreeMap::new();
+            for (_, endpoint, _, id, name, _, available, _) in rows {
+                let g = groups
+                    .entry(id)
+                    .or_insert((name, HashSet::new(), available.clone()));
+                g.1.insert(endpoint);
+                if agent_updates::compare_versions(&available, &g.2).is_gt() {
+                    g.2 = available;
+                }
+            }
+            let mut groups: Vec<_> = groups
+                .into_iter()
+                .map(
+                    |(winget_id, (name, endpoints, newest_available))| SoftwareUpdateGroup {
+                        winget_id,
+                        name,
+                        endpoint_count: endpoints.len() as u32,
+                        newest_available,
+                    },
+                )
+                .collect();
+            // compare_versions is not a total order across numeric and free-text versions, so
+            // sort numeric ones first; the sort is stable and the map is ordered by winget id,
+            // which breaks ties.
+            let numeric = |v: &str| {
+                v.split('-')
+                    .next()
+                    .is_some_and(|c| c.split('.').all(|p| p.parse::<u64>().is_ok()))
+            };
+            groups.sort_by(|a, b| {
+                let (x, y) = (&a.newest_available, &b.newest_available);
+                numeric(y)
+                    .cmp(&numeric(x))
+                    .then_with(|| agent_updates::compare_versions(y, x))
+            });
+            response.groups = groups;
+            return Ok(Response::new(response));
+        }
+        let more = rows.len() > page.size as usize;
+        response.matches = rows
+            .into_iter()
+            .take(page.size as usize)
+            .map(
+                |(
+                    hostname,
+                    endpoint_id,
+                    environment,
+                    winget_id,
+                    name,
+                    installed,
+                    available,
+                    at,
+                )| {
+                    SoftwareUpdateMatch {
+                        hostname,
+                        endpoint_id: endpoint_id.to_string(),
+                        environment,
+                        winget_id,
+                        name,
+                        installed,
+                        available,
+                        reported_at: at.map(ts),
+                    }
+                },
+            )
+            .collect();
+        if more {
+            response.next_page_token = (offset + i64::from(page.size)).to_string();
+        }
+        Ok(Response::new(response))
     }
 
     async fn search_installed_software(
@@ -7057,6 +7190,188 @@ mod tests {
                 tonic::Code::NotFound
             );
         }
+    }
+
+    #[sqlx::test]
+    async fn search_software_updates_matches_groups_counts_and_respects_access(pool: PgPool) {
+        let (mut client, pool) = start(pool).await;
+        let admin = login(&mut client, "admin", PASSWORD).await.unwrap();
+        add_user(&mut client, &admin, "eve").await;
+        let eve = login(&mut client, "eve", PASSWORD).await.unwrap();
+        let eve_id: Uuid = sqlx::query_scalar("SELECT id FROM operators WHERE username = 'eve'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let (lab, prod) = (Uuid::now_v7(), Uuid::now_v7());
+        for (id, name) in [(lab, "lab"), (prod, "prod")] {
+            sqlx::query("INSERT INTO environments (id, name) VALUES ($1, $2)")
+                .bind(id)
+                .bind(name)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO environment_members (environment_id, operator_id) VALUES ($1, $2)",
+        )
+        .bind(lab)
+        .bind(eve_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        // (Environment, hostname, state, [(winget id, name, available)])
+        type Seed = (
+            Uuid,
+            &'static str,
+            Option<i32>,
+            Vec<(&'static str, &'static str, &'static str)>,
+        );
+        let seeds: Vec<Seed> = vec![
+            (
+                lab,
+                "a",
+                Some(2),
+                vec![("Git.Git", "Git", "2.9"), ("Foo.Bar", "Foo_Bar%", "2.9")],
+            ),
+            (
+                prod,
+                "b",
+                Some(2),
+                vec![("Git.Git", "Git", "2.10"), ("Odd.App", "Odd", "2.0b")],
+            ),
+            // Known but empty: not left out.
+            (prod, "c", Some(2), vec![]),
+            (lab, "d", None, vec![]),
+            (lab, "e", Some(1), vec![]),
+            (prod, "f", Some(0), vec![]),
+        ];
+        for (env, host, state, items) in seeds {
+            let ep = Uuid::now_v7();
+            sqlx::query(
+                "INSERT INTO endpoints (id, environment_id, hostname, software_updates_state)
+                 VALUES ($1, $2, $3, $4)",
+            )
+            .bind(ep)
+            .bind(env)
+            .bind(host)
+            .bind(state)
+            .execute(&pool)
+            .await
+            .unwrap();
+            for (id, name, available) in items {
+                sqlx::query(
+                    "INSERT INTO software_updates (endpoint_id, winget_id, name, installed, available, source)
+                     VALUES ($1, $2, $3, '1', $4, 'winget')",
+                )
+                .bind(ep)
+                .bind(id)
+                .bind(name)
+                .bind(available)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+        }
+        let search =
+            |token: &str, text: &str, environment: &str, group: bool, size: u32, page: &str| {
+                let req = authed(
+                    SearchSoftwareUpdatesRequest {
+                        text: text.into(),
+                        environment: environment.into(),
+                        group_by_application: group,
+                        page_size: size,
+                        page_token: page.into(),
+                    },
+                    token,
+                );
+                let mut c = client.clone();
+                async move { c.search_software_updates(req).await }
+            };
+        let hosts = |r: &SearchSoftwareUpdatesResponse| -> Vec<String> {
+            r.matches
+                .iter()
+                .map(|m| format!("{}:{}", m.hostname, m.winget_id))
+                .collect()
+        };
+
+        // Id or name, any case; ordered by name then host.
+        let r = search(&admin, " GIT ", "", false, 0, "")
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(hosts(&r), ["a:Git.Git", "b:Git.Git"]);
+        assert_eq!(r.endpoints_without_list, 3);
+        // Wildcards are literal, and the name matches too.
+        for (text, want) in [("o_b", 1), ("o.b", 1), ("%", 1), ("_", 1), ("zzz", 0)] {
+            let r = search(&admin, text, "", false, 0, "")
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(r.matches.len(), want, "{text}");
+        }
+        // Empty text matches all, capped by paging.
+        let r = search(&admin, "", "", false, 2, "")
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(hosts(&r), ["a:Foo.Bar", "a:Git.Git"]);
+        let r = search(&admin, "", "", false, 2, &r.next_page_token)
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(hosts(&r), ["b:Git.Git", "b:Odd.App"]);
+        assert!(r.next_page_token.is_empty());
+        // Environment filter narrows rows and the left-out count.
+        let r = search(&admin, "", "prod", false, 0, "")
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            (hosts(&r), r.endpoints_without_list),
+            (vec!["b:Git.Git".to_string(), "b:Odd.App".to_string()], 1)
+        );
+        // A non-Admin sees only their Environments; out of reach is NOT_FOUND.
+        let r = search(&eve, "", "", false, 0, "")
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(hosts(&r), ["a:Foo.Bar", "a:Git.Git"]);
+        assert_eq!(r.endpoints_without_list, 2);
+        for (token, env) in [(&eve, "prod"), (&admin, "nope")] {
+            assert_eq!(
+                search(token, "", env, false, 0, "")
+                    .await
+                    .unwrap_err()
+                    .code(),
+                tonic::Code::NotFound
+            );
+        }
+        // Grouped: distinct Endpoints, newest available first (2.10 after 2.9).
+        let r = search(&admin, "", "", true, 0, "")
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(r.matches.is_empty());
+        let got: Vec<_> = r
+            .groups
+            .iter()
+            .map(|g| {
+                (
+                    g.winget_id.as_str(),
+                    g.endpoint_count,
+                    g.newest_available.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("Git.Git", 2, "2.10"),
+                ("Foo.Bar", 1, "2.9"),
+                ("Odd.App", 1, "2.0b")
+            ]
+        );
+        assert_eq!(r.endpoints_without_list, 3);
     }
 
     #[sqlx::test]

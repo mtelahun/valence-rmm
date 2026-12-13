@@ -111,6 +111,9 @@ service OperatorService {
   rpc ListInstalledSoftware(ListInstalledSoftwareRequest) returns (ListInstalledSoftwareResponse);
   // The Software updates winget last reported for an Endpoint.
   rpc ListSoftwareUpdates(ListSoftwareUpdatesRequest) returns (ListSoftwareUpdatesResponse);
+  // Software updates across Endpoints: a case-insensitive substring of a winget id or name, an
+  // empty text matching every application.
+  rpc SearchSoftwareUpdates(SearchSoftwareUpdatesRequest) returns (SearchSoftwareUpdatesResponse);
   rpc SearchInstalledSoftware(SearchInstalledSoftwareRequest) returns (SearchInstalledSoftwareResponse);
   // The same search without the version filter, counted per version: one row per version with the
   // number of distinct Endpoints that have a matching package at it.
@@ -824,6 +827,50 @@ message ListSoftwareUpdatesResponse {
   repeated valencermm.common.v1.SoftwareUpdate items = 2;
   // When the list last changed; unset when never reported.
   google.protobuf.Timestamp collected_at = 3;
+}
+
+message SearchSoftwareUpdatesRequest {
+  // Case-insensitive substring of the winget id or name; may be empty.
+  string text = 1;
+  // Environment id or name; empty searches every Environment the caller can access.
+  string environment = 2;
+  // One row per application instead of one per Endpoint and application; not paged.
+  bool group_by_application = 3;
+  uint32 page_size = 4;
+  // Opaque; empty for the first page.
+  string page_token = 5;
+}
+
+message SoftwareUpdateMatch {
+  string hostname = 1;
+  string endpoint_id = 2;
+  string environment = 3;
+  string winget_id = 4;
+  string name = 5;
+  string installed = 6;
+  string available = 7;
+  // When the Endpoint's Software updates last changed; unset when unknown.
+  google.protobuf.Timestamp reported_at = 8;
+}
+
+// Distinct Endpoints with a Software update for the application.
+message SoftwareUpdateGroup {
+  string winget_id = 1;
+  string name = 2;
+  uint32 endpoint_count = 3;
+  // The newest available version among them.
+  string newest_available = 4;
+}
+
+message SearchSoftwareUpdatesResponse {
+  // Set unless the request groups by application; ordered by name, winget id, hostname, Endpoint id.
+  repeated SoftwareUpdateMatch matches = 1;
+  string next_page_token = 2;
+  // Set when the request groups by application; newest available first, then winget id.
+  repeated SoftwareUpdateGroup groups = 3;
+  // Endpoints in reach (after the Environment filter) with no known list: not Windows, no winget,
+  // or never reported. Counted whatever the text.
+  uint32 endpoints_without_list = 4;
 }
 
 message SearchInstalledSoftwareRequest {
