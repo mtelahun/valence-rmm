@@ -825,6 +825,7 @@ function SoftwareUpdates({ id, result, idle, reload, installed, failed }: { id: 
   const [apps, setApps] = useState("");
   const [busy, setBusy] = useState(false);
   const [checking, setChecking] = useState(false);
+  const [checked, setChecked] = useState("");
   const [error, setError] = useState("");
 
   async function request(req: { ids?: string[]; all?: boolean }, done?: () => void) {
@@ -845,12 +846,16 @@ function SoftwareUpdates({ id, result, idle, reload, installed, failed }: { id: 
 
   function checkNow() {
     setChecking(true);
+    setChecked("");
     setError("");
     api
       .checkUpdates({ endpointId: id })
-      .then(() => {
+      .then((r) => {
+        const refreshed = r.metadataRefreshedAt ? `Updates refreshed ${when(r.metadataRefreshedAt)}` : "refresh time unknown";
+        setChecked(`${r.regular} regular, ${r.security} security; ${refreshed}`);
         setSelected([]);
         reload();
+        installed();
       })
       .catch((e: unknown) => {
         setError(message(e));
@@ -934,6 +939,7 @@ function SoftwareUpdates({ id, result, idle, reload, installed, failed }: { id: 
           <button type="submit" disabled={busy || appIds.length === 0}>{busy ? "Installing…" : "Install"}</button>
         </form>
       )}
+      {known && checked && <p class="muted">{checked}</p>}
       {known && error && <p class="error" role="alert">{error}</p>}
     </>
   );
