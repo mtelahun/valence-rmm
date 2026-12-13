@@ -15,14 +15,26 @@ export function Software({ onSessionEnded }: { onSessionEnded: () => void }) {
   return (
     <main>
       <h2>Software</h2>
-      <div role="group" aria-label="Software view">
-        <button type="button" aria-pressed={view === "installed"} onClick={() => setView("installed")}>
-          Installed software
-        </button>{" "}
-        <button type="button" aria-pressed={view === "updates"} onClick={() => setView("updates")}>
-          Software updates
-        </button>
-      </div>
+      <nav class="tabs" aria-label="Software views">
+        {(
+          [
+            ["installed", "Installed software"],
+            ["updates", "Software updates"],
+          ] as const
+        ).map(([key, label]) => (
+          <a
+            key={key}
+            href="#/software"
+            aria-current={view === key ? "page" : undefined}
+            onClick={(e) => {
+              e.preventDefault();
+              setView(key);
+            }}
+          >
+            {label}
+          </a>
+        ))}
+      </nav>
       {view === "installed" ? (
         <InstalledSoftware onSessionEnded={onSessionEnded} />
       ) : (
