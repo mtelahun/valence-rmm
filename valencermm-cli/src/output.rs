@@ -1,9 +1,12 @@
 //! Tables for people, the same rows as JSON for scripts (`--json`).
 use serde_json::{Map, Value};
-use valencermm_proto::common::v1::SoftwareUpdatesState;
+use valencermm_proto::common::v1::{
+    SoftwareInstallResult, SoftwareInstallResultKind, SoftwareUpdatesState,
+};
 use valencermm_proto::operator::v1::{
     Alert, Environment, InstalledSoftwareMatch, ListInstalledSoftwareResponse,
-    ListPendingUpdatesResponse, ListSoftwareUpdatesResponse, Notification, VersionCount,
+    ListPendingUpdatesResponse, ListSoftwareUpdatesResponse, Notification, SoftwareInstallRecord,
+    SoftwareInstallStatus, VersionCount,
 };
 
 pub struct Table {
@@ -344,6 +347,114 @@ pub fn render_software_updates(r: &ListSoftwareUpdatesResponse, json: bool) -> S
             t.render(false)
         ),
     }
+}
+
+pub fn software_install_status_text(status: i32) -> &'static str {
+    match SoftwareInstallStatus::try_from(status) {
+        Ok(SoftwareInstallStatus::Running) => "running",
+        Ok(SoftwareInstallStatus::Finished) => "finished",
+        Ok(SoftwareInstallStatus::SkippedOffline) => "skipped (offline)",
+        Ok(SoftwareInstallStatus::NotAvailable) => "not available",
+        Ok(SoftwareInstallStatus::RejectedBusy) => "rejected (busy)",
+        Ok(SoftwareInstallStatus::NothingToInstall) => "nothing to install",
+        _ => "unknown",
+    }
+}
+
+/// One application's result; a failed or removed one carries the HRESULT.
+pub fn software_install_result_text(r: &SoftwareInstallResult) -> String {
+    let hresult = r.hresult.map(|h| format!(" (HRESULT 0x{:08X})", h as u32));
+    let kind = match SoftwareInstallResultKind::try_from(r.kind) {
+        Ok(SoftwareInstallResultKind::Installed) => "installed",
+        Ok(SoftwareInstallResultKind::Upgraded) => "upgraded",
+        Ok(SoftwareInstallResultKind::AlreadyUpToDate) => "already up to date",
+        Ok(SoftwareInstallResultKind::NotFound) => "not found",
+        Ok(SoftwareInstallResultKind::Failed) => "failed",
+        Ok(SoftwareInstallResultKind::TimedOut) => "timed out",
+        Ok(SoftwareInstallResultKind::Removed) => "removed",
+        _ => "unknown",
+    };
+    let reboot = if r.reboot_required {
+        ", reboot required"
+    } else {
+        ""
+    };
+    format!(
+        "{}: {kind}{}{reboot}",
+        safe(&r.winget_id),
+        hresult.unwrap_or_default()
+    )
+}
+
+/// Whether the Server accepted the request, so that it runs or ran.
+pub fn software_install_accepted(r: &SoftwareInstallRecord) -> bool {
+    matches!(
+        SoftwareInstallStatus::try_from(r.status),
+        Ok(SoftwareInstallStatus::Running | SoftwareInstallStatus::Finished)
+    )
+}
+
+/// The `--wait` exit decision: finished, and every application installed, upgraded or already up
+/// to date.
+pub fn software_install_succeeded(r: &SoftwareInstallRecord) -> bool {
+    r.status == SoftwareInstallStatus::Finished as i32
+        && !r.results.is_empty()
+        && r.results.iter().all(|x| {
+            matches!(
+                SoftwareInstallResultKind::try_from(x.kind),
+                Ok(SoftwareInstallResultKind::Installed
+                    | SoftwareInstallResultKind::Upgraded
+                    | SoftwareInstallResultKind::AlreadyUpToDate)
+            )
+        })
+}
+
+fn software_install_results(r: &SoftwareInstallRecord) -> String {
+    r.results
+        .iter()
+        .map(software_install_result_text)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub fn render_software_install(r: &SoftwareInstallRecord, json: bool) -> String {
+    details(
+        &[
+            ("id", r.id.clone()),
+            ("endpoint", safe(&r.endpoint_hostname)),
+            ("operator", safe(&r.operator_username)),
+            ("status", software_install_status_text(r.status).into()),
+            ("created", time(r.created_at.as_ref())),
+            ("finished", time(r.finished_at.as_ref())),
+            ("applications", safe(&r.ids.join(", "))),
+            ("results", software_install_results(r)),
+            (
+                "reboot required",
+                if r.results.iter().any(|x| x.reboot_required) {
+                    "yes"
+                } else {
+                    "no"
+                }
+                .into(),
+            ),
+        ],
+        json,
+    )
+}
+
+/// The history, newest first as given.
+pub fn render_software_installs(rs: &[SoftwareInstallRecord], json: bool) -> String {
+    let mut t = Table::new(&["id", "created", "operator", "status", "results"]);
+    for r in rs {
+        t.row(vec![
+            r.id.clone(),
+            time(r.created_at.as_ref()),
+            safe(&r.operator_username),
+            software_install_status_text(r.status).into(),
+            safe(&software_install_results(r)).replace('\n', "; "),
+        ]);
+    }
+    t.render(json)
 }
 
 /// The installed software whose name contains `name` (any case); a never-reported list says so.
@@ -692,5 +803,52 @@ mod tests {
         assert_eq!(bytes(512), "512 B");
         assert_eq!(bytes(1536), "1.5 KiB");
         assert_eq!(bytes(16 * 1024 * 1024 * 1024), "16.0 GiB");
+    }
+
+    #[test]
+    fn software_install_wait_decision_and_text() {
+        use valencermm_proto::common::v1::SoftwareInstallResultKind as K;
+        let record = |status: SoftwareInstallStatus, kinds: &[K]| SoftwareInstallRecord {
+            status: status as i32,
+            results: kinds
+                .iter()
+                .map(|k| SoftwareInstallResult {
+                    winget_id: "A.A".into(),
+                    kind: *k as i32,
+                    hresult: (*k == K::Failed).then_some(-1978335212),
+                    reboot_required: *k == K::Installed,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let finished = SoftwareInstallStatus::Finished;
+        assert!(software_install_succeeded(&record(
+            finished,
+            &[K::Installed, K::Upgraded, K::AlreadyUpToDate]
+        )));
+        for bad in [K::NotFound, K::Failed, K::TimedOut, K::Removed] {
+            assert!(!software_install_succeeded(&record(
+                finished,
+                &[K::Installed, bad]
+            )));
+        }
+        use SoftwareInstallStatus as S;
+        for refused in [
+            S::Running,
+            S::SkippedOffline,
+            S::NotAvailable,
+            S::RejectedBusy,
+            S::NothingToInstall,
+        ] {
+            assert!(!software_install_succeeded(&record(
+                refused,
+                &[K::Installed]
+            )));
+        }
+        assert!(software_install_accepted(&record(S::Running, &[])));
+        assert!(!software_install_accepted(&record(S::RejectedBusy, &[])));
+        let text = render_software_install(&record(finished, &[K::Installed, K::Failed]), false);
+        assert!(text.contains("A.A: installed, reboot required"), "{text}");
+        assert!(text.contains("A.A: failed (HRESULT 0x8A150014)"), "{text}");
     }
 }
