@@ -89,7 +89,7 @@ The Server refuses, and the command exits non-zero, when the Endpoint is **skipp
 
 ## Uninstall applications
 
-You can uninstall winget applications from one Windows Endpoint, one at a time, by exact winget id. It needs the same role as an install, and the Endpoint must be Online with an Agent recent enough to uninstall (protocol version 6). The web UI does not offer uninstall yet.
+You can uninstall winget applications from one Windows Endpoint, one at a time, by exact winget id. It needs the same role as an install, and the Endpoint must be Online with an Agent recent enough to uninstall (protocol version 6). The Server must be upgraded before the CLI is used to uninstall: an older Server would install the ids, and the CLI then stops with an error. The web UI does not offer uninstall yet.
 
 **CLI:**
 

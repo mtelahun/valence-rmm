@@ -439,6 +439,12 @@ pub fn software_install_accepted(r: &SoftwareInstallRecord) -> bool {
     )
 }
 
+/// Whether the record is not an uninstall: a Server from before uninstall existed ignores the
+/// action and installs the ids.
+pub fn not_an_uninstall(r: &SoftwareInstallRecord) -> bool {
+    r.action != SoftwareInstallAction::Uninstall as i32
+}
+
 /// The `--wait` exit decision: finished, and every application installed, upgraded, already up
 /// to date, uninstalled or not installed.
 pub fn software_install_succeeded(r: &SoftwareInstallRecord) -> bool {
@@ -946,6 +952,7 @@ mod tests {
             finished,
             &[K::Installed, K::Upgraded, K::AlreadyUpToDate]
         )));
+        assert!(not_an_uninstall(&record(finished, &[])));
         // Uninstall: not installed is not a failure.
         assert!(software_install_succeeded(&record(
             finished,

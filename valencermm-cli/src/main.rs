@@ -14,8 +14,8 @@ use valencermm_proto::common::v1::{
 use valencermm_proto::operator::v1::*;
 
 use output::{
-    alert_details, bytes, details, left_out_line, parse_duration, parse_until, render_alerts,
-    render_environment_software_installs, render_notifications, render_software,
+    alert_details, bytes, details, left_out_line, not_an_uninstall, parse_duration, parse_until,
+    render_alerts, render_environment_software_installs, render_notifications, render_software,
     render_software_install, render_software_installs, render_software_matches,
     render_software_update_groups, render_software_update_matches, render_software_updates,
     render_software_versions, render_updates, safe, software_install_accepted,
@@ -1791,6 +1791,23 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 .await
                 .map_err(status)?
                 .into_inner();
+            if not_an_uninstall(&r) {
+                if software_install_accepted(&r) {
+                    // Best effort: the first application may already be running.
+                    let _ = api
+                        .client
+                        .cancel_software_install(api.req(CancelSoftwareInstallRequest {
+                            endpoint_id: r.endpoint_id.clone(),
+                            id: r.id.clone(),
+                        }))
+                        .await;
+                }
+                anyhow::bail!(
+                    "the Server is too old to uninstall and treated this as an install; \
+                     the ids may have been installed (install {}). Upgrade the Server first",
+                    r.id
+                );
+            }
             if !wait || !software_install_accepted(&r) {
                 println!("{}", render_software_install(&r, json));
                 return Ok(if software_install_accepted(&r) {
