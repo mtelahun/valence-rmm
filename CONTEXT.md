@@ -131,7 +131,7 @@ A newer version of an installed application that a package source (winget) offer
 _Avoid_: Update (alone), patch, package
 
 **Software install**:
-An Operator's request to install an application, or upgrade it to a Software update, on one Endpoint from a package source (winget). Not an Update Install.
+An Operator's request to install applications, or upgrade them to the latest version, on one Endpoint from a package source (winget), one at a time, ending in a result per application. Runs apart from the Agent so it outlives an Agent restart, but an application that takes longer than 30 minutes is stopped. Never reboots: an application that needs one sets the Endpoint's Reboot required. Installing across an Environment creates one Software install per Endpoint. Not an Update Install.
 _Avoid_: Update Install, deployment, package install
 
 **Inventory**:
