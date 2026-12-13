@@ -13,11 +13,12 @@ use valencermm_proto::common::v1::{
 use valencermm_proto::operator::v1::*;
 
 use output::{
-    alert_details, bytes, details, parse_duration, parse_until, render_alerts,
+    alert_details, bytes, details, left_out_line, parse_duration, parse_until, render_alerts,
     render_environment_software_installs, render_notifications, render_software,
     render_software_install, render_software_installs, render_software_matches,
-    render_software_updates, render_software_versions, render_updates, safe,
-    software_install_accepted, software_install_succeeded, time, watched_services_details, Table,
+    render_software_update_groups, render_software_update_matches, render_software_updates,
+    render_software_versions, render_updates, safe, software_install_accepted,
+    software_install_succeeded, time, watched_services_details, Table,
 };
 use session::{connect, server_url, Api, Saved};
 
@@ -209,6 +210,13 @@ enum SoftwareCmd {
         /// Count Endpoints per version instead of listing them.
         #[arg(long, conflicts_with = "version")]
         by_version: bool,
+        /// Search Software updates (winget id or name; the text may be empty) instead of installed
+        /// software.
+        #[arg(long, conflicts_with_all = ["version", "by_version"])]
+        updates: bool,
+        /// With --updates, one row per application instead of per Endpoint.
+        #[arg(long, requires = "updates")]
+        by_application: bool,
     },
     /// The Software updates winget reported for an Endpoint (Windows).
     Updates { endpoint: String },
@@ -1772,6 +1780,8 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     version,
                     environment,
                     by_version,
+                    updates,
+                    by_application,
                 },
         } => {
             let mut api = Api::from_saved().await?;
@@ -1779,7 +1789,40 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 Some(e) => environment_id(&mut api, &e).await?,
                 None => String::new(),
             };
-            if by_version {
+            if updates {
+                let mut all = Vec::new();
+                let mut page_token = String::new();
+                loop {
+                    let req = api.req(SearchSoftwareUpdatesRequest {
+                        text: name.clone(),
+                        environment: environment.clone(),
+                        group_by_application: by_application,
+                        page_size: 0,
+                        page_token,
+                    });
+                    let r = api
+                        .client
+                        .search_software_updates(req)
+                        .await
+                        .map_err(access)?
+                        .into_inner();
+                    if by_application {
+                        println!("{}", render_software_update_groups(&r.groups, json));
+                    } else {
+                        all.extend(r.matches);
+                    }
+                    if r.next_page_token.is_empty() {
+                        if !by_application {
+                            println!("{}", render_software_update_matches(&all, json));
+                        }
+                        if !json {
+                            println!("{}", left_out_line(r.endpoints_without_list));
+                        }
+                        break;
+                    }
+                    page_token = r.next_page_token;
+                }
+            } else if by_version {
                 let req = api.req(GroupInstalledSoftwareByVersionRequest { name, environment });
                 let r = api
                     .client
@@ -3419,6 +3462,19 @@ mod tests {
         assert!(parse(&["software", "updates", "host"]).is_ok());
         assert!(parse(&["software", "updates"]).is_err());
         assert!(parse(&["software", "search", "ssl", "--by-version"]).is_ok());
+        assert!(parse(&["software", "search", "", "--updates"]).is_ok());
+        assert!(parse(&[
+            "software",
+            "search",
+            "git",
+            "--updates",
+            "--by-application",
+            "--environment",
+            "lab"
+        ])
+        .is_ok());
+        assert!(parse(&["software", "search", "git", "--by-application"]).is_err());
+        assert!(parse(&["software", "search", "git", "--updates", "--version", "1"]).is_err());
         assert!(parse(&[
             "software",
             "search",

@@ -6,7 +6,7 @@ use valencermm_proto::common::v1::{
 use valencermm_proto::operator::v1::{
     Alert, Environment, InstalledSoftwareMatch, ListInstalledSoftwareResponse,
     ListPendingUpdatesResponse, ListSoftwareUpdatesResponse, Notification, SoftwareInstallRecord,
-    SoftwareInstallStatus, VersionCount,
+    SoftwareInstallStatus, SoftwareUpdateGroup, SoftwareUpdateMatch, VersionCount,
 };
 
 pub struct Table {
@@ -307,6 +307,48 @@ pub fn render_software_versions(versions: &[VersionCount], json: bool) -> String
         ]);
     }
     t.render(json)
+}
+
+/// Software update search results, one row per Endpoint and application.
+pub fn render_software_update_matches(matches: &[SoftwareUpdateMatch], json: bool) -> String {
+    let mut t = Table::new(&[
+        "hostname",
+        "environment",
+        "winget id",
+        "name",
+        "installed -> available",
+        "reported",
+    ]);
+    for m in matches {
+        t.row(vec![
+            safe(&m.hostname),
+            safe(&m.environment),
+            safe(&m.winget_id),
+            safe(&m.name),
+            format!("{} -> {}", safe(&m.installed), safe(&m.available)),
+            time(m.reported_at.as_ref()),
+        ]);
+    }
+    t.render(json)
+}
+
+/// Software update search results per application, in API order.
+pub fn render_software_update_groups(groups: &[SoftwareUpdateGroup], json: bool) -> String {
+    let mut t = Table::new(&["winget id", "name", "endpoints", "available"]);
+    for g in groups {
+        t.row(vec![
+            safe(&g.winget_id),
+            safe(&g.name),
+            g.endpoint_count.to_string(),
+            safe(&g.newest_available),
+        ]);
+    }
+    t.render(json)
+}
+
+/// The note after a Software update search about Endpoints it could not cover.
+pub fn left_out_line(n: u32) -> String {
+    format!("{n} Endpoint(s) left out: no known Software updates list (not Windows, no winget, or never reported).")
 }
 
 /// The Software updates winget reported; a never-reported list or an Endpoint without winget
@@ -749,6 +791,39 @@ mod tests {
         assert_eq!(j[0]["package"], "openssl");
         assert_eq!(j[0]["version"], "3.0");
         assert_eq!(j[1]["endpoint_count"], "1");
+    }
+
+    #[test]
+    fn software_update_search_tables_and_left_out_line() {
+        let m = [SoftwareUpdateMatch {
+            hostname: "h1".into(),
+            environment: "lab".into(),
+            winget_id: "Git.Git".into(),
+            name: "Git".into(),
+            installed: "2.9".into(),
+            available: "2.10".into(),
+            ..Default::default()
+        }];
+        let t = render_software_update_matches(&m, false);
+        let mut lines = t.lines();
+        assert!(lines.next().unwrap().starts_with("hostname"));
+        let row: Vec<_> = lines.next().unwrap().split_whitespace().collect();
+        assert_eq!(
+            row,
+            ["h1", "lab", "Git.Git", "Git", "2.9", "->", "2.10", "-"]
+        );
+        let g = [SoftwareUpdateGroup {
+            winget_id: "Git.Git".into(),
+            name: "Git".into(),
+            endpoint_count: 3,
+            newest_available: "2.10".into(),
+        }];
+        let t = render_software_update_groups(&g, false);
+        let row: Vec<_> = t.lines().nth(1).unwrap().split_whitespace().collect();
+        assert_eq!(row, ["Git.Git", "Git", "3", "2.10"]);
+        let j: Value = serde_json::from_str(&render_software_update_groups(&g, true)).unwrap();
+        assert_eq!(j[0]["winget_id"], "Git.Git");
+        assert!(left_out_line(2).starts_with("2 Endpoint(s) left out"));
     }
 
     #[test]
