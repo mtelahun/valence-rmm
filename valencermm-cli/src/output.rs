@@ -442,6 +442,25 @@ pub fn render_software_install(r: &SoftwareInstallRecord, json: bool) -> String 
     )
 }
 
+/// One row per Endpoint: its outcome, and the install id when one started.
+pub fn render_environment_software_installs(rs: &[SoftwareInstallRecord], json: bool) -> String {
+    let mut t = Table::new(&["Endpoint", "Outcome", "Install id"]);
+    for r in rs {
+        let started = r.status == SoftwareInstallStatus::Running as i32;
+        t.row(vec![
+            safe(&r.endpoint_hostname),
+            if started {
+                "started"
+            } else {
+                software_install_status_text(r.status)
+            }
+            .into(),
+            if started { r.id.clone() } else { String::new() },
+        ]);
+    }
+    t.render(json)
+}
+
 /// The history, newest first as given.
 pub fn render_software_installs(rs: &[SoftwareInstallRecord], json: bool) -> String {
     let mut t = Table::new(&["id", "created", "operator", "status", "results"]);
@@ -845,6 +864,19 @@ mod tests {
                 &[K::Installed]
             )));
         }
+        let mut started = record(S::Running, &[]);
+        started.id = "i-1".into();
+        started.endpoint_hostname = "web-01".into();
+        let mut busy = record(S::RejectedBusy, &[]);
+        busy.endpoint_hostname = "web-02".into();
+        let table = render_environment_software_installs(&[started, busy], false);
+        let lines: Vec<&str> = table.lines().collect();
+        assert_eq!(lines.len(), 3, "{table}");
+        assert!(lines[0].contains("Endpoint") && lines[0].contains("Install id"));
+        assert!(lines[1].contains("web-01") && lines[1].contains("started"));
+        assert!(lines[1].contains("i-1"));
+        assert!(lines[2].contains("web-02") && lines[2].contains("rejected (busy)"));
+        assert!(!lines[2].contains("i-1"));
         assert!(software_install_accepted(&record(S::Running, &[])));
         assert!(!software_install_accepted(&record(S::RejectedBusy, &[])));
         let text = render_software_install(&record(finished, &[K::Installed, K::Failed]), false);

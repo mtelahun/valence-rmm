@@ -2115,6 +2115,47 @@ impl OperatorService for OperatorApi {
         Ok(Response::new(self.software_install(id).await?))
     }
 
+    async fn install_software_on_environment(
+        &self,
+        req: Request<InstallSoftwareOnEnvironmentRequest>,
+    ) -> Result<Response<InstallSoftwareOnEnvironmentResponse>, Status> {
+        let operator = authenticate(&self.pool, &req).await?;
+        let req = req.into_inner();
+        let environment_id = parse_id(&req.environment_id, "environment_id")?;
+        self.require_environment(&operator, environment_id).await?;
+        // Checked once so a bad request starts nothing on any Endpoint.
+        if !req.all {
+            software_installs::checked_ids(req.ids.clone())
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        }
+        let endpoints: Vec<(Uuid,)> = sqlx::query_as(
+            "SELECT id FROM endpoints WHERE environment_id = $1 ORDER BY hostname, id",
+        )
+        .bind(environment_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(internal)?;
+        let mut resp = InstallSoftwareOnEnvironmentResponse::default();
+        for (endpoint_id,) in endpoints {
+            let new = NewSoftwareInstall {
+                endpoint_id,
+                operator_username: operator.username.clone(),
+                ids: req.ids.clone(),
+                all: req.all,
+            };
+            match software_installs::request(&self.pool, &self.sessions, new).await {
+                Ok(id) => resp.installs.push(self.software_install(id).await?),
+                // Deleted while the loop ran.
+                Err(software_installs::RequestError::NotFound) => {}
+                Err(e @ software_installs::RequestError::Invalid(_)) => {
+                    return Err(Status::invalid_argument(e.to_string()))
+                }
+                Err(software_installs::RequestError::Db(e)) => return Err(internal(e)),
+            }
+        }
+        Ok(Response::new(resp))
+    }
+
     async fn get_software_install(
         &self,
         req: Request<GetSoftwareInstallRequest>,
@@ -5555,6 +5596,158 @@ mod tests {
         ));
         assert!(rx3.try_recv().is_err());
         assert_eq!(software_install_audits(&pool).await, 1);
+    }
+
+    fn install_on_env(env: Uuid, ids: &[&str], all: bool) -> InstallSoftwareOnEnvironmentRequest {
+        InstallSoftwareOnEnvironmentRequest {
+            environment_id: env.to_string(),
+            ids: ids.iter().map(|i| i.to_string()).collect(),
+            all,
+        }
+    }
+
+    async fn software_install_count(pool: &PgPool) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM software_installs")
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    #[sqlx::test]
+    async fn software_install_on_environment_reports_each_endpoint(pool: PgPool) {
+        let (mut client, pool, sessions) = start_with_sessions(pool).await;
+        let token = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let eps =
+            env_and_endpoints(&pool, &["a-run", "b-off", "c-lin", "d-busy", "e-nowinget"]).await;
+        let env = env_of(&pool, eps[0]).await;
+        let (mut rx0, _reg0) = online(&sessions, eps[0]);
+        windows_with_software_updates(&pool, eps[0], &["A.A"]).await;
+        windows_with_software_updates(&pool, eps[1], &["A.A"]).await;
+        let (_rx2, _reg2) = online(&sessions, eps[2]);
+        set_os_family(&pool, eps[2], "linux").await;
+        let (_rx3, _reg3) = online(&sessions, eps[3]);
+        windows_with_software_updates(&pool, eps[3], &["A.A"]).await;
+        sqlx::query(
+            "INSERT INTO update_installs (id, endpoint_id, endpoint_hostname, operator_username,
+                                          selection, reboot, status)
+             VALUES ($1, $2, 'd-busy', 'x', 1, 1, 2)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(eps[3])
+        .execute(&pool)
+        .await
+        .unwrap();
+        let (_rx4, _reg4) = online(&sessions, eps[4]);
+        set_os_family(&pool, eps[4], "windows").await;
+
+        let r = client
+            .install_software_on_environment(authed(
+                install_on_env(env, &["Git.Git"], false),
+                &token,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        use SoftwareInstallStatus as S;
+        let got: Vec<(String, i32)> = r
+            .installs
+            .iter()
+            .map(|i| (i.endpoint_hostname.clone(), i.status))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("a-run".to_string(), S::Running as i32),
+                ("b-off".to_string(), S::SkippedOffline as i32),
+                ("c-lin".to_string(), S::NotAvailable as i32),
+                ("d-busy".to_string(), S::RejectedBusy as i32),
+                ("e-nowinget".to_string(), S::NotAvailable as i32),
+            ]
+        );
+        assert!(matches!(
+            rx0.try_recv().unwrap().unwrap().message,
+            Some(server_message::Message::SoftwareInstall(_))
+        ));
+        // One Audit entry, for the one that started.
+        assert_eq!(software_install_audits(&pool).await, 1);
+    }
+
+    #[sqlx::test]
+    async fn software_install_on_environment_all_uses_each_endpoints_updates(pool: PgPool) {
+        let (mut client, pool, sessions) = start_with_sessions(pool).await;
+        let token = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let eps = env_and_endpoints(&pool, &["a", "b", "c"]).await;
+        let env = env_of(&pool, eps[0]).await;
+        let mut regs = Vec::new();
+        for (ep, ids) in eps.iter().zip([&["A.A", "B.B"][..], &["C.C"], &[]]) {
+            regs.push(online(&sessions, *ep));
+            windows_with_software_updates(&pool, *ep, ids).await;
+        }
+        let r = client
+            .install_software_on_environment(authed(
+                install_on_env(env, &["Ignored.Id"], true),
+                &token,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        let ids: Vec<Vec<String>> = r.installs.iter().map(|i| i.ids.clone()).collect();
+        assert_eq!(ids[0], vec!["A.A", "B.B"]);
+        assert_eq!(ids[1], vec!["C.C"]);
+        assert_eq!(
+            r.installs[2].status,
+            SoftwareInstallStatus::NothingToInstall as i32
+        );
+        assert_eq!(software_install_audits(&pool).await, 2);
+    }
+
+    #[sqlx::test]
+    async fn software_install_on_environment_validates_ids_first(pool: PgPool) {
+        let (mut client, pool, sessions) = start_with_sessions(pool).await;
+        let token = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let eps = env_and_endpoints(&pool, &["a"]).await;
+        let env = env_of(&pool, eps[0]).await;
+        let _online = online(&sessions, eps[0]);
+        windows_with_software_updates(&pool, eps[0], &["A.A"]).await;
+        let too_many: Vec<String> = (0..51).map(|i| format!("App.N{i}")).collect();
+        let too_many: Vec<&str> = too_many.iter().map(String::as_str).collect();
+        for ids in [&["-bad"][..], &too_many[..], &[]] {
+            assert_eq!(
+                code(
+                    client
+                        .install_software_on_environment(authed(
+                            install_on_env(env, ids, false),
+                            &token
+                        ))
+                        .await
+                ),
+                tonic::Code::InvalidArgument
+            );
+        }
+        assert_eq!(software_install_count(&pool).await, 0);
+        assert_eq!(software_install_audits(&pool).await, 0);
+    }
+
+    #[sqlx::test]
+    async fn software_install_on_environment_refuses_non_members(pool: PgPool) {
+        let (mut client, pool, sessions) = start_with_sessions(pool).await;
+        let eps = env_and_endpoints(&pool, &["a"]).await;
+        let env = env_of(&pool, eps[0]).await;
+        let _online = online(&sessions, eps[0]);
+        windows_with_software_updates(&pool, eps[0], &["A.A"]).await;
+        operators::add_operator(&pool, "bob", PASSWORD, "bob@example.com")
+            .await
+            .unwrap();
+        let bob = login(&mut client, "bob", PASSWORD).await.unwrap();
+        assert_eq!(
+            code(
+                client
+                    .install_software_on_environment(authed(install_on_env(env, &[], true), &bob))
+                    .await
+            ),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(software_install_count(&pool).await, 0);
     }
 
     #[sqlx::test]

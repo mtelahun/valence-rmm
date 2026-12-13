@@ -3,7 +3,7 @@ import { timestampDate } from "@bufbuild/protobuf/wkt";
 import { UpdateSelection } from "./gen/valencermm/common/v1/common_pb";
 import { UpdateRebootPolicy, type CreatePairingTokenResponse, type Environment, type EnvironmentWebhook, type OperatorInfo, type PairingToken, type UpdatePolicy } from "./gen/valencermm/operator/v1/operator_pb";
 import { AuditLog } from "./audit";
-import { RunOnEnvironment } from "./batch";
+import { InstallSoftwareOnEnvironment, RunOnEnvironment } from "./batch";
 import { all, api, message, needsLogin, PERCENT_ERROR, POLICY_DAYS_ERROR, policyDays, policyStatusLines, THRESHOLD_ERROR, thresholdMinutes, thresholdPercent, when } from "./api";
 
 // Same one-liners as `valencermm pairing-token create` (valencermm-cli/src/main.rs).
@@ -154,6 +154,7 @@ export function Environments({ isAdmin, selected, tab: wanted, onSessionEnded }:
         <>
           <OwnerForm key={current.id} environment={current} saved={load} failed={failed} />
           <RunOnEnvironment key={current.id} environment={current} failed={failed} />
+          <InstallSoftwareOnEnvironment key={current.id} environment={current} failed={failed} />
           {isAdmin && (
             <DeleteEnvironment
               key={current.id}

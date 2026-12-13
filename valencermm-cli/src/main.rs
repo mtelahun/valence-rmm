@@ -14,10 +14,10 @@ use valencermm_proto::operator::v1::*;
 
 use output::{
     alert_details, bytes, details, parse_duration, parse_until, render_alerts,
-    render_notifications, render_software, render_software_install, render_software_installs,
-    render_software_matches, render_software_updates, render_software_versions, render_updates,
-    safe, software_install_accepted, software_install_succeeded, time, watched_services_details,
-    Table,
+    render_environment_software_installs, render_notifications, render_software,
+    render_software_install, render_software_installs, render_software_matches,
+    render_software_updates, render_software_versions, render_updates, safe,
+    software_install_accepted, software_install_succeeded, time, watched_services_details, Table,
 };
 use session::{connect, server_url, Api, Saved};
 
@@ -213,12 +213,15 @@ enum SoftwareCmd {
     /// The Software updates winget reported for an Endpoint (Windows).
     Updates { endpoint: String },
     /// Install or upgrade winget applications on a Windows Endpoint, one at a time. The
-    /// Endpoint must be Online. Never reboots.
+    /// Endpoint must be Online. Never reboots. With --environment, do it on every Endpoint of
+    /// that Environment instead: all the positionals are then ids, and a table shows each
+    /// Endpoint's outcome (exit 0 even if some were refused).
     Install {
-        /// Endpoint id or hostname.
-        endpoint: String,
+        /// Endpoint id or hostname (with --environment, the first id).
+        #[arg(required_unless_present_any = ["all"])]
+        endpoint: Option<String>,
         /// winget package ids, such as Git.Git.
-        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        #[arg(required_unless_present_any = ["all", "environment"], conflicts_with = "all")]
         ids: Vec<String>,
         /// Every application the Endpoint lists a Software update for.
         #[arg(long)]
@@ -227,6 +230,9 @@ enum SoftwareCmd {
         /// already up to date.
         #[arg(long)]
         wait: bool,
+        /// Install on every Endpoint of this Environment (name or id).
+        #[arg(long, conflicts_with = "wait")]
+        environment: Option<String>,
     },
     /// Software installs of an Endpoint, newest first.
     Installs {
@@ -1682,9 +1688,36 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     ids,
                     all,
                     wait,
+                    environment,
                 },
         } => {
             let mut api = Api::from_saved().await?;
+            if let Some(environment) = environment {
+                // Every positional is an id here, so `endpoint` holds the first one.
+                if all && endpoint.is_some() {
+                    anyhow::bail!("give ids or --all, not both");
+                }
+                let ids: Vec<String> = endpoint.into_iter().chain(ids).collect();
+                let environment_id = environment_id(&mut api, &environment).await?;
+                let r = api
+                    .client
+                    .install_software_on_environment(api.req(InstallSoftwareOnEnvironmentRequest {
+                        environment_id,
+                        ids,
+                        all,
+                    }))
+                    .await
+                    .map_err(status)?
+                    .into_inner();
+                println!(
+                    "{}",
+                    render_environment_software_installs(&r.installs, json)
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
+            let Some(endpoint) = endpoint else {
+                anyhow::bail!("give an Endpoint or --environment");
+            };
             let endpoint_id = endpoint_by_ref(&mut api, &endpoint).await?.id;
             let r = api
                 .client
@@ -3732,6 +3765,24 @@ mod tests {
             let got = value(&get(Some(sp.clone())), "last scheduled result").unwrap();
             assert!(got.starts_with(want), "{got}");
         }
+    }
+
+    #[test]
+    fn software_install_parses_endpoint_and_environment_forms() {
+        let ok = |args: &[&str]| {
+            let mut v = vec!["valencermm", "software", "install"];
+            v.extend(args);
+            Cli::try_parse_from(v).is_ok()
+        };
+        assert!(ok(&["web-01", "Git.Git"]));
+        assert!(ok(&["web-01", "--all", "--wait"]));
+        assert!(!ok(&["web-01"]));
+        assert!(ok(&["--environment", "prod", "--all"]));
+        assert!(ok(&["--environment", "prod", "Git.Git"]));
+        assert!(ok(&["--environment", "prod", "Git.Git", "Vim.Vim"]));
+        assert!(!ok(&["--environment", "prod", "--wait", "Git.Git"]));
+        assert!(!ok(&["--environment", "prod", "--wait", "--all"]));
+        assert!(!ok(&["--environment", "prod"]));
     }
 
     #[test]

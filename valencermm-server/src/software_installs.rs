@@ -49,7 +49,7 @@ pub fn valid_id(id: &str) -> bool {
 }
 
 /// The ids without duplicates, in order, or why they are not acceptable.
-fn checked_ids(ids: Vec<String>) -> Result<Vec<String>, RequestError> {
+pub(crate) fn checked_ids(ids: Vec<String>) -> Result<Vec<String>, RequestError> {
     let mut seen = std::collections::HashSet::new();
     let ids: Vec<String> = ids.into_iter().filter(|i| seen.insert(i.clone())).collect();
     if ids.is_empty() {
