@@ -1,8 +1,8 @@
 import { Fragment } from "preact";
 import { useEffect, useState } from "preact/hooks";
 import { timestampDate, timestampFromDate, type Timestamp } from "@bufbuild/protobuf/wkt";
-import { Interpreter, RebootPolicy, RebootRequired, ServiceStatus, SoftwareUpdatesState, UpdateResultStatus, UpdateSelection, type ProcessInfo, type Sample, type SoftwareItem } from "./gen/valencermm/common/v1/common_pb";
-import { AgentUpdateStatus, BehindReason, CommandStatus, ComplianceState, ScheduledRunState, UpdateInstallRebootState, UpdateInstallStatus, type AgentRelease, type CommandRecord, type Endpoint, type Environment, type ScheduledWindow, type ListPendingUpdatesResponse, type ListSoftwareUpdatesResponse, type UpdateInstallRecord } from "./gen/valencermm/operator/v1/operator_pb";
+import { Interpreter, RebootPolicy, RebootRequired, ServiceStatus, SoftwareInstallResultKind, SoftwareUpdatesState, UpdateResultStatus, UpdateSelection, type ProcessInfo, type Sample, type SoftwareInstallResult, type SoftwareItem } from "./gen/valencermm/common/v1/common_pb";
+import { AgentUpdateStatus, BehindReason, CommandStatus, ComplianceState, ScheduledRunState, SoftwareInstallStatus, UpdateInstallRebootState, UpdateInstallStatus, type AgentRelease, type CommandRecord, type Endpoint, type Environment, type ScheduledWindow, type ListPendingUpdatesResponse, type ListSoftwareUpdatesResponse, type SoftwareInstallRecord, type UpdateInstallRecord } from "./gen/valencermm/operator/v1/operator_pb";
 import { all, api, COMPLIANCE_LABELS, message, needsLogin, PERCENT_ERROR, SCHEDULED_RUN_LABELS, THRESHOLD_ERROR, thresholdMinutes, thresholdPercent, when } from "./api";
 
 const RANGES: [number, string][] = [
@@ -819,34 +819,81 @@ function Inventory({ endpoint }: { endpoint: Endpoint }) {
   );
 }
 
-// What winget reports as updatable on a Windows Endpoint. Read-only: nothing here installs.
-function SoftwareUpdates({ id, failed }: { id: string; failed: (e: unknown) => void }) {
-  const [result, setResult] = useState<ListSoftwareUpdatesResponse | undefined>(undefined);
+// What winget reports as updatable on a Windows Endpoint, with the controls that install them.
+function SoftwareUpdates({ id, result, reload, installed, failed }: { id: string; result: ListSoftwareUpdatesResponse | undefined; reload: () => void; installed: () => void; failed: (e: unknown) => void }) {
+  const [selected, setSelected] = useState<string[]>([]);
+  const [apps, setApps] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [checking, setChecking] = useState(false);
+  const [error, setError] = useState("");
 
-  useEffect(() => {
+  async function request(req: { ids?: string[]; all?: boolean }, done?: () => void) {
+    setBusy(true);
+    setError("");
+    try {
+      await api.installSoftware({ endpointId: id, ...req });
+      done?.();
+      setSelected([]);
+      installed();
+    } catch (err) {
+      if (needsLogin(err)) failed(err);
+      else setError(message(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function checkNow() {
+    setChecking(true);
+    setError("");
     api
-      .listSoftwareUpdates({ endpointId: id })
-      .then(setResult)
-      .catch(failed);
-  }, [id]);
+      .checkUpdates({ endpointId: id })
+      .then(reload)
+      .catch((e: unknown) => {
+        setError(message(e));
+      })
+      .finally(() => {
+        setChecking(false);
+      });
+  }
+
+  function submitApps(e: Event) {
+    e.preventDefault();
+    void request({ ids: appIds }, () => setApps(""));
+  }
+
+  const appIds = apps.split(/[\s,]+/).filter(Boolean);
 
   if (!result || result.state === SoftwareUpdatesState.UNSPECIFIED) {
     return null; // Loading, or not reported yet.
   }
+  const known = result.state === SoftwareUpdatesState.KNOWN;
   return (
     <>
       <h3>Software updates</h3>
       {result.state === SoftwareUpdatesState.NOT_AVAILABLE && <p class="muted">winget not available on this Endpoint</p>}
-      {result.state === SoftwareUpdatesState.KNOWN && result.items.length === 0 && <p class="muted">No Software updates, as reported {ago(result.collectedAt!)}.</p>}
-      {result.state === SoftwareUpdatesState.KNOWN && result.items.length > 0 && (
+      {known && result.items.length === 0 && <p class="muted">No Software updates, as reported {ago(result.collectedAt!)}.</p>}
+      {known && result.items.length > 0 && (
         <>
           <p class="muted">
             {result.items.length} available, as reported {ago(result.collectedAt!)}
           </p>
+          <div class="toolbar">
+            <button onClick={() => void request({ ids: selected })} disabled={busy || selected.length === 0}>
+              {busy ? "Installing…" : "Install selected"}
+            </button>
+            <button onClick={() => void request({ all: true })} disabled={busy}>
+              Upgrade all
+            </button>
+            <button onClick={checkNow} disabled={checking}>
+              {checking ? "Checking…" : "Check now"}
+            </button>
+          </div>
           <div class="scroll">
             <table>
               <thead>
                 <tr>
+                  <th></th>
                   <th>winget id</th>
                   <th>Name</th>
                   <th>Installed → available</th>
@@ -855,6 +902,14 @@ function SoftwareUpdates({ id, failed }: { id: string; failed: (e: unknown) => v
               <tbody>
                 {result.items.map((i) => (
                   <tr key={i.id}>
+                    <td>
+                      <input
+                        type="checkbox"
+                        aria-label={`Select ${i.id}`}
+                        checked={selected.includes(i.id)}
+                        onChange={(e) => setSelected(e.currentTarget.checked ? [...selected, i.id] : selected.filter((s) => s !== i.id))}
+                      />
+                    </td>
                     <td>{i.id}</td>
                     <td>{i.name}</td>
                     <td>
@@ -867,6 +922,130 @@ function SoftwareUpdates({ id, failed }: { id: string; failed: (e: unknown) => v
           </div>
         </>
       )}
+      {known && (
+        <form class="stack" onSubmit={submitApps}>
+          <label>
+            Install application{" "}
+            <input value={apps} placeholder="winget ids, separated by spaces or commas" onInput={(e) => setApps(e.currentTarget.value)} />
+          </label>
+          <button type="submit" disabled={busy || appIds.length === 0}>{busy ? "Installing…" : "Install"}</button>
+        </form>
+      )}
+      {known && error && <p class="error" role="alert">{error}</p>}
+    </>
+  );
+}
+
+const SOFTWARE_INSTALL_STATE: Record<number, string> = {
+  [SoftwareInstallStatus.RUNNING]: "Running",
+  [SoftwareInstallStatus.FINISHED]: "Finished",
+  [SoftwareInstallStatus.SKIPPED_OFFLINE]: "Skipped (Offline)",
+  [SoftwareInstallStatus.NOT_AVAILABLE]: "Not available",
+  [SoftwareInstallStatus.REJECTED_BUSY]: "Rejected (busy)",
+  [SoftwareInstallStatus.NOTHING_TO_INSTALL]: "Nothing to install",
+};
+
+const RESULT_KIND: Record<number, string> = {
+  [SoftwareInstallResultKind.INSTALLED]: "installed",
+  [SoftwareInstallResultKind.UPGRADED]: "upgraded",
+  [SoftwareInstallResultKind.ALREADY_UP_TO_DATE]: "already up to date",
+  [SoftwareInstallResultKind.NOT_FOUND]: "not found",
+  [SoftwareInstallResultKind.FAILED]: "failed",
+  [SoftwareInstallResultKind.TIMED_OUT]: "timed out",
+  [SoftwareInstallResultKind.REMOVED]: "removed",
+};
+
+function SoftwareInstalls({ id, reloads, installed, failed }: { id: string; reloads: number; installed: () => void; failed: (e: unknown) => void }) {
+  const [installs, setInstalls] = useState<SoftwareInstallRecord[] | undefined>(undefined);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const active = installs?.some((i) => i.status === SoftwareInstallStatus.RUNNING) ?? false;
+
+  useEffect(() => {
+    const load = () => {
+      // shortcut: first page only, no paging; add a "more" control when histories outgrow a page.
+      api
+        .listSoftwareInstalls({ endpointId: id })
+        .then((r) => setInstalls([...r.softwareInstalls].sort((a, b) => ms(b.createdAt) - ms(a.createdAt))))
+        .catch(failed);
+    };
+    load();
+    if (!active) return;
+    const timer = setInterval(load, 5000);
+    return () => {
+      clearInterval(timer);
+    };
+  }, [id, reloads, active]);
+
+  async function installAgain(wingetId: string) {
+    setBusy(true);
+    setError("");
+    try {
+      await api.installSoftware({ endpointId: id, ids: [wingetId] });
+      installed();
+    } catch (err) {
+      if (needsLogin(err)) failed(err);
+      else setError(message(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function outcome(r: SoftwareInstallResult) {
+    const label = RESULT_KIND[r.kind] ?? "unknown";
+    const hresult = r.hresult === undefined ? "" : ` (HRESULT 0x${(r.hresult >>> 0).toString(16).toUpperCase()})`;
+    const warn = r.kind === SoftwareInstallResultKind.TIMED_OUT || r.kind === SoftwareInstallResultKind.NOT_FOUND;
+    const bad = r.kind === SoftwareInstallResultKind.FAILED || r.kind === SoftwareInstallResultKind.REMOVED;
+    return (
+      <>
+        <span class={bad ? "error" : warn ? "warn" : undefined}>{label}{hresult}</span>
+        {r.rebootRequired && <span class="badge">Reboot required</span>}
+        {r.kind === SoftwareInstallResultKind.REMOVED && (
+          <button onClick={() => void installAgain(r.wingetId)} disabled={busy}>Install again</button>
+        )}
+      </>
+    );
+  }
+
+  if (!installs) return null;
+  return (
+    <>
+      <h3>Software installs</h3>
+      {error && <p class="error" role="alert">{error}</p>}
+      {installs.length === 0 ? (
+        <p class="muted">No Software installs</p>
+      ) : (
+        <div class="scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Requested by</th>
+                <th>Requested at</th>
+                <th>State</th>
+                <th>Results</th>
+              </tr>
+            </thead>
+            <tbody>
+              {installs.map((i) => (
+                <tr key={i.id}>
+                  <td>{i.operatorUsername}</td>
+                  <td>{when(i.createdAt)}</td>
+                  <td>{SOFTWARE_INSTALL_STATE[i.status] ?? "Unknown"}</td>
+                  <td>
+                    {i.results.length > 0
+                      ? i.results.map((r) => (
+                          <div key={r.wingetId}>
+                            {r.wingetId} {outcome(r)}
+                          </div>
+                        ))
+                      : i.ids.map((w) => <div key={w}>{w}</div>)}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
     </>
   );
 }
@@ -874,6 +1053,14 @@ function SoftwareUpdates({ id, failed }: { id: string; failed: (e: unknown) => v
 function Software({ id, windows, failed }: { id: string; windows: boolean; failed: (e: unknown) => void }) {
   const [result, setResult] = useState<{ items: SoftwareItem[]; at: Timestamp | undefined } | undefined>(undefined);
   const [filter, setFilter] = useState("");
+  const [updates, setUpdates] = useState<ListSoftwareUpdatesResponse | undefined>(undefined);
+  const [updateLoads, setUpdateLoads] = useState(0); // Bumped after a Check now to reload the list.
+  const [installLoads, setInstallLoads] = useState(0); // Bumped after a request to reload the Software installs.
+
+  useEffect(() => {
+    if (!windows) return;
+    api.listSoftwareUpdates({ endpointId: id }).then(setUpdates).catch(failed);
+  }, [id, windows, updateLoads]);
 
   useEffect(() => {
     api
@@ -889,7 +1076,7 @@ function Software({ id, windows, failed }: { id: string; windows: boolean; faile
 
   return (
     <section>
-      {windows && <SoftwareUpdates id={id} failed={failed} />}
+      {windows && <SoftwareUpdates id={id} result={updates} reload={() => setUpdateLoads((n) => n + 1)} installed={() => setInstallLoads((n) => n + 1)} failed={failed} />}
       <div class="toolbar">
         <h3>Installed software</h3>
         {result && result.items.length > 0 && (
@@ -937,6 +1124,7 @@ function Software({ id, windows, failed }: { id: string; windows: boolean; faile
           )}
         </>
       )}
+      {windows && updates?.state === SoftwareUpdatesState.KNOWN && <SoftwareInstalls id={id} reloads={installLoads} installed={() => setInstallLoads((n) => n + 1)} failed={failed} />}
     </section>
   );
 }

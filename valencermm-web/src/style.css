@@ -6,6 +6,7 @@
   --accent: #2557d6;
   --ok: #1e7d3c;
   --bad: #b3261e;
+  --warn: #9a6700;
   color-scheme: light dark;
   font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
 }
@@ -19,6 +20,7 @@
     --accent: #7ea2ff;
     --ok: #5cc27e;
     --bad: #ff8a80;
+    --warn: #e3b341;
   }
 }
 
@@ -74,6 +76,10 @@ td {
 .offline,
 .muted {
   color: var(--muted);
+}
+
+.warn {
+  color: var(--warn);
 }
 
 .revoked,
