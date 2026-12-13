@@ -13,7 +13,8 @@ use tonic::{Request, Response, Status};
 use uuid::Uuid;
 use valencermm_proto::common::v1::{
     CommandResult, DiskSample, InterfaceSample, Interpreter, Inventory, RebootPolicy, Sample,
-    ServiceState, SoftwareItem, SoftwareUpdate, UpdateResult, UpdateSelection, UpdateStatus,
+    ServiceState, SoftwareInstallAction, SoftwareItem, SoftwareUpdate, UpdateResult,
+    UpdateSelection, UpdateStatus,
 };
 use valencermm_proto::operator::v1::operator_service_server::OperatorService;
 use valencermm_proto::operator::v1::*;
@@ -2234,6 +2235,11 @@ impl OperatorService for OperatorApi {
         let new = NewSoftwareInstall {
             endpoint_id,
             operator_username: operator.username,
+            // Unspecified is an install.
+            action: match req.action() {
+                SoftwareInstallAction::Uninstall => SoftwareInstallAction::Uninstall,
+                _ => SoftwareInstallAction::Install,
+            },
             ids: req.ids,
             all: req.all,
         };
@@ -2305,6 +2311,7 @@ impl OperatorService for OperatorApi {
                 operator_username: operator.username.clone(),
                 ids: req.ids.clone(),
                 all: req.all,
+                action: SoftwareInstallAction::Install,
             };
             match software_installs::request(&self.pool, &self.sessions, new).await {
                 Ok(id) => resp.installs.push(self.software_install(id).await?),
@@ -5636,6 +5643,7 @@ mod tests {
                     endpoint_id: ep.to_string(),
                     ids: if all { vec![] } else { vec!["Git.Git".into()] },
                     all,
+                    action: 0,
                 },
                 &token,
             )
@@ -5792,6 +5800,7 @@ mod tests {
                     endpoint_id: ep.to_string(),
                     ids: vec!["A.A".into()],
                     all: false,
+                    action: 0,
                 },
                 token,
             ))
@@ -5984,6 +5993,216 @@ mod tests {
         assert_eq!(cancel_audits(&pool).await, 0);
     }
 
+    fn uninstall_req(ep: Uuid, ids: &[&str], token: &str) -> Request<InstallSoftwareRequest> {
+        authed(
+            InstallSoftwareRequest {
+                endpoint_id: ep.to_string(),
+                ids: ids.iter().map(|i| i.to_string()).collect(),
+                all: false,
+                action: SoftwareInstallAction::Uninstall as i32,
+            },
+            token,
+        )
+    }
+
+    #[sqlx::test]
+    async fn software_uninstall_refusals_are_stored_and_send_nothing(pool: PgPool) {
+        let (mut client, pool, sessions) = start_with_sessions(pool).await;
+        let token = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let eps = env_and_endpoints(&pool, &["off", "v5", "lin", "nowinget"]).await;
+        let refused = |r: SoftwareInstallRecord, status: SoftwareInstallStatus| {
+            assert_eq!(r.status, status as i32);
+            assert_eq!(r.action, SoftwareInstallAction::Uninstall as i32);
+        };
+
+        // Offline: no Session, so no known protocol version.
+        windows_with_software_updates(&pool, eps[0], &["A.A"]).await;
+        let r = client
+            .install_software(uninstall_req(eps[0], &["Git.Git"], &token))
+            .await
+            .unwrap();
+        refused(r.into_inner(), SoftwareInstallStatus::SkippedOffline);
+
+        // A Session below protocol version 6 would install the ids.
+        windows_with_software_updates(&pool, eps[1], &["A.A"]).await;
+        let (tx, mut rx1) = tokio::sync::mpsc::channel(8);
+        let _reg1 = sessions.register(eps[1], tx, 5);
+        let r = client
+            .install_software(uninstall_req(eps[1], &["Git.Git"], &token))
+            .await
+            .unwrap();
+        refused(r.into_inner(), SoftwareInstallStatus::NotAvailable);
+
+        // Not Windows, and Windows without winget.
+        let (tx, mut rx2) = tokio::sync::mpsc::channel(8);
+        let _reg2 = sessions.register(eps[2], tx, 6);
+        set_os_family(&pool, eps[2], "linux").await;
+        let r = client
+            .install_software(uninstall_req(eps[2], &["Git.Git"], &token))
+            .await
+            .unwrap();
+        refused(r.into_inner(), SoftwareInstallStatus::NotAvailable);
+        let (tx, mut rx3) = tokio::sync::mpsc::channel(8);
+        let _reg3 = sessions.register(eps[3], tx, 6);
+        set_os_family(&pool, eps[3], "windows").await;
+        let r = client
+            .install_software(uninstall_req(eps[3], &["Git.Git"], &token))
+            .await
+            .unwrap();
+        refused(r.into_inner(), SoftwareInstallStatus::NotAvailable);
+
+        // `all` and bad ids are errors, not records.
+        let mut all = uninstall_req(eps[1], &[], &token);
+        all.get_mut().all = true;
+        assert_eq!(
+            code(client.install_software(all).await),
+            tonic::Code::InvalidArgument
+        );
+        assert_eq!(
+            code(
+                client
+                    .install_software(uninstall_req(eps[1], &["-bad"], &token))
+                    .await
+            ),
+            tonic::Code::InvalidArgument
+        );
+
+        for rx in [&mut rx1, &mut rx2, &mut rx3] {
+            assert!(rx.try_recv().is_err(), "nothing is sent for a refusal");
+        }
+        assert_eq!(software_install_audits(&pool).await, 0);
+        assert_eq!(software_install_count(&pool).await, 4);
+    }
+
+    #[sqlx::test]
+    async fn software_uninstall_is_sent_audited_busy_both_ways_and_needs_access(pool: PgPool) {
+        let (mut client, pool, sessions) = start_with_sessions(pool).await;
+        let token = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let eps = env_and_endpoints(&pool, &["a", "b"]).await;
+        for ep in &eps {
+            windows_with_software_updates(&pool, *ep, &["A.A"]).await;
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let _reg = sessions.register(eps[0], tx, 6);
+        let r = client
+            .install_software(uninstall_req(eps[0], &["Git.Git"], &token))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(r.status, SoftwareInstallStatus::Running as i32);
+        assert_eq!(r.action, SoftwareInstallAction::Uninstall as i32);
+        match rx.try_recv().unwrap().unwrap().message {
+            Some(server_message::Message::SoftwareInstall(m)) => {
+                assert_eq!(m.action, SoftwareInstallAction::Uninstall as i32);
+                assert_eq!(m.ids, ["Git.Git"]);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(software_install_audits(&pool).await, 1);
+        let detail: serde_json::Value =
+            sqlx::query_scalar("SELECT detail FROM audit_log WHERE action = 'install_software'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(detail["action"], "uninstall");
+
+        // Busy both ways: an uninstall running refuses an install and an uninstall.
+        let install = InstallSoftwareRequest {
+            endpoint_id: eps[0].to_string(),
+            ids: vec!["A.A".into()],
+            all: false,
+            action: 0,
+        };
+        let r = client
+            .install_software(authed(install, &token))
+            .await
+            .unwrap();
+        assert_eq!(
+            r.into_inner().status,
+            SoftwareInstallStatus::RejectedBusy as i32
+        );
+        let r = client
+            .install_software(uninstall_req(eps[0], &["Git.Git"], &token))
+            .await
+            .unwrap();
+        assert_eq!(
+            r.into_inner().status,
+            SoftwareInstallStatus::RejectedBusy as i32
+        );
+
+        // An install running refuses an uninstall; the install's audit says install.
+        let (tx, _rx1) = tokio::sync::mpsc::channel(8);
+        let _reg1 = sessions.register(eps[1], tx, 6);
+        let install = InstallSoftwareRequest {
+            endpoint_id: eps[1].to_string(),
+            ids: vec!["A.A".into()],
+            all: false,
+            action: 0,
+        };
+        let started = client
+            .install_software(authed(install, &token))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(started.status, SoftwareInstallStatus::Running as i32);
+        assert_eq!(started.action, SoftwareInstallAction::Install as i32);
+        let r = client
+            .install_software(uninstall_req(eps[1], &["Git.Git"], &token))
+            .await
+            .unwrap();
+        assert_eq!(
+            r.into_inner().status,
+            SoftwareInstallStatus::RejectedBusy as i32
+        );
+        let installs: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit_log WHERE action = 'install_software'
+             AND detail->>'action' = 'install'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(installs, 1);
+
+        // A row from before the migration (no action given) reads as an install.
+        let old = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO software_installs (id, endpoint_id, endpoint_hostname, operator_username,
+                                            status) VALUES ($1, $2, 'a', 'x', 2)",
+        )
+        .bind(old)
+        .bind(eps[0])
+        .execute(&pool)
+        .await
+        .unwrap();
+        let got = client
+            .get_software_install(authed(
+                GetSoftwareInstallRequest {
+                    id: old.to_string(),
+                },
+                &token,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(got.action, SoftwareInstallAction::Install as i32);
+
+        // No access outside the Endpoint's Environment.
+        operators::add_operator(&pool, "bob", PASSWORD, "bob@example.com")
+            .await
+            .unwrap();
+        let bob = login(&mut client, "bob", PASSWORD).await.unwrap();
+        let before = software_install_count(&pool).await;
+        assert_eq!(
+            code(
+                client
+                    .install_software(uninstall_req(eps[1], &["Git.Git"], &bob))
+                    .await
+            ),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(software_install_count(&pool).await, before);
+    }
+
     fn install_on_env(env: Uuid, ids: &[&str], all: bool) -> InstallSoftwareOnEnvironmentRequest {
         InstallSoftwareOnEnvironmentRequest {
             environment_id: env.to_string(),
@@ -6149,6 +6368,7 @@ mod tests {
                     endpoint_id: ep.to_string(),
                     ids,
                     all,
+                    action: 0,
                 },
                 &token,
             )
@@ -6245,6 +6465,7 @@ mod tests {
                         endpoint_id: eps[0].to_string(),
                         ids: vec!["A.A".into()],
                         all: false,
+                        action: 0,
                     },
                     &token,
                 ))
@@ -7881,6 +8102,7 @@ mod tests {
                                 endpoint_id: ep.clone(),
                                 ids: vec!["Git.Git".into()],
                                 all: false,
+                                action: 0,
                             },
                             token,
                         ))

@@ -963,6 +963,8 @@ const RESULT_KIND: Record<number, string> = {
   [SoftwareInstallResultKind.TIMED_OUT]: "timed out",
   [SoftwareInstallResultKind.REMOVED]: "removed",
   [SoftwareInstallResultKind.CANCELLED]: "cancelled",
+  [SoftwareInstallResultKind.UNINSTALLED]: "uninstalled",
+  [SoftwareInstallResultKind.NOT_INSTALLED]: "not installed",
 };
 
 function SoftwareInstalls({ id, reloads, installed, failed }: { id: string; reloads: number; installed: () => void; failed: (e: unknown) => void }) {

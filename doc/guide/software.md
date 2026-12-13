@@ -87,6 +87,22 @@ Without `--wait` the command prints the request and exits 0 if the Server accept
 
 The Server refuses, and the command exits non-zero, when the Endpoint is **skipped (offline)**, **not available** (not Windows, or no winget), **rejected (busy)** (a Software install or an Update Install is running there), or, with `--all`, there is **nothing to install**. A refusal starts nothing and is shown in the history. Every accepted request is in the Audit log.
 
+## Uninstall applications
+
+You can uninstall winget applications from one Windows Endpoint, one at a time, by exact winget id. It needs the same role as an install, and the Endpoint must be Online with an Agent recent enough to uninstall (protocol version 6). The Server must be upgraded before the CLI is used to uninstall: an older Server would install the ids, and the CLI then stops with an error. The web UI does not offer uninstall yet.
+
+**CLI:**
+
+```sh
+valencermm software uninstall web-01 Git.Git Notepad++.Notepad++ --wait
+```
+
+Ids follow the install rules (up to 50, repeats count once); there is no `--all` and no `--environment`. The command never reboots the Endpoint. The result of each application is one of: **uninstalled**, **not installed** (the application was not there, which is not a failure), **not found** (winget could not match the id), **failed** (with winget's HRESULT), **timed out** (30 minutes), or **cancelled** (see below). A result that needs a reboot says so. Uninstalls appear in `valencermm software installs`, whose **action** column shows install or uninstall. A running uninstall can be cancelled like an install. After it ends the Agent re-checks the Software updates and sends a fresh Installed software list.
+
+With `--wait`, the command exits 0 only if every application is **uninstalled** or **not installed**; failed, not found, timed out and cancelled exit non-zero. Without `--wait` it exits 0 when the Server accepted the request.
+
+The Server refuses, and the command exits non-zero, when the Endpoint is **skipped (offline)**, **not available** (not Windows, no winget, or an Agent older than protocol version 6, which would install the ids instead), or **rejected (busy)** (a Software install or an Update Install is running there). While an uninstall runs, installs there are rejected as busy. A refusal starts nothing and is not in the Audit log; every accepted uninstall is, under the same action as an install, with the detail showing `uninstall`.
+
 ## Cancel a running install
 
 You can cancel a Software install that is **Running**. The application running at that moment is never stopped: it finishes and records its normal result. Every application not yet started ends **cancelled**, and the install then ends **Finished**. The Endpoint must be Online, and its Agent recent enough to cancel.

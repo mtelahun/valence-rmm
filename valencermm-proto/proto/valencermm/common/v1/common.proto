@@ -274,6 +274,14 @@ message SoftwareInstallRequest {
   string id = 1;
   // Validated by the Server and again by the Agent: winget ids, run one at a time, in order.
   repeated string ids = 2;
+  // Unspecified is an install, so an Agent or record that never heard of it installs.
+  SoftwareInstallAction action = 3;
+}
+
+enum SoftwareInstallAction {
+  SOFTWARE_INSTALL_ACTION_UNSPECIFIED = 0;
+  SOFTWARE_INSTALL_ACTION_INSTALL = 1;
+  SOFTWARE_INSTALL_ACTION_UNINSTALL = 2;
 }
 
 enum SoftwareInstallResultKind {
@@ -293,6 +301,10 @@ enum SoftwareInstallResultKind {
   SOFTWARE_INSTALL_RESULT_KIND_REMOVED = 7;
   // Never started because an Operator cancelled the install. Not a failure.
   SOFTWARE_INSTALL_RESULT_KIND_CANCELLED = 8;
+  // Uninstalls only: the application was removed.
+  SOFTWARE_INSTALL_RESULT_KIND_UNINSTALLED = 9;
+  // Uninstalls only: the application was not installed. Not a failure.
+  SOFTWARE_INSTALL_RESULT_KIND_NOT_INSTALLED = 10;
 }
 
 message SoftwareInstallResult {

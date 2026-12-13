@@ -1,7 +1,7 @@
 //! Tables for people, the same rows as JSON for scripts (`--json`).
 use serde_json::{Map, Value};
 use valencermm_proto::common::v1::{
-    SoftwareInstallResult, SoftwareInstallResultKind, SoftwareUpdatesState,
+    SoftwareInstallAction, SoftwareInstallResult, SoftwareInstallResultKind, SoftwareUpdatesState,
 };
 use valencermm_proto::operator::v1::{
     Alert, Environment, InstalledSoftwareMatch, ListInstalledSoftwareResponse,
@@ -415,6 +415,8 @@ pub fn software_install_result_text(r: &SoftwareInstallResult) -> String {
         Ok(SoftwareInstallResultKind::TimedOut) => "timed out",
         Ok(SoftwareInstallResultKind::Removed) => "removed",
         Ok(SoftwareInstallResultKind::Cancelled) => "cancelled",
+        Ok(SoftwareInstallResultKind::Uninstalled) => "uninstalled",
+        Ok(SoftwareInstallResultKind::NotInstalled) => "not installed",
         _ => "unknown",
     };
     let reboot = if r.reboot_required {
@@ -437,8 +439,14 @@ pub fn software_install_accepted(r: &SoftwareInstallRecord) -> bool {
     )
 }
 
-/// The `--wait` exit decision: finished, and every application installed, upgraded or already up
-/// to date.
+/// Whether the record is not an uninstall: a Server from before uninstall existed ignores the
+/// action and installs the ids.
+pub fn not_an_uninstall(r: &SoftwareInstallRecord) -> bool {
+    r.action != SoftwareInstallAction::Uninstall as i32
+}
+
+/// The `--wait` exit decision: finished, and every application installed, upgraded, already up
+/// to date, uninstalled or not installed.
 pub fn software_install_succeeded(r: &SoftwareInstallRecord) -> bool {
     r.status == SoftwareInstallStatus::Finished as i32
         && !r.results.is_empty()
@@ -447,7 +455,9 @@ pub fn software_install_succeeded(r: &SoftwareInstallRecord) -> bool {
                 SoftwareInstallResultKind::try_from(x.kind),
                 Ok(SoftwareInstallResultKind::Installed
                     | SoftwareInstallResultKind::Upgraded
-                    | SoftwareInstallResultKind::AlreadyUpToDate)
+                    | SoftwareInstallResultKind::AlreadyUpToDate
+                    | SoftwareInstallResultKind::Uninstalled
+                    | SoftwareInstallResultKind::NotInstalled)
             )
         })
 }
@@ -518,12 +528,18 @@ pub fn render_environment_software_installs(rs: &[SoftwareInstallRecord], json: 
 
 /// The history, newest first as given.
 pub fn render_software_installs(rs: &[SoftwareInstallRecord], json: bool) -> String {
-    let mut t = Table::new(&["id", "created", "operator", "status", "results"]);
+    let mut t = Table::new(&["id", "created", "operator", "action", "status", "results"]);
     for r in rs {
         t.row(vec![
             r.id.clone(),
             time(r.created_at.as_ref()),
             safe(&r.operator_username),
+            if r.action == SoftwareInstallAction::Uninstall as i32 {
+                "uninstall"
+            } else {
+                "install"
+            }
+            .into(),
             match software_install_cancel_text(r) {
                 Some(cancel) => format!("{} ({cancel})", software_install_status_text(r.status)),
                 None => software_install_status_text(r.status).into(),
@@ -936,6 +952,26 @@ mod tests {
             finished,
             &[K::Installed, K::Upgraded, K::AlreadyUpToDate]
         )));
+        assert!(not_an_uninstall(&record(finished, &[])));
+        // Uninstall: not installed is not a failure.
+        assert!(software_install_succeeded(&record(
+            finished,
+            &[K::Uninstalled, K::NotInstalled]
+        )));
+        for bad in [K::NotFound, K::Failed, K::TimedOut, K::Cancelled] {
+            assert!(!software_install_succeeded(&record(
+                finished,
+                &[K::Uninstalled, K::NotInstalled, bad]
+            )));
+        }
+        let mut uninstall = record(finished, &[K::NotInstalled]);
+        uninstall.action = SoftwareInstallAction::Uninstall as i32;
+        let table =
+            render_software_installs(&[uninstall, record(finished, &[K::Installed])], false);
+        let lines: Vec<&str> = table.lines().collect();
+        assert!(lines[0].contains("action"), "{table}");
+        assert!(lines[1].contains("uninstall") && lines[1].contains("not installed"));
+        assert!(lines[2].contains("install") && !lines[2].contains("uninstall"));
         for bad in [
             K::NotFound,
             K::Failed,
