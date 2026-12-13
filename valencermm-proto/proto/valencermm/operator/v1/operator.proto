@@ -143,6 +143,12 @@ service OperatorService {
   // available, busy, nothing to install) are returned as a record in that state. Needs the same
   // right as InstallUpdates. INVALID_ARGUMENT for a bad id list.
   rpc InstallSoftware(InstallSoftwareRequest) returns (SoftwareInstallRecord);
+  // Runs one Software install per Endpoint of an Environment, ordered by hostname then id. Each
+  // returned record's status is that Endpoint's outcome (refusals are not errors). The ids are
+  // checked once before any Endpoint is touched: INVALID_ARGUMENT for a bad id list. Needs the
+  // same access to the Environment as RunCommandBatch.
+  rpc InstallSoftwareOnEnvironment(InstallSoftwareOnEnvironmentRequest)
+      returns (InstallSoftwareOnEnvironmentResponse);
   rpc GetSoftwareInstall(GetSoftwareInstallRequest) returns (SoftwareInstallRecord);
   // Newest first.
   rpc ListSoftwareInstalls(ListSoftwareInstallsRequest) returns (ListSoftwareInstallsResponse);
@@ -1049,6 +1055,20 @@ message InstallSoftwareRequest {
   repeated string ids = 2;
   // Every Software update the Endpoint lists now. Explicit `ids` are then ignored.
   bool all = 3;
+}
+
+message InstallSoftwareOnEnvironmentRequest {
+  string environment_id = 1;
+  // winget ids: 1 to 128 characters of A-Z a-z 0-9 . _ + -, at most 50, duplicates collapsed.
+  // Required unless `all`.
+  repeated string ids = 2;
+  // Every Software update each Endpoint lists now. Explicit `ids` are then ignored.
+  bool all = 3;
+}
+
+message InstallSoftwareOnEnvironmentResponse {
+  // One per Endpoint, ordered by hostname then id.
+  repeated SoftwareInstallRecord installs = 1;
 }
 
 enum SoftwareInstallStatus {
