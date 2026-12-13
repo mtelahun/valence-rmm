@@ -77,7 +77,7 @@ One pending operating-system update on an Endpoint (a Linux package upgrade or a
 _Avoid_: Patch, package
 
 **Check now**:
-An Operator's request that an Online Endpoint refresh its package metadata and re-check for Updates at once, instead of waiting for the next periodic check. Not a Command: it is refused when the Endpoint is Offline and never queued, and a failed check keeps the previous list.
+An Operator's request that an Online Endpoint refresh its package metadata and re-check for Updates (and, on Windows, Software updates) at once, instead of waiting for the next periodic check. Not a Command: it is refused when the Endpoint is Offline and never queued, and a failed check keeps the previous list.
 _Avoid_: Scan, refresh job
 
 **Update Install**:
@@ -125,6 +125,14 @@ _Avoid_: Exclusion, deferral, pin
 **Installed software**:
 The packages (dpkg, rpm) or applications (Windows uninstall registry, macOS Applications) on an Endpoint, each with a name, version and, where the OS records them, publisher and architecture. Reported by the Agent apart from the Inventory, when it changes and when its Session starts; the Server keeps only the latest list.
 _Avoid_: Programs, apps (as the general term)
+
+**Software update**:
+A newer version of an installed application that a package source (winget) offers for an Endpoint, known by its winget id; only machine-wide applications from the winget source count. Not an Update: Updates are the operating system's own. Kept apart from Installed software, without matching the two; the Server keeps only the latest list.
+_Avoid_: Update (alone), patch, package
+
+**Software install**:
+An Operator's request to install an application, or upgrade it to a Software update, on one Endpoint from a package source (winget). Not an Update Install.
+_Avoid_: Update Install, deployment, package install
 
 **Inventory**:
 The descriptive snapshot of an Endpoint: hardware, OS, network and update status. Contrast with a Sample, which is a point-in-time measurement.
