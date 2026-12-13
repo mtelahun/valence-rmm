@@ -354,6 +354,8 @@ message UpdatePolicy {
   // Consecutive missed scheduled Update windows that make an Endpoint Behind.
   uint32 behind_windows = 9;
   uint32 stale_days = 10;
+  // Install the Software updates automatically, before the Updates, in each window.
+  bool software_updates = 11;
 }
 
 message GetUpdatePolicyRequest {

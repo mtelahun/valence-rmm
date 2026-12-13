@@ -367,12 +367,12 @@ impl OperatorService for OperatorApi {
         sqlx::query(
             "INSERT INTO update_policies
                  (environment_id, enabled, days, start_time, length_hours, selection, reboot, timezone,
-                  behind_days, behind_windows, stale_days)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+                  behind_days, behind_windows, stale_days, software_updates)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
              ON CONFLICT (environment_id) DO UPDATE SET
                  enabled = $2, days = $3, start_time = $4, length_hours = $5,
                  selection = $6, reboot = $7, timezone = $8,
-                 behind_days = $9, behind_windows = $10, stale_days = $11",
+                 behind_days = $9, behind_windows = $10, stale_days = $11, software_updates = $12",
         )
         .bind(id)
         .bind(policy.enabled)
@@ -385,6 +385,7 @@ impl OperatorService for OperatorApi {
         .bind(policy.behind_days as i32)
         .bind(policy.behind_windows as i32)
         .bind(policy.stale_days as i32)
+        .bind(policy.software_updates)
         .execute(&mut *tx)
         .await
         .map_err(internal)?;
@@ -3220,6 +3221,7 @@ fn update_policy_json(p: &UpdatePolicy) -> serde_json::Value {
         "length_hours": p.length_hours, "selection": p.selection, "reboot": p.reboot,
         "timezone": p.timezone, "behind_days": p.behind_days,
         "behind_windows": p.behind_windows, "stale_days": p.stale_days,
+        "software_updates": p.software_updates,
     })
 }
 
@@ -3234,6 +3236,7 @@ type UpdatePolicyRow = (
     i32,
     i32,
     i32,
+    bool,
 );
 
 /// The stored policy, or the defaults when the Environment has none.
@@ -3243,25 +3246,28 @@ async fn load_update_policy<'e>(
 ) -> Result<UpdatePolicy, sqlx::Error> {
     let row: Option<UpdatePolicyRow> = sqlx::query_as(
         "SELECT enabled, days, start_time, length_hours, selection, reboot, timezone,
-                behind_days, behind_windows, stale_days
+                behind_days, behind_windows, stale_days, software_updates
          FROM update_policies WHERE environment_id = $1",
     )
     .bind(id)
     .fetch_optional(db)
     .await?;
     Ok(match row {
-        Some((enabled, days, start, hours, selection, reboot, timezone, n, k, m)) => UpdatePolicy {
-            enabled,
-            days: days.into_iter().map(|d| d as u32).collect(),
-            start_time: start.format("%H:%M").to_string(),
-            length_hours: hours as u32,
-            selection: selection.into(),
-            reboot: reboot.into(),
-            timezone,
-            behind_days: n as u32,
-            behind_windows: k as u32,
-            stale_days: m as u32,
-        },
+        Some((enabled, days, start, hours, selection, reboot, timezone, n, k, m, software)) => {
+            UpdatePolicy {
+                enabled,
+                days: days.into_iter().map(|d| d as u32).collect(),
+                start_time: start.format("%H:%M").to_string(),
+                length_hours: hours as u32,
+                selection: selection.into(),
+                reboot: reboot.into(),
+                timezone,
+                behind_days: n as u32,
+                behind_windows: k as u32,
+                stale_days: m as u32,
+                software_updates: software,
+            }
+        }
         None => UpdatePolicy {
             enabled: false,
             days: Vec::new(),
@@ -3273,6 +3279,7 @@ async fn load_update_policy<'e>(
             behind_days: 14,
             behind_windows: 2,
             stale_days: 7,
+            software_updates: false,
         },
     })
 }
@@ -9959,6 +9966,7 @@ mod tests {
             behind_days: 30,
             behind_windows: 3,
             stale_days: 10,
+            software_updates: true,
         };
         let set = |token: &str, id: Uuid, policy: UpdatePolicy| {
             authed(
@@ -9982,6 +9990,7 @@ mod tests {
         assert_eq!(p.timezone, "UTC");
         assert!((1..=8).contains(&p.length_hours));
         assert_eq!((p.behind_days, p.behind_windows, p.stale_days), (14, 2, 7));
+        assert!(!p.software_updates);
 
         // Rejections store nothing.
         let with = |f: &dyn Fn(&mut UpdatePolicy)| {
@@ -10060,6 +10069,8 @@ mod tests {
         assert_eq!(audit[0].3["behind_days"], 30);
         assert_eq!(audit[0].3["behind_windows"], 3);
         assert_eq!(audit[0].3["stale_days"], 10);
+        assert_eq!(audit[0].2["software_updates"], false);
+        assert_eq!(audit[0].3["software_updates"], true);
         assert_eq!(audit[1].2["enabled"], true);
         assert_eq!(audit[1].3["enabled"], false);
 
@@ -11603,6 +11614,7 @@ mod tests {
             behind_days: 30,
             behind_windows: 3,
             stale_days: 10,
+            software_updates: true,
         };
         let set = |policy: UpdatePolicy| {
             authed(

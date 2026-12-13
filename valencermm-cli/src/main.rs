@@ -511,6 +511,9 @@ enum PolicyCmd {
         /// Days without a report before an Endpoint is Stale (default: keep the stored one).
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..=3650))]
         stale_days: Option<u32>,
+        /// Install the Software updates before the Updates (default: keep the stored value).
+        #[arg(long, value_parser = ["on", "off"])]
+        software_updates: Option<String>,
     },
 }
 
@@ -614,6 +617,7 @@ fn render_policy(p: &UpdatePolicy, st: Option<&UpdatePolicyStatus>, json: bool) 
             "behind_days": p.behind_days,
             "behind_windows": p.behind_windows,
             "stale_days": p.stale_days,
+            "software_updates": p.software_updates,
         });
         if let Some(st) = st {
             v["next_window"] = next_window_line(st).into();
@@ -633,6 +637,7 @@ fn render_policy(p: &UpdatePolicy, st: Option<&UpdatePolicyStatus>, json: bool) 
         ("behind_days", p.behind_days.to_string()),
         ("behind_windows", p.behind_windows.to_string()),
         ("stale_days", p.stale_days.to_string()),
+        ("software_updates", p.software_updates.to_string()),
     ];
     if let Some(st) = st {
         let next = match (p.enabled, next_window_line(st)) {
@@ -1237,6 +1242,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                         behind_days,
                         behind_windows,
                         stale_days,
+                        software_updates,
                     } => {
                         let environment_id = environment_id(&mut api, &environment).await?;
                         // Thresholds left out keep their current values.
@@ -1273,6 +1279,8 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                                 behind_days: behind_days.unwrap_or(current.behind_days),
                                 behind_windows: behind_windows.unwrap_or(current.behind_windows),
                                 stale_days: stale_days.unwrap_or(current.stale_days),
+                                software_updates: software_updates
+                                    .map_or(current.software_updates, |s| s == "on"),
                             }),
                         });
                         let p = api.client.set_update_policy(req).await.map_err(status)?;
@@ -3708,7 +3716,13 @@ mod tests {
         assert_eq!(v["stale_days"], 7);
         assert_eq!(v["days"], "mon,wed");
         assert_eq!(v["start"], "02:00");
-        assert!(render_policy(&p, None, false).contains("enabled         true"));
+        assert_eq!(v["software_updates"], false);
+        assert!(render_policy(&p, None, false).contains("enabled           true"));
+        let p = UpdatePolicy {
+            software_updates: true,
+            ..p
+        };
+        assert!(render_policy(&p, None, false).contains("software_updates  true"));
     }
 
     #[test]
@@ -4128,5 +4142,8 @@ mod tests {
             assert!(with(flag, "1").is_ok() && with(flag, "3650").is_ok());
             assert!(with(flag, "0").is_err() && with(flag, "3651").is_err());
         }
+        assert!(with("--software-updates", "on").is_ok());
+        assert!(with("--software-updates", "off").is_ok());
+        assert!(with("--software-updates", "yes").is_err());
     }
 }

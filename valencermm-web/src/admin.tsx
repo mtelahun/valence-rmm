@@ -272,6 +272,7 @@ type PolicyForm = {
   behindDays: string;
   behindWindows: string;
   staleDays: string;
+  softwareUpdates: boolean;
 };
 
 const EMPTY_POLICY: PolicyForm = {
@@ -285,6 +286,7 @@ const EMPTY_POLICY: PolicyForm = {
   behindDays: "",
   behindWindows: "",
   staleDays: "",
+  softwareUpdates: false,
 };
 
 function UpdatePolicySettings({ environment, failed }: { environment: Environment; failed: (e: unknown) => void }) {
@@ -317,6 +319,7 @@ function UpdatePolicySettings({ environment, failed }: { environment: Environmen
       behindDays: p.behindDays.toString(),
       behindWindows: p.behindWindows.toString(),
       staleDays: p.staleDays.toString(),
+      softwareUpdates: p.softwareUpdates,
     });
   };
   useEffect(() => {
@@ -359,6 +362,7 @@ function UpdatePolicySettings({ environment, failed }: { environment: Environmen
       behindDays,
       behindWindows,
       staleDays,
+      softwareUpdates: form.softwareUpdates,
     };
     api
       .setUpdatePolicy({ environmentId: environment.id, policy })
@@ -396,6 +400,9 @@ function UpdatePolicySettings({ environment, failed }: { environment: Environmen
         <label>
           Length (hours)
           <input type="number" min={1} max={8} value={form.lengthHours} onInput={(e) => { edit({ lengthHours: e.currentTarget.value }); }} />
+        </label>
+        <label class="check">
+          <input type="checkbox" checked={form.softwareUpdates} onChange={(e) => { edit({ softwareUpdates: e.currentTarget.checked }); }} /> Software updates (Windows Endpoints; installed before the Updates)
         </label>
         <fieldset>
           <legend>Updates</legend>

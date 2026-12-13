@@ -6,12 +6,16 @@ use chrono_tz::Tz;
 use prost::Message;
 use sqlx::PgPool;
 use uuid::Uuid;
-use valencermm_proto::common::v1::{Inventory, RebootPolicy, UpdateSelection};
+use valencermm_proto::common::v1::{
+    Inventory, RebootPolicy, SoftwareInstallAction, SoftwareUpdatesState, UpdateSelection,
+};
 use valencermm_proto::operator::v1::{
-    UpdateInstallStatus, UpdatePolicy, UpdatePolicyStatus, WindowKey, WindowRollup,
+    SoftwareInstallStatus, UpdateInstallStatus, UpdatePolicy, UpdatePolicyStatus, WindowKey,
+    WindowRollup,
 };
 
 use crate::sessions::Sessions;
+use crate::software_installs::{self, CancelError, NewSoftwareInstall, CANCEL_PROTOCOL_VERSION};
 use crate::update_installs::{self, NewUpdateInstall, RequestError};
 use crate::update_window::{next_window, window_containing};
 
@@ -25,6 +29,9 @@ pub const REQUESTER: &str = "policy";
 
 /// How long a busy Endpoint waits before the next start attempt.
 const BUSY_RETRY: Duration = Duration::minutes(15);
+
+/// The least time a window must have left for the automatic Software install to start.
+const SOFTWARE_MIN_LEFT: Duration = Duration::minutes(30);
 
 /// Opens a row for each Endpoint in an enabled policy's open window, starts the pending ones that
 /// are Online and not busy, and closes pending ones whose window ended. Endpoints inside the
@@ -50,12 +57,14 @@ pub async fn run_policies(
         String,
         i32,
         Option<Vec<u8>>,
+        bool,
     );
     let endpoints: Vec<Open> = sqlx::query_as(
         "SELECT e.id, p.days, p.start_time, p.length_hours, p.selection, p.reboot, p.timezone,
                 coalesce(e.offline_threshold_minutes, env.offline_threshold_minutes),
                 (SELECT inventory FROM inventories WHERE endpoint_id = e.id
-                 ORDER BY received_at DESC, id DESC LIMIT 1)
+                 ORDER BY received_at DESC, id DESC LIMIT 1),
+                p.software_updates
          FROM endpoints e
          JOIN environments env ON env.id = e.environment_id
          JOIN update_policies p ON p.environment_id = env.id
@@ -63,7 +72,9 @@ pub async fn run_policies(
     )
     .fetch_all(pool)
     .await?;
-    for (id, days, start, hours, selection, reboot, timezone, threshold, inventory) in endpoints {
+    for (id, days, start, hours, selection, reboot, timezone, threshold, inventory, software) in
+        endpoints
+    {
         if in_grace(Some(threshold)) {
             continue;
         }
@@ -97,8 +108,8 @@ pub async fn run_policies(
         changed += sqlx::query(
             "INSERT INTO update_policy_runs
                  (endpoint_id, window_start, window_end, state, selection, reboot,
-                  rollup_local_date, rollup_start_time)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT DO NOTHING",
+                  rollup_local_date, rollup_start_time, software_updates)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT DO NOTHING",
         )
         .bind(id)
         .bind(w.start)
@@ -108,6 +119,7 @@ pub async fn run_policies(
         .bind(reboot)
         .bind(w.start.with_timezone(&zone).date_naive())
         .bind(start)
+        .bind(software)
         .execute(pool)
         .await?
         .rows_affected();
@@ -122,11 +134,14 @@ pub async fn run_policies(
         Option<DateTime<Utc>>,
         bool,
         Option<i32>,
+        bool,
+        Option<Uuid>,
     );
     let pending: Vec<Pending> = sqlx::query_as(
         "SELECT r.endpoint_id, r.window_start, r.window_end, r.selection, r.reboot, r.next_attempt_at,
                 coalesce(p.enabled, false),
-                coalesce(e.offline_threshold_minutes, env.offline_threshold_minutes)
+                coalesce(e.offline_threshold_minutes, env.offline_threshold_minutes),
+                r.software_updates, r.software_install_id
          FROM update_policy_runs r
          LEFT JOIN endpoints e ON e.id = r.endpoint_id
          LEFT JOIN environments env ON env.id = e.environment_id
@@ -136,11 +151,34 @@ pub async fn run_policies(
     .bind(PENDING)
     .fetch_all(pool)
     .await?;
-    for (id, start, end, selection, reboot, next_attempt, enabled, threshold) in pending {
+    for (id, start, end, selection, reboot, next_attempt, enabled, threshold, software, linked) in
+        pending
+    {
         if in_grace(threshold) {
             continue;
         }
         let key = (id, start);
+        let mut software_install = linked;
+        if software && software_install.is_none() {
+            // A restart between the request and the link: the install is already there.
+            software_install = sqlx::query_scalar(
+                "SELECT id FROM software_installs
+                 WHERE endpoint_id = $1 AND operator_username = $2 AND created_at >= $3
+                       AND status IN ($4, $5)
+                       AND NOT EXISTS (SELECT 1 FROM update_policy_runs
+                                       WHERE software_install_id = software_installs.id)",
+            )
+            .bind(id)
+            .bind(REQUESTER)
+            .bind(start)
+            .bind(SoftwareInstallStatus::Running as i16)
+            .bind(SoftwareInstallStatus::Finished as i16)
+            .fetch_optional(pool)
+            .await?;
+            if let Some(install) = software_install {
+                changed += link_software_install(pool, key, install, now).await?;
+            }
+        }
         if end <= now {
             let state = if next_attempt.is_some() {
                 MISSED_BUSY
@@ -153,14 +191,23 @@ pub async fn run_policies(
         if !enabled || next_attempt.is_some_and(|t| t > now) || !sessions.is_online(id) {
             continue;
         }
-        let busy: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM update_installs WHERE endpoint_id = $1 AND status IN ($2, $3))",
-        )
-        .bind(id)
-        .bind(UpdateInstallStatus::Requested as i16)
-        .bind(UpdateInstallStatus::Running as i16)
-        .fetch_one(pool)
-        .await?;
+        if software {
+            if let Some(n) = software_step(
+                pool,
+                sessions,
+                key,
+                end,
+                software_install,
+                busy_update(pool, id).await?,
+                now,
+            )
+            .await?
+            {
+                changed += n;
+                continue;
+            }
+        }
+        let busy = busy_update(pool, id).await?;
         let new = NewUpdateInstall {
             endpoint_id: id,
             operator_username: REQUESTER.into(),
@@ -187,8 +234,152 @@ pub async fn run_policies(
             Err(RequestError::Db(e)) => return Err(e),
         };
     }
+    cancel_after_close(pool, sessions, now).await?;
     close_rollups(pool, now).await?;
     Ok(changed)
+}
+
+async fn busy_update(pool: &PgPool, endpoint_id: Uuid) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM update_installs WHERE endpoint_id = $1 AND status IN ($2, $3))",
+    )
+    .bind(endpoint_id)
+    .bind(UpdateInstallStatus::Requested as i16)
+    .bind(UpdateInstallStatus::Running as i16)
+    .fetch_one(pool)
+    .await
+}
+
+/// Links the run to its automatic Software install and makes the Update Install due at `now`, so
+/// a run that never gets to start it ends as missed (busy).
+async fn link_software_install(
+    pool: &PgPool,
+    key: (Uuid, DateTime<Utc>),
+    install: Uuid,
+    now: DateTime<Utc>,
+) -> sqlx::Result<u64> {
+    sqlx::query(
+        "UPDATE update_policy_runs SET software_install_id = $3, next_attempt_at = $4
+         WHERE endpoint_id = $1 AND window_start = $2 AND state = $5",
+    )
+    .bind(key.0)
+    .bind(key.1)
+    .bind(install)
+    .bind(now)
+    .bind(PENDING)
+    .execute(pool)
+    .await
+    .map(|r| r.rows_affected())
+}
+
+/// The automatic Software install of a pending run that is Online. `None` means the Update Install
+/// may go ahead: the install is not wanted or has ended. `Some(n)` means this pass is used up.
+async fn software_step(
+    pool: &PgPool,
+    sessions: &Sessions,
+    key: (Uuid, DateTime<Utc>),
+    end: DateTime<Utc>,
+    linked: Option<Uuid>,
+    busy_update: bool,
+    now: DateTime<Utc>,
+) -> sqlx::Result<Option<u64>> {
+    let id = key.0;
+    if let Some(install) = linked {
+        let running: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM software_installs WHERE id = $1 AND status = $2)",
+        )
+        .bind(install)
+        .bind(SoftwareInstallStatus::Running as i16)
+        .fetch_one(pool)
+        .await?;
+        return Ok(running.then_some(0));
+    }
+    let (state, listed, inventory): (Option<i32>, bool, Option<Vec<u8>>) = sqlx::query_as(
+        "SELECT e.software_updates_state,
+                EXISTS (SELECT 1 FROM software_updates WHERE endpoint_id = e.id),
+                (SELECT inventory FROM inventories WHERE endpoint_id = e.id
+                 ORDER BY received_at DESC, id DESC LIMIT 1)
+         FROM endpoints e WHERE e.id = $1",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await?;
+    let windows = inventory
+        .and_then(|b| Inventory::decode(b.as_slice()).ok())
+        .and_then(|i| i.os)
+        .is_some_and(|os| os.family == "windows");
+    let due = end - now >= SOFTWARE_MIN_LEFT
+        && windows
+        && listed
+        && state == Some(SoftwareUpdatesState::Known as i32)
+        && sessions
+            .protocol_version(id)
+            .is_some_and(|v| v >= CANCEL_PROTOCOL_VERSION);
+    if !due {
+        return Ok(None);
+    }
+    if busy_update || software_installs::running(pool, id).await? {
+        return set_state(pool, key, PENDING, None, Some(now + BUSY_RETRY))
+            .await
+            .map(Some);
+    }
+    let new = NewSoftwareInstall {
+        endpoint_id: id,
+        operator_username: REQUESTER.into(),
+        ids: Vec::new(),
+        all: true,
+        action: SoftwareInstallAction::Install,
+    };
+    let install = match software_installs::request(pool, sessions, new).await {
+        Ok(install) => install,
+        Err(software_installs::RequestError::Db(e)) => return Err(e),
+        Err(_) => return Ok(Some(0)),
+    };
+    let status: i16 = sqlx::query_scalar("SELECT status FROM software_installs WHERE id = $1")
+        .bind(install)
+        .fetch_one(pool)
+        .await?;
+    // A refusal (Offline or busy, raced) is no install of this window; try again.
+    if status == SoftwareInstallStatus::Running as i16
+        || status == SoftwareInstallStatus::Finished as i16
+    {
+        return link_software_install(pool, key, install, now)
+            .await
+            .map(Some);
+    }
+    if status == SoftwareInstallStatus::RejectedBusy as i16 {
+        return set_state(pool, key, PENDING, None, Some(now + BUSY_RETRY))
+            .await
+            .map(Some);
+    }
+    Ok(Some(0))
+}
+
+/// Cancels each automatic Software install still running after its window closed, whatever the
+/// run's state or the policy. A refused cancel (Offline, Agent too old) is tried again next pass.
+async fn cancel_after_close(
+    pool: &PgPool,
+    sessions: &Sessions,
+    now: DateTime<Utc>,
+) -> sqlx::Result<()> {
+    let due: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT r.endpoint_id, r.software_install_id
+         FROM update_policy_runs r
+         JOIN software_installs s ON s.id = r.software_install_id
+         WHERE r.window_end <= $1 AND s.status = $2 AND s.cancelled_by IS NULL",
+    )
+    .bind(now)
+    .bind(SoftwareInstallStatus::Running as i16)
+    .fetch_all(pool)
+    .await?;
+    for (endpoint, install) in due {
+        if let Err(CancelError::Db(e)) =
+            software_installs::cancel(pool, sessions, endpoint, install, REQUESTER).await
+        {
+            return Err(e);
+        }
+    }
+    Ok(())
 }
 
 /// The six rollup counts of a window's runs, in column order; binds $2 to $4 are the run states
@@ -386,7 +577,10 @@ async fn set_state(
 mod tests {
     use super::*;
     use chrono::NaiveDate;
-    use valencermm_proto::common::v1::{UpdateInstallOutcome, UpdateInstallOutcomeKind};
+    use valencermm_proto::common::v1::{
+        SoftwareInstallOutcome, SoftwareInstallResult, SoftwareInstallResultKind,
+        UpdateInstallOutcome, UpdateInstallOutcomeKind,
+    };
 
     fn utc(s: &str) -> DateTime<Utc> {
         s.parse().unwrap()
@@ -910,5 +1104,484 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(null_rows, 1);
+    }
+
+    type Rx = tokio::sync::mpsc::Receiver<
+        Result<valencermm_proto::agent::v1::ServerMessage, tonic::Status>,
+    >;
+
+    fn online_v(sessions: &Sessions, ep: Uuid, version: u32) -> (Rx, impl Sized) {
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        (rx, sessions.register(ep, tx, version))
+    }
+
+    /// A Windows Endpoint in `env` listing `A.A` and `B.B`, with Software updates known.
+    async fn windows_ep(pool: &PgPool, env: Uuid) -> Uuid {
+        let ep = endpoint_in(pool, env, "windows", "UTC").await;
+        sqlx::query("UPDATE endpoints SET software_updates_state = 2 WHERE id = $1")
+            .bind(ep)
+            .execute(pool)
+            .await
+            .unwrap();
+        for id in ["A.A", "B.B"] {
+            sqlx::query(
+                "INSERT INTO software_updates (endpoint_id, winget_id, name, installed, available, source)
+                 VALUES ($1, $2, $2, '1', '2', 'winget')",
+            )
+            .bind(ep)
+            .bind(id)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+        ep
+    }
+
+    async fn software_on(pool: &PgPool, env: Uuid, on: bool) {
+        sqlx::query("UPDATE update_policies SET software_updates = $2 WHERE environment_id = $1")
+            .bind(env)
+            .bind(on)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    /// (id, operator, status, ids, cancelled_by) of the Endpoint's Software installs.
+    async fn sw(pool: &PgPool, ep: Uuid) -> Vec<(Uuid, String, i16, Vec<String>, Option<String>)> {
+        sqlx::query_as(
+            "SELECT id, operator_username, status, ids, cancelled_by FROM software_installs
+             WHERE endpoint_id = $1 ORDER BY created_at, id",
+        )
+        .bind(ep)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    async fn update_installs_of(pool: &PgPool, ep: Uuid) -> i64 {
+        installs(pool, ep).await.len() as i64
+    }
+
+    async fn finish(pool: &PgPool, ep: Uuid, id: Uuid, kind: SoftwareInstallResultKind) {
+        let outcome = SoftwareInstallOutcome {
+            id: id.to_string(),
+            results: vec![SoftwareInstallResult {
+                winget_id: "A.A".into(),
+                kind: kind as i32,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        software_installs::record_outcome(pool, ep, &outcome)
+            .await
+            .unwrap();
+    }
+
+    async fn audits(pool: &PgPool, action: &str) -> Vec<String> {
+        sqlx::query_scalar("SELECT actor FROM audit_log WHERE action = $1")
+            .bind(action)
+            .fetch_all(pool)
+            .await
+            .unwrap()
+    }
+
+    const RUNNING: i16 = SoftwareInstallStatus::Running as i16;
+    const FINISHED: i16 = SoftwareInstallStatus::Finished as i16;
+
+    #[sqlx::test]
+    async fn software_off_starts_only_the_update_install(pool: PgPool) {
+        let env = env_with_policy(&pool).await;
+        let ep = windows_ep(&pool, env).await;
+        let sessions = Sessions::default();
+        let _on = online_v(&sessions, ep, 5);
+        tick(&pool, &sessions, OPEN).await;
+        assert!(sw(&pool, ep).await.is_empty());
+        assert_eq!(update_installs_of(&pool, ep).await, 1);
+    }
+
+    #[sqlx::test]
+    async fn software_install_comes_first_then_the_update_install(pool: PgPool) {
+        let env = env_with_policy(&pool).await;
+        software_on(&pool, env, true).await;
+        let ep = windows_ep(&pool, env).await;
+        let sessions = Sessions::default();
+        let _on = online_v(&sessions, ep, 5);
+        tick(&pool, &sessions, OPEN).await;
+        let s = sw(&pool, ep).await;
+        assert_eq!(s.len(), 1);
+        assert_eq!((s[0].1.as_str(), s[0].2), ("policy", RUNNING));
+        assert_eq!(s[0].3, vec!["A.A".to_string(), "B.B".to_string()]);
+        assert_eq!(audits(&pool, "install_software").await, vec!["policy"]);
+        // While it runs: pending, and no Update Install of any status.
+        for now in ["2026-06-03T02:31:00Z", "2026-06-03T03:00:00Z"] {
+            tick(&pool, &sessions, now).await;
+            assert_eq!(runs(&pool, ep).await[0].0, PENDING);
+            assert_eq!(update_installs_of(&pool, ep).await, 0);
+            assert_eq!(sw(&pool, ep).await.len(), 1);
+        }
+        finish(&pool, ep, s[0].0, SoftwareInstallResultKind::Upgraded).await;
+        tick(&pool, &sessions, "2026-06-03T03:01:00Z").await;
+        assert_eq!(runs(&pool, ep).await[0].0, STARTED);
+        assert_eq!(update_installs_of(&pool, ep).await, 1);
+        assert_eq!(sw(&pool, ep).await.len(), 1);
+    }
+
+    #[sqlx::test]
+    async fn update_install_follows_whatever_the_result(pool: PgPool) {
+        let env = env_with_policy(&pool).await;
+        software_on(&pool, env, true).await;
+        let sessions = Sessions::default();
+        let mut eps = Vec::new();
+        for kind in [
+            SoftwareInstallResultKind::Failed,
+            SoftwareInstallResultKind::TimedOut,
+            SoftwareInstallResultKind::Removed,
+        ] {
+            let ep = windows_ep(&pool, env).await;
+            eps.push((ep, kind, online_v(&sessions, ep, 5)));
+        }
+        tick(&pool, &sessions, OPEN).await;
+        for (ep, kind, _) in &eps {
+            finish(&pool, *ep, sw(&pool, *ep).await[0].0, *kind).await;
+        }
+        tick(&pool, &sessions, "2026-06-03T02:31:00Z").await;
+        for (ep, _, _) in &eps {
+            assert_eq!(runs(&pool, *ep).await[0].0, STARTED);
+            assert_eq!(sw(&pool, *ep).await.len(), 1);
+        }
+    }
+
+    #[sqlx::test]
+    async fn held_ids_are_not_sent_and_all_held_starts_the_update_install(pool: PgPool) {
+        let env = env_with_policy(&pool).await;
+        software_on(&pool, env, true).await;
+        let ep = windows_ep(&pool, env).await;
+        for id in ["A.A", "B.B"] {
+            sqlx::query(
+                "INSERT INTO holds (id, environment_id, os, match_pattern, note, created_by)
+                 VALUES (gen_random_uuid(), $1, 4, $2, '', 'alice')",
+            )
+            .bind(env)
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let sessions = Sessions::default();
+        let (mut rx, _on) = online_v(&sessions, ep, 5);
+        tick(&pool, &sessions, OPEN).await;
+        let s = sw(&pool, ep).await;
+        assert_eq!((s.len(), s[0].2), (1, FINISHED));
+        assert!(rx.try_recv().is_err(), "nothing was sent");
+        tick(&pool, &sessions, "2026-06-03T02:31:00Z").await;
+        assert_eq!(runs(&pool, ep).await[0].0, STARTED);
+        assert_eq!(update_installs_of(&pool, ep).await, 1);
+    }
+
+    #[sqlx::test]
+    async fn empty_list_gets_no_software_install(pool: PgPool) {
+        let env = env_with_policy(&pool).await;
+        software_on(&pool, env, true).await;
+        let ep = windows_ep(&pool, env).await;
+        sqlx::query("DELETE FROM software_updates")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let sessions = Sessions::default();
+        let _on = online_v(&sessions, ep, 5);
+        tick(&pool, &sessions, OPEN).await;
+        assert!(sw(&pool, ep).await.is_empty());
+        assert_eq!(update_installs_of(&pool, ep).await, 1);
+    }
+
+    #[sqlx::test]
+    async fn software_install_needs_30_minutes_left(pool: PgPool) {
+        let env = env_with_policy(&pool).await;
+        software_on(&pool, env, true).await;
+        let a = windows_ep(&pool, env).await;
+        let b = windows_ep(&pool, env).await;
+        let sessions = Sessions::default();
+        let _a = online_v(&sessions, a, 5);
+        tick(&pool, &sessions, "2026-06-03T04:30:00Z").await;
+        assert_eq!(sw(&pool, a).await.len(), 1);
+        let _b = online_v(&sessions, b, 5);
+        tick(&pool, &sessions, "2026-06-03T04:31:00Z").await;
+        assert!(sw(&pool, b).await.is_empty());
+        assert_eq!(update_installs_of(&pool, b).await, 1);
+    }
+
+    #[sqlx::test]
+    async fn busy_endpoint_waits_15_minutes_then_software_goes_first(pool: PgPool) {
+        let env = env_with_policy(&pool).await;
+        software_on(&pool, env, true).await;
+        let a = windows_ep(&pool, env).await;
+        let b = windows_ep(&pool, env).await;
+        // a: an Operator's Software install; b: an unfinished Update Install.
+        sqlx::query("INSERT INTO software_installs (id, endpoint_id, endpoint_hostname, operator_username, status) VALUES ($1, $2, 'h', 'alice', 1)")
+            .bind(Uuid::now_v7())
+            .bind(a)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO update_installs (id, endpoint_id, endpoint_hostname, operator_username, selection, reboot, status) VALUES ($1, $2, 'h', 'alice', 1, 1, 2)")
+            .bind(Uuid::now_v7())
+            .bind(b)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let sessions = Sessions::default();
+        let _a = online_v(&sessions, a, 5);
+        let _b = online_v(&sessions, b, 5);
+        tick(&pool, &sessions, OPEN).await;
+        assert_eq!(sw(&pool, a).await.len(), 1);
+        assert_eq!(sw(&pool, b).await.len(), 0);
+        assert_eq!(update_installs_of(&pool, a).await, 0);
+        assert_eq!(update_installs_of(&pool, b).await, 1);
+        // Both finish; 15 minutes after the first pass the Software install starts first.
+        sqlx::query("UPDATE software_installs SET status = 2")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE update_installs SET status = 3")
+            .execute(&pool)
+            .await
+            .unwrap();
+        tick(&pool, &sessions, "2026-06-03T02:44:00Z").await;
+        assert_eq!(sw(&pool, b).await.len(), 0);
+        tick(&pool, &sessions, "2026-06-03T02:45:00Z").await;
+        assert_eq!(sw(&pool, b).await.len(), 1);
+        assert_eq!(sw(&pool, a).await.len(), 2);
+        assert_eq!(
+            update_installs_of(&pool, b).await,
+            1,
+            "no new Update Install"
+        );
+    }
+
+    #[sqlx::test]
+    async fn restart_starts_no_second_software_install(pool: PgPool) {
+        let env = env_with_policy(&pool).await;
+        software_on(&pool, env, true).await;
+        let ep = windows_ep(&pool, env).await;
+        let sessions = Sessions::default();
+        let _on = online_v(&sessions, ep, 5);
+        let restarted = |now: &str| {
+            let (pool, sessions) = (pool.clone(), &sessions);
+            let now = utc(now);
+            async move {
+                run_policies(&pool, sessions, now - Duration::days(1), now)
+                    .await
+                    .unwrap()
+            }
+        };
+        restarted(OPEN).await;
+        restarted("2026-06-03T02:31:00Z").await;
+        assert_eq!(sw(&pool, ep).await.len(), 1);
+        // The Server stopped between storing the install and linking it.
+        sqlx::query(
+            "UPDATE update_policy_runs SET software_install_id = NULL, next_attempt_at = NULL",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        restarted("2026-06-03T02:32:00Z").await;
+        assert_eq!(sw(&pool, ep).await.len(), 1);
+        assert_eq!(update_installs_of(&pool, ep).await, 0);
+        sqlx::query("UPDATE software_installs SET status = 2")
+            .execute(&pool)
+            .await
+            .unwrap();
+        restarted("2026-06-03T02:33:00Z").await;
+        assert_eq!(sw(&pool, ep).await.len(), 1);
+        assert_eq!(update_installs_of(&pool, ep).await, 1);
+        // The next window starts a new one.
+        sqlx::query("UPDATE update_installs SET status = 3")
+            .execute(&pool)
+            .await
+            .unwrap();
+        restarted("2026-06-10T02:30:00Z").await;
+        assert_eq!(sw(&pool, ep).await.len(), 2);
+    }
+
+    #[sqlx::test]
+    async fn window_close_cancels_once_and_the_run_is_missed_busy(pool: PgPool) {
+        let env = env_with_policy(&pool).await;
+        software_on(&pool, env, true).await;
+        let ep = windows_ep(&pool, env).await;
+        let sessions = Sessions::default();
+        let (mut rx, _on) = online_v(&sessions, ep, 5);
+        tick(&pool, &sessions, OPEN).await;
+        let id = sw(&pool, ep).await[0].0;
+        assert!(rx.try_recv().is_ok(), "the install request");
+        tick(&pool, &sessions, "2026-06-03T05:00:00Z").await;
+        tick(&pool, &sessions, "2026-06-03T05:01:00Z").await;
+        assert!(rx.try_recv().is_ok(), "one cancel");
+        assert!(rx.try_recv().is_err());
+        assert_eq!(sw(&pool, ep).await[0].4.as_deref(), Some("policy"));
+        assert_eq!(
+            audits(&pool, "cancel_software_install").await,
+            vec!["policy"]
+        );
+        assert_eq!(runs(&pool, ep).await[0].0, MISSED_BUSY);
+        finish(&pool, ep, id, SoftwareInstallResultKind::Upgraded).await;
+        tick(&pool, &sessions, "2026-06-03T05:02:00Z").await;
+        assert_eq!(update_installs_of(&pool, ep).await, 0);
+    }
+
+    #[sqlx::test]
+    async fn offline_at_close_cancels_when_back_online_unless_it_ended(pool: PgPool) {
+        let env = env_with_policy(&pool).await;
+        software_on(&pool, env, true).await;
+        let a = windows_ep(&pool, env).await;
+        let b = windows_ep(&pool, env).await;
+        let sessions = Sessions::default();
+        let (mut ra, _ga) = online_v(&sessions, a, 5);
+        let (mut rb, _gb) = online_v(&sessions, b, 5);
+        tick(&pool, &sessions, OPEN).await;
+        let ib = sw(&pool, b).await[0].0;
+        sessions.disconnect(a);
+        sessions.disconnect(b);
+        while ra.try_recv().is_ok() {}
+        while rb.try_recv().is_ok() {}
+        tick(&pool, &sessions, "2026-06-03T05:00:00Z").await;
+        assert_eq!(sw(&pool, a).await[0].4, None);
+        // b's install ends while it is Offline.
+        finish(&pool, b, ib, SoftwareInstallResultKind::Upgraded).await;
+        let (mut ra, _a) = online_v(&sessions, a, 5);
+        let (mut rb, _b) = online_v(&sessions, b, 5);
+        tick(&pool, &sessions, "2026-06-03T05:01:00Z").await;
+        tick(&pool, &sessions, "2026-06-03T05:02:00Z").await;
+        assert!(ra.try_recv().is_ok() && ra.try_recv().is_err());
+        assert_eq!(sw(&pool, a).await[0].4.as_deref(), Some("policy"));
+        assert!(rb.try_recv().is_err());
+    }
+
+    #[sqlx::test]
+    async fn close_cancel_is_sent_after_the_policy_was_turned_off(pool: PgPool) {
+        let env = env_with_policy(&pool).await;
+        software_on(&pool, env, true).await;
+        let ep = windows_ep(&pool, env).await;
+        let sessions = Sessions::default();
+        let _on = online_v(&sessions, ep, 5);
+        tick(&pool, &sessions, OPEN).await;
+        sqlx::query("UPDATE update_policies SET enabled = false")
+            .execute(&pool)
+            .await
+            .unwrap();
+        tick(&pool, &sessions, "2026-06-03T05:00:00Z").await;
+        assert_eq!(sw(&pool, ep).await[0].4.as_deref(), Some("policy"));
+    }
+
+    #[sqlx::test]
+    async fn an_operators_software_install_is_not_cancelled_at_close(pool: PgPool) {
+        let env = env_with_policy(&pool).await;
+        let ep = windows_ep(&pool, env).await;
+        let sessions = Sessions::default();
+        let _on = online_v(&sessions, ep, 5);
+        tick(&pool, &sessions, OPEN).await;
+        // Started by an Operator after the Update Install finished.
+        sqlx::query("UPDATE update_installs SET status = 3")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO software_installs (id, endpoint_id, endpoint_hostname, operator_username, status) VALUES ($1, $2, 'h', 'alice', 1)")
+            .bind(Uuid::now_v7())
+            .bind(ep)
+            .execute(&pool)
+            .await
+            .unwrap();
+        tick(&pool, &sessions, "2026-06-03T05:00:00Z").await;
+        let s = sw(&pool, ep).await;
+        assert_eq!((s[0].2, s[0].4.clone()), (RUNNING, None));
+    }
+
+    #[sqlx::test]
+    async fn endpoints_that_cannot_take_part_get_the_update_install_only(pool: PgPool) {
+        let env = env_with_policy(&pool).await;
+        software_on(&pool, env, true).await;
+        let linux = endpoint_in(&pool, env, "linux", "UTC").await;
+        let not_available = windows_ep(&pool, env).await;
+        sqlx::query("UPDATE endpoints SET software_updates_state = 1 WHERE id = $1")
+            .bind(not_available)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let unreported = windows_ep(&pool, env).await;
+        sqlx::query("UPDATE endpoints SET software_updates_state = NULL WHERE id = $1")
+            .bind(unreported)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let old = windows_ep(&pool, env).await;
+        let sessions = Sessions::default();
+        let _l = online_v(&sessions, linux, 5);
+        let _n = online_v(&sessions, not_available, 5);
+        let _u = online_v(&sessions, unreported, 5);
+        let _o = online_v(&sessions, old, 4);
+        tick(&pool, &sessions, OPEN).await;
+        for ep in [linux, not_available, unreported, old] {
+            assert!(sw(&pool, ep).await.is_empty());
+            assert_eq!(update_installs_of(&pool, ep).await, 1);
+        }
+    }
+
+    #[sqlx::test]
+    async fn each_timezone_gets_its_software_install_in_its_own_window(pool: PgPool) {
+        let env = env_with_policy(&pool).await;
+        software_on(&pool, env, true).await;
+        // 02:00 local: Berlin (UTC+2 in June) opens at 00:00 UTC, New York (UTC-4) at 06:00 UTC.
+        sqlx::query("UPDATE update_policies SET days = '{1,2,3,4,5,6,7}'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let berlin = windows_ep(&pool, env).await;
+        let new_york = windows_ep(&pool, env).await;
+        for (ep, tz) in [(berlin, "Europe/Berlin"), (new_york, "America/New_York")] {
+            let inv = Inventory {
+                timezone: tz.into(),
+                os: Some(valencermm_proto::common::v1::OsInfo {
+                    family: "windows".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            sqlx::query("UPDATE inventories SET inventory = $2 WHERE endpoint_id = $1")
+                .bind(ep)
+                .bind(inv.encode_to_vec())
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let sessions = Sessions::default();
+        let _b = online_v(&sessions, berlin, 5);
+        let _n = online_v(&sessions, new_york, 5);
+        tick(&pool, &sessions, "2026-06-03T00:30:00Z").await;
+        assert_eq!(sw(&pool, berlin).await.len(), 1);
+        assert!(sw(&pool, new_york).await.is_empty());
+        tick(&pool, &sessions, "2026-06-03T06:30:00Z").await;
+        assert_eq!(sw(&pool, new_york).await.len(), 1);
+    }
+
+    #[sqlx::test]
+    async fn the_setting_is_fixed_when_the_window_opens(pool: PgPool) {
+        let env = env_with_policy(&pool).await;
+        software_on(&pool, env, true).await;
+        let ep = windows_ep(&pool, env).await;
+        let sessions = Sessions::default();
+        tick(&pool, &sessions, OPEN).await; // Offline: the row exists, nothing started.
+        software_on(&pool, env, false).await;
+        let _on = online_v(&sessions, ep, 5);
+        tick(&pool, &sessions, "2026-06-03T02:31:00Z").await;
+        assert_eq!(sw(&pool, ep).await.len(), 1, "on at opening");
+        // Next window: off at opening, then turned on.
+        sqlx::query("UPDATE update_installs SET status = 3")
+            .execute(&pool)
+            .await
+            .unwrap();
+        tick(&pool, &sessions, "2026-06-10T02:30:00Z").await;
+        software_on(&pool, env, true).await;
+        tick(&pool, &sessions, "2026-06-10T02:31:00Z").await;
+        assert_eq!(sw(&pool, ep).await.len(), 1, "off at opening");
+        assert_eq!(update_installs_of(&pool, ep).await, 1);
     }
 }
