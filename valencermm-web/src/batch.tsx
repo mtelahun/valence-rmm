@@ -1,6 +1,6 @@
 import { useEffect, useState } from "preact/hooks";
 import { Interpreter } from "./gen/valencermm/common/v1/common_pb";
-import { CommandStatus, type CommandRecord, type Endpoint, type Environment, type RunCommandBatchResponse } from "./gen/valencermm/operator/v1/operator_pb";
+import { CommandStatus, SoftwareInstallStatus, type CommandRecord, type Endpoint, type Environment, type InstallSoftwareOnEnvironmentResponse, type RunCommandBatchResponse } from "./gen/valencermm/operator/v1/operator_pb";
 import { all, api, message, needsLogin } from "./api";
 import { decoder, INTERPRETERS, outcome } from "./detail";
 
@@ -266,6 +266,152 @@ export function RunOnEnvironment({ environment, failed }: { environment: Environ
           <div>
             <button type="submit" disabled={count === 0}>
               Run…
+            </button>
+          </div>
+        </form>
+      )}
+    </section>
+  );
+}
+
+const SOFTWARE_OUTCOMES = new Map([
+  [SoftwareInstallStatus.RUNNING, "started"],
+  [SoftwareInstallStatus.FINISHED, "finished"],
+  [SoftwareInstallStatus.SKIPPED_OFFLINE, "skipped (offline)"],
+  [SoftwareInstallStatus.NOT_AVAILABLE, "not available"],
+  [SoftwareInstallStatus.REJECTED_BUSY, "rejected (busy)"],
+  [SoftwareInstallStatus.NOTHING_TO_INSTALL, "nothing to install"],
+]);
+
+export function InstallSoftwareOnEnvironment({ environment, failed }: { environment: Environment; failed: (e: unknown) => void }) {
+  const [count, setCount] = useState<number | undefined>(undefined);
+  const [upgradeAll, setUpgradeAll] = useState(false);
+  const [text, setText] = useState("");
+  const [confirming, setConfirming] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [result, setResult] = useState<InstallSoftwareOnEnvironmentResponse | undefined>(undefined);
+
+  useEffect(() => {
+    all(async (pageToken) => {
+      const r = await api.listEndpoints({ environmentId: environment.id, pageToken });
+      return { items: r.endpoints, next: r.nextPageToken };
+    })
+      .then((list) => {
+        setCount(list.length);
+      })
+      .catch(failed);
+  }, [environment.id]);
+
+  const ids = text.split(/[\s,]+/).filter((i) => i);
+
+  const run = async () => {
+    setBusy(true);
+    try {
+      setResult(await api.installSoftwareOnEnvironment({ environmentId: environment.id, ids: upgradeAll ? [] : ids, all: upgradeAll }));
+    } catch (err) {
+      if (needsLogin(err)) failed(err);
+      else {
+        setError(message(err));
+        setConfirming(false);
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (result) {
+    return (
+      <section>
+        <h3>Install software</h3>
+        <div class="stack">
+          <h4>Endpoints ({result.installs.length})</h4>
+          {result.installs.length === 0 && <p class="muted">This Environment has no Endpoints.</p>}
+          {result.installs.map((i) => (
+            <p key={i.id}>
+              {i.status === SoftwareInstallStatus.RUNNING ? <a href={`#/endpoints/${i.endpointId}/software`}>{i.endpointHostname}</a> : i.endpointHostname} ·{" "}
+              <strong>{SOFTWARE_OUTCOMES.get(i.status)}</strong>
+            </p>
+          ))}
+          <div>
+            <button
+              type="button"
+              onClick={() => {
+                setResult(undefined);
+                setConfirming(false);
+                setText("");
+              }}
+            >
+              Install another
+            </button>
+          </div>
+        </div>
+      </section>
+    );
+  }
+
+  return (
+    <section>
+      <h3>Install software</h3>
+      {error && (
+        <p class="error" role="alert">
+          {error}
+        </p>
+      )}
+      {confirming ? (
+        <div class="stack">
+          <p>
+            {upgradeAll ? "Upgrade all listed Software updates" : `Install ${ids.join(", ")}`} on {environment.name} ({count === 1 ? "1 Endpoint" : `${count} Endpoints`})?
+          </p>
+          <p class="muted">Offline Endpoints, and Endpoints without winget, are skipped, never queued.</p>
+          <div>
+            <button type="button" class="danger" disabled={busy} onClick={() => void run()}>
+              {busy ? "Installing…" : "Install"}
+            </button>{" "}
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => {
+                setConfirming(false);
+              }}
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      ) : (
+        <form
+          class="command"
+          onSubmit={(e) => {
+            e.preventDefault();
+            setError("");
+            setConfirming(true);
+          }}
+        >
+          <textarea
+            aria-label="winget ids"
+            placeholder="winget ids, one per line or separated by spaces or commas"
+            rows={3}
+            value={text}
+            disabled={upgradeAll}
+            onInput={(e) => {
+              setText(e.currentTarget.value);
+            }}
+            required={!upgradeAll}
+          />
+          <div class="toolbar">
+            <label>
+              <input
+                type="checkbox"
+                checked={upgradeAll}
+                onChange={(e) => {
+                  setUpgradeAll(e.currentTarget.checked);
+                }}
+              />{" "}
+              Upgrade all
+            </label>
+            <button type="submit" disabled={count === undefined}>
+              Install…
             </button>
           </div>
         </form>
