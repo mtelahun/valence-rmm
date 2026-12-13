@@ -531,6 +531,8 @@ mod tests {
             "a'b",
             "a\nb",
             "a|b",
+            "-a",
+            "--override",
             &"a".repeat(129),
         ] {
             assert!(!valid_id(bad), "{bad:?}");
