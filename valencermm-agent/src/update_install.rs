@@ -4,6 +4,7 @@
 //! never back through systemd-run. The id and unit name are kept in the state directory: a
 //! restarted Agent reattaches, and the outcome is resent until the Server acknowledges it.
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -188,6 +189,8 @@ pub struct Installer<H> {
     host: H,
     /// Signalled when an outcome is recorded and should be sent.
     pub ready: Notify,
+    /// Requests accepted but not yet recorded on disk.
+    accepted: std::sync::Mutex<HashSet<String>>,
 }
 
 impl<H: Host> Installer<H> {
@@ -196,7 +199,21 @@ impl<H: Host> Installer<H> {
             dir: dir.to_path_buf(),
             host,
             ready: Notify::new(),
+            accepted: Default::default(),
         })
+    }
+
+    /// Notes a request the Session loop took, before its task is spawned, so a report sent right
+    /// after cannot miss it.
+    pub fn accept(&self, id: &str) {
+        self.accepted.lock().unwrap().insert(id.to_owned());
+    }
+
+    /// The ids this Agent knows: accepted, running, or finished and not yet acknowledged.
+    pub fn ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self.accepted.lock().unwrap().iter().cloned().collect();
+        ids.extend(load(&self.dir).filter(|r| !r.reboot_acked).map(|r| r.id));
+        ids
     }
 
     /// Handles a request from the Server. "Started" and a busy refusal go to `tx` (the current
@@ -207,7 +224,10 @@ impl<H: Host> Installer<H> {
         tx: mpsc::Sender<AgentMessage>,
     ) {
         let id = req.id.clone();
-        match self.begin(req).await {
+        let begun = self.begin(req).await;
+        // Recorded on disk now, or answered at once.
+        self.accepted.lock().unwrap().remove(&id);
+        match begun {
             Begin::Busy(outcome) => {
                 let _ = tx
                     .send(message(agent_message::Message::UpdateInstallOutcome(
@@ -1345,6 +1365,37 @@ mod tests {
         assert_eq!(record.install(), names(&["curl"]));
         record.manager = Manager::Apt;
         assert_eq!(record.install(), names(&["openssl", "curl"]));
+    }
+
+    #[test]
+    fn the_report_lists_a_recorded_unacknowledged_or_accepted_install() {
+        let mut record = Record {
+            id: ID.into(),
+            unit: format!("valencermm-update-{ID}"),
+            security: false,
+            manager: Manager::Apt,
+            pending: Vec::new(),
+            started_at: 0,
+            exit_code: None,
+            outcome: None,
+            reboot_policy: 0,
+            reboot_boot_time: None,
+            reboot_acked: false,
+            reboot_acked_at: None,
+            held: Vec::new(),
+            blocked: Vec::new(),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let installer = Installer::new(dir.path(), Fake::new(&[], &[]));
+        assert!(installer.ids().is_empty());
+        save(dir.path(), &record).unwrap();
+        assert_eq!(installer.ids(), vec![ID.to_owned()]);
+        installer.accept("other");
+        assert_eq!(installer.ids().len(), 2);
+        // Acknowledged (waiting for the reboot): the Server has its outcome.
+        record.reboot_acked = true;
+        save(dir.path(), &record).unwrap();
+        assert_eq!(installer.ids(), vec!["other".to_owned()]);
     }
 
     #[tokio::test]

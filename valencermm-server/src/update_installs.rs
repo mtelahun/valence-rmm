@@ -106,7 +106,7 @@ pub async fn request(
     }
 
     let id = Uuid::now_v7();
-    let Some(outbound) = sessions.sender(new.endpoint_id) else {
+    let Some((outbound, token)) = sessions.sender_with_token(new.endpoint_id) else {
         insert(
             pool,
             id,
@@ -114,6 +114,7 @@ pub async fn request(
             &new,
             &held,
             UpdateInstallStatus::SkippedOffline,
+            None,
         )
         .await?;
         return Ok((id, UpdateInstallStatus::SkippedOffline));
@@ -127,6 +128,7 @@ pub async fn request(
             &new,
             &held,
             UpdateInstallStatus::RejectedBusy,
+            None,
         )
         .await?;
         return Ok((id, UpdateInstallStatus::RejectedBusy));
@@ -140,6 +142,7 @@ pub async fn request(
         &new,
         &held,
         UpdateInstallStatus::Requested,
+        Some(token),
     )
     .await
     {
@@ -152,6 +155,7 @@ pub async fn request(
                 &new,
                 &held,
                 UpdateInstallStatus::RejectedBusy,
+                None,
             )
             .await?;
             return Ok((id, UpdateInstallStatus::RejectedBusy));
@@ -195,12 +199,13 @@ async fn insert(
     new: &NewUpdateInstall,
     held: &[String],
     status: UpdateInstallStatus,
+    session_token: Option<Uuid>,
 ) -> sqlx::Result<()> {
     let mut tx = pool.begin().await?;
     let hostname: String = sqlx::query_scalar(
         "INSERT INTO update_installs (id, endpoint_id, endpoint_hostname, operator_username,
-                                     selection, reboot, status, held)
-         SELECT $1, id, hostname, $2, $3, $4, $5, $7 FROM endpoints WHERE id = $6
+                                     selection, reboot, status, held, session_token)
+         SELECT $1, id, hostname, $2, $3, $4, $5, $7, $8 FROM endpoints WHERE id = $6
          RETURNING endpoint_hostname",
     )
     .bind(id)
@@ -210,6 +215,7 @@ async fn insert(
     .bind(status as i16)
     .bind(new.endpoint_id)
     .bind(held)
+    .bind(session_token)
     .fetch_one(&mut *tx)
     .await?;
     audit::record(
@@ -291,8 +297,33 @@ pub fn final_status(outcome: &UpdateInstallOutcome) -> Option<UpdateInstallStatu
     })
 }
 
-/// Stores an Update Install outcome. Only the Endpoint it was sent to can end it, and only once:
-/// a resent outcome is ignored. A late outcome with results still ends one marked Interrupted.
+/// Ends the Endpoint's Requested and Running Update Installs the Agent's report does not list,
+/// unless requested over this Session (`token`): they are Lost. A record without a token counts
+/// as another Session's.
+pub async fn end_unlisted(
+    pool: &PgPool,
+    endpoint_id: Uuid,
+    token: Uuid,
+    listed: &[String],
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE update_installs SET status = $4, finished_at = now()
+         WHERE endpoint_id = $1 AND status IN ($5, $6) AND session_token IS DISTINCT FROM $2
+           AND id::text <> ALL($3)",
+    )
+    .bind(endpoint_id)
+    .bind(token)
+    .bind(listed)
+    .bind(UpdateInstallStatus::Lost as i16)
+    .bind(UpdateInstallStatus::Requested as i16)
+    .bind(UpdateInstallStatus::Running as i16)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Stores an Update Install outcome. Only the Endpoint it was sent to can end it, and only once
+/// (a Lost record counts as unfinished): a resent outcome is ignored. A late outcome with results still ends one marked Interrupted.
 pub async fn record_outcome(
     pool: &PgPool,
     endpoint_id: Uuid,
@@ -320,7 +351,7 @@ pub async fn record_outcome(
              ) THEN $14 ELSE $13 END,
              reboot_state_at = CASE WHEN $13 = 0 THEN NULL ELSE now() END
          WHERE id = $1 AND endpoint_id = $2
-           AND (status IN ($9, $10) OR (status = $11 AND $12))",
+           AND (status IN ($9, $10, $16) OR (status = $11 AND $12))",
     )
     .bind(id)
     .bind(endpoint_id)
@@ -350,6 +381,7 @@ pub async fn record_outcome(
     } as i16)
     .bind(UpdateInstallRebootState::RebootDeferred as i16)
     .bind(UpdateInstallRebootState::Rebooting as i16)
+    .bind(UpdateInstallStatus::Lost as i16)
     .execute(pool)
     .await?;
     // Only a stored outcome counts: a resend must not reset the time.
@@ -679,6 +711,96 @@ mod tests {
         let (id, _) = rebooting_outcome(&pool, ep, None).await;
         assert_eq!(reboot_state(&pool, id).await, rebooting);
         assert!(!deferred(&pool, id).await);
+    }
+
+    async fn status_of(pool: &PgPool, id: Uuid) -> i16 {
+        sqlx::query_scalar("SELECT status FROM update_installs WHERE id = $1")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    #[sqlx::test]
+    async fn a_report_ends_unlisted_installs_of_earlier_sessions_as_lost(pool: PgPool) {
+        use UpdateInstallStatus::{Lost, Requested, Running, Succeeded};
+        let (_, ep) = endpoint(&pool).await;
+        let sessions = Sessions::default();
+        let (_rx, reg) = online(&sessions, ep, 7);
+        // Requested over this Session: kept though unlisted.
+        let (own, status) = request(&pool, &sessions, new(ep, UpdateSelection::All))
+            .await
+            .unwrap();
+        assert_eq!(status, Requested);
+        end_unlisted(&pool, ep, reg.token, &[]).await.unwrap();
+        assert_eq!(status_of(&pool, own).await, Requested as i16);
+
+        // One unfinished record at a time: (status, token, listed, expected).
+        let earlier = Uuid::now_v7();
+        let cases = [
+            (Requested, Some(earlier), false, Lost),
+            (Running, Some(earlier), false, Lost),
+            (Requested, None, false, Lost),
+            (Running, Some(earlier), true, Running),
+            (Succeeded, Some(earlier), false, Succeeded),
+        ];
+        for (before, token, listed, expected) in cases {
+            sqlx::query("DELETE FROM update_installs")
+                .execute(&pool)
+                .await
+                .unwrap();
+            let id = Uuid::now_v7();
+            sqlx::query("INSERT INTO update_installs (id, endpoint_id, endpoint_hostname, operator_username, selection, reboot, status, session_token) VALUES ($1, $2, 'a', 'alice', 1, 1, $3, $4)")
+                .bind(id)
+                .bind(ep)
+                .bind(before as i16)
+                .bind(token)
+                .execute(&pool)
+                .await
+                .unwrap();
+            // Another Endpoint's report changes nothing.
+            end_unlisted(&pool, Uuid::now_v7(), reg.token, &[])
+                .await
+                .unwrap();
+            assert_eq!(status_of(&pool, id).await, before as i16);
+            let ids = if listed { vec![id.to_string()] } else { vec![] };
+            end_unlisted(&pool, ep, reg.token, &ids).await.unwrap();
+            assert_eq!(status_of(&pool, id).await, expected as i16);
+            assert_eq!(
+                busy_with_update_install(&pool, ep).await.unwrap(),
+                expected == Running
+            );
+        }
+
+        // A late outcome replaces Lost once; a resend is ignored.
+        sqlx::query("UPDATE update_installs SET status = $1")
+            .bind(Lost as i16)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let id: Uuid = sqlx::query_scalar("SELECT id FROM update_installs")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let outcome = |kind| UpdateInstallOutcome {
+            id: id.to_string(),
+            kind: kind as i32,
+            ..Default::default()
+        };
+        record_outcome(&pool, ep, &outcome(UpdateInstallOutcomeKind::FailedToStart))
+            .await
+            .unwrap();
+        assert_eq!(
+            status_of(&pool, id).await,
+            UpdateInstallStatus::Failed as i16
+        );
+        record_outcome(&pool, ep, &outcome(UpdateInstallOutcomeKind::Finished))
+            .await
+            .unwrap();
+        assert_eq!(
+            status_of(&pool, id).await,
+            UpdateInstallStatus::Failed as i16
+        );
     }
 
     #[sqlx::test]

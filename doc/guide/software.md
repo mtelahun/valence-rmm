@@ -139,6 +139,10 @@ It prints the install like `software installs` does. With `software install --wa
 
 The Server refuses, and the command exits non-zero with its message, when the install is not Running (already Finished, or it was refused), when the Endpoint is Offline, or when its Agent is too old to cancel. An Operator's cancel is never kept for later, so cancel again once the Endpoint is back, if the install is still Running. Cancelling an install that already has a cancel requested changes nothing. A cancel that is accepted is in the Audit log (`cancel_software_install`); a refusal is not. The Agent keeps the cancel on disk, so an Agent restart or a reconnect does not lose it.
 
+## Lost installs
+
+Each time an Agent connects it reports the installs it knows. A Running Software install that the Agent does not list, and that was requested over an earlier connection, ends as **Lost**: the Agent has no record of it, so it never ran it (the request was dropped) or its outcome is unknown. Lost is never shown as finished or succeeded. It frees the Endpoint, so a new install is accepted. If the Agent later sends the real outcome, that replaces Lost and is stored once. The Server does not resend a lost install. Nothing else ends an install: not a timer, a restart, or the Endpoint going Offline. An Agent older than protocol 7 sends no report, so its installs are never ended this way; update the Agent to a version that reports, and an install stuck as Running ends the next time it connects.
+
 ## Automatic Software updates
 
 An Update policy with **Software updates** on (see [Patching](patching.md)) installs each Windows Endpoint's Software updates at the start of its window, before the Updates. The install is requested by `policy`, Holds apply, and it shows in the same lists and in the Audit log as any other. Failures, including *removed*, show only in the install's history. When the window closes first, the Server cancels the install (a cancel the Endpoint could not take is tried again once it can), and what was cancelled is tried in the next window.

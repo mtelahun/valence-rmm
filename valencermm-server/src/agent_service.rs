@@ -302,6 +302,26 @@ async fn run_session(
                     log_err(agent_updates::fail(&pool, endpoint_id, id, &failed.error).await)
                 }
             }
+            Some(agent_message::Message::InstallReport(report)) => {
+                log_err(
+                    software_installs::end_unlisted(
+                        &pool,
+                        endpoint_id,
+                        registration.token,
+                        &report.ids,
+                    )
+                    .await,
+                );
+                log_err(
+                    update_installs::end_unlisted(
+                        &pool,
+                        endpoint_id,
+                        registration.token,
+                        &report.ids,
+                    )
+                    .await,
+                );
+            }
             // Heartbeats only keep the Session alive; a repeated Hello is ignored.
             Some(agent_message::Message::Heartbeat(_))
             | Some(agent_message::Message::Hello(_))

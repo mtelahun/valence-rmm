@@ -4,6 +4,9 @@
 
 ### Added
 
+- Installs the Agent has no record of end as Lost: the Agent reports its installs on each
+  connection (protocol 7), and the Server ends the unlisted Running Software installs and
+  Requested or Running Update Installs of an earlier connection.
 - Software updates on Windows Endpoints: the Agent reports what winget can upgrade (web UI
   Software tab, `valencermm software updates <endpoint>`). Read-only.
 - Install or upgrade winget applications on one Windows Endpoint:

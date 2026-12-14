@@ -399,6 +399,7 @@ pub fn software_install_status_text(status: i32) -> &'static str {
         Ok(SoftwareInstallStatus::NotAvailable) => "not available",
         Ok(SoftwareInstallStatus::RejectedBusy) => "rejected (busy)",
         Ok(SoftwareInstallStatus::NothingToInstall) => "nothing to install",
+        Ok(SoftwareInstallStatus::Lost) => "lost",
         _ => "unknown",
     }
 }
@@ -1002,6 +1003,7 @@ mod tests {
             S::NotAvailable,
             S::RejectedBusy,
             S::NothingToInstall,
+            S::Lost,
         ] {
             assert!(!software_install_succeeded(&record(
                 refused,

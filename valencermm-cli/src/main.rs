@@ -3063,6 +3063,7 @@ fn update_install_status_text(status: i32) -> String {
         Ok(UpdateInstallStatus::Interrupted) => "interrupted",
         Ok(UpdateInstallStatus::RejectedBusy) => "rejected (busy)",
         Ok(UpdateInstallStatus::SkippedOffline) => "skipped (offline)",
+        Ok(UpdateInstallStatus::Lost) => "lost",
         _ => "unknown",
     }
     .into()
@@ -3820,6 +3821,7 @@ mod tests {
         // Installs that cannot reboot do not wait, and never exit zero.
         for status in [
             UpdateInstallStatus::Interrupted,
+            UpdateInstallStatus::Lost,
             UpdateInstallStatus::RejectedBusy,
             UpdateInstallStatus::SkippedOffline,
             UpdateInstallStatus::Failed,
@@ -3827,6 +3829,18 @@ mod tests {
             let r = install(RebootPolicy::Always, status, S::Unspecified as i32);
             assert!(reboot_settled(&r) && !wait_succeeded(&r));
         }
+    }
+
+    #[test]
+    fn lost_installs_print_lost() {
+        assert_eq!(
+            update_install_status_text(UpdateInstallStatus::Lost as i32),
+            "lost"
+        );
+        assert_eq!(
+            output::software_install_status_text(SoftwareInstallStatus::Lost as i32),
+            "lost"
+        );
     }
 
     #[test]

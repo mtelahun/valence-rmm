@@ -125,11 +125,11 @@ pub async fn request(
     let id = Uuid::now_v7();
     let (n, h, e) = (&new, &hostname, &explicit);
     let refuse = |status| async move {
-        insert(pool, id, n, h, e, &[], status, None).await?;
+        insert(pool, id, n, h, e, &[], status, None, None).await?;
         Ok::<_, RequestError>(id)
     };
 
-    let Some(outbound) = sessions.sender(new.endpoint_id) else {
+    let Some((outbound, token)) = sessions.sender_with_token(new.endpoint_id) else {
         return refuse(SoftwareInstallStatus::SkippedOffline).await;
     };
     let old_agent = uninstall
@@ -186,6 +186,7 @@ pub async fn request(
         &held,
         status,
         Some(environment_id),
+        Some(token),
     )
     .await
     {
@@ -232,6 +233,7 @@ async fn insert(
     held: &[String],
     status: SoftwareInstallStatus,
     environment_id: Option<Uuid>,
+    session_token: Option<Uuid>,
 ) -> sqlx::Result<()> {
     // Everything held: nothing runs, so the record is done now.
     let finished = status == SoftwareInstallStatus::Finished;
@@ -243,8 +245,9 @@ async fn insert(
     let mut tx = pool.begin().await?;
     sqlx::query(
         "INSERT INTO software_installs (id, endpoint_id, endpoint_hostname, operator_username,
-                                        status, ids, action, held_ids, results, finished_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, CASE WHEN $10 THEN now() END)",
+                                        status, ids, action, held_ids, results, finished_at,
+                                        session_token)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, CASE WHEN $10 THEN now() END, $11)",
     )
     .bind(id)
     .bind(new.endpoint_id)
@@ -256,6 +259,7 @@ async fn insert(
     .bind(held)
     .bind(serde_json::Value::Array(results))
     .bind(finished)
+    .bind(session_token)
     .execute(&mut *tx)
     .await?;
     if environment_id.is_some() {
@@ -406,8 +410,31 @@ pub async fn running(pool: &PgPool, endpoint_id: Uuid) -> sqlx::Result<bool> {
     .await
 }
 
-/// Stores an Agent outcome. Only the Endpoint it was sent to can end it, and only once: a resent
-/// outcome is ignored. A reboot-required result sets the Endpoint's Reboot required to yes, and
+/// Ends the Endpoint's Running installs the Agent's report does not list, unless requested over
+/// this Session (`token`): they are Lost. A record without a token counts as another Session's.
+pub async fn end_unlisted(
+    pool: &PgPool,
+    endpoint_id: Uuid,
+    token: Uuid,
+    listed: &[String],
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE software_installs SET status = $4, finished_at = now()
+         WHERE endpoint_id = $1 AND status = $5 AND session_token IS DISTINCT FROM $2
+           AND id::text <> ALL($3)",
+    )
+    .bind(endpoint_id)
+    .bind(token)
+    .bind(listed)
+    .bind(SoftwareInstallStatus::Lost as i16)
+    .bind(SoftwareInstallStatus::Running as i16)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Stores an Agent outcome. Only the Endpoint it was sent to can end it, and only once (a Lost
+/// record counts as unfinished): a resent outcome is ignored. A reboot-required result sets the Endpoint's Reboot required to yes, and
 /// the fresh Software updates are stored as the Agent's report of them is.
 pub async fn record_outcome(
     pool: &PgPool,
@@ -438,7 +465,7 @@ pub async fn record_outcome(
     let results = merge_results(&ids, &held, results);
     let stored = sqlx::query(
         "UPDATE software_installs SET status = $3, results = $4, finished_at = $5
-         WHERE id = $1 AND endpoint_id = $2 AND status = $6",
+         WHERE id = $1 AND endpoint_id = $2 AND status IN ($6, $7)",
     )
     .bind(id)
     .bind(endpoint_id)
@@ -446,6 +473,7 @@ pub async fn record_outcome(
     .bind(serde_json::Value::Array(results))
     .bind(crate::ingest::agent_time(outcome.finished_at.as_ref()))
     .bind(SoftwareInstallStatus::Running as i16)
+    .bind(SoftwareInstallStatus::Lost as i16)
     .execute(pool)
     .await?;
     if stored.rows_affected() == 0 {
@@ -525,5 +553,132 @@ impl Row {
                 })
                 .collect(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn endpoint(pool: &PgPool) -> Uuid {
+        let (env, ep) = (Uuid::now_v7(), Uuid::now_v7());
+        sqlx::query("INSERT INTO environments (id, name) VALUES ($1, $2)")
+            .bind(env)
+            .bind(env.to_string())
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO endpoints (id, environment_id, hostname) VALUES ($1, $2, 'a')")
+            .bind(ep)
+            .bind(env)
+            .execute(pool)
+            .await
+            .unwrap();
+        ep
+    }
+
+    async fn install(
+        pool: &PgPool,
+        ep: Uuid,
+        status: SoftwareInstallStatus,
+        token: Option<Uuid>,
+    ) -> Uuid {
+        let id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO software_installs
+                 (id, endpoint_id, endpoint_hostname, operator_username, status, ids, session_token)
+             VALUES ($1, $2, 'a', 'alice', $3, '{git}', $4)",
+        )
+        .bind(id)
+        .bind(ep)
+        .bind(status as i16)
+        .bind(token)
+        .execute(pool)
+        .await
+        .unwrap();
+        id
+    }
+
+    async fn status(pool: &PgPool, id: Uuid) -> i16 {
+        sqlx::query_scalar("SELECT status FROM software_installs WHERE id = $1")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    fn outcome(id: Uuid) -> SoftwareInstallOutcome {
+        SoftwareInstallOutcome {
+            id: id.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[sqlx::test]
+    async fn a_report_ends_only_unlisted_installs_of_earlier_sessions(pool: PgPool) {
+        use SoftwareInstallStatus::{Finished, Lost, Running};
+        let (earlier, own) = (Uuid::now_v7(), Uuid::now_v7());
+        // (status, token, listed, expected): one record per Endpoint, as one Running is allowed.
+        let cases = [
+            (Running, Some(earlier), false, Lost),
+            (Running, None, false, Lost),
+            (Running, Some(earlier), true, Running),
+            (Running, Some(own), false, Running),
+            (Finished, Some(earlier), false, Finished),
+        ];
+        for (status_before, token, listed, expected) in cases {
+            let ep = endpoint(&pool).await;
+            let id = install(&pool, ep, status_before, token).await;
+            let ids = if listed {
+                vec![id.to_string(), "not-an-id".into()]
+            } else {
+                Vec::new()
+            };
+            // Another Endpoint's report changes nothing.
+            end_unlisted(&pool, endpoint(&pool).await, own, &[])
+                .await
+                .unwrap();
+            assert_eq!(status(&pool, id).await, status_before as i16);
+            end_unlisted(&pool, ep, own, &ids).await.unwrap();
+            assert_eq!(status(&pool, id).await, expected as i16);
+            if expected == Lost {
+                assert!(!running(&pool, ep).await.unwrap());
+                let finished_at: Option<chrono::DateTime<Utc>> =
+                    sqlx::query_scalar("SELECT finished_at FROM software_installs WHERE id = $1")
+                        .bind(id)
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap();
+                assert!(finished_at.is_some());
+            }
+        }
+    }
+
+    #[sqlx::test]
+    async fn a_lost_install_frees_the_endpoint_and_takes_one_late_outcome(pool: PgPool) {
+        let ep = endpoint(&pool).await;
+        let id = install(&pool, ep, SoftwareInstallStatus::Running, None).await;
+        end_unlisted(&pool, ep, Uuid::now_v7(), &[]).await.unwrap();
+        assert!(!running(&pool, ep).await.unwrap());
+        // Another install is accepted by the partial unique index.
+        install(&pool, ep, SoftwareInstallStatus::Running, None).await;
+
+        record_outcome(&pool, ep, &outcome(id)).await.unwrap();
+        assert_eq!(
+            status(&pool, id).await,
+            SoftwareInstallStatus::Finished as i16
+        );
+        sqlx::query("UPDATE software_installs SET status = $2 WHERE id = $1")
+            .bind(id)
+            .bind(SoftwareInstallStatus::Lost as i16)
+            .execute(&pool)
+            .await
+            .unwrap();
+        // A second outcome for the same install is ignored once it is Finished.
+        record_outcome(&pool, ep, &outcome(id)).await.unwrap();
+        assert_eq!(
+            status(&pool, id).await,
+            SoftwareInstallStatus::Finished as i16
+        );
     }
 }

@@ -405,6 +405,8 @@ pub struct SoftwareInstaller {
     pub ready: Notify,
     /// Outcomes whose Installed software was already sent.
     reported: Mutex<HashSet<String>>,
+    /// Requests accepted but not yet on disk.
+    accepted: Mutex<HashSet<String>>,
 }
 
 impl SoftwareInstaller {
@@ -413,7 +415,26 @@ impl SoftwareInstaller {
             dir: dir.to_path_buf(),
             ready: Notify::new(),
             reported: Mutex::new(HashSet::new()),
+            accepted: Mutex::new(HashSet::new()),
         })
+    }
+
+    /// Notes a request the Session loop took, before its task is spawned, so a report sent right
+    /// after cannot miss it.
+    pub fn accept(&self, id: &str) {
+        self.accepted.lock().unwrap().insert(id.to_owned());
+    }
+
+    /// The ids this Agent knows: accepted, running, or finished and not yet acknowledged.
+    pub fn ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self.accepted.lock().unwrap().iter().cloned().collect();
+        let entries = std::fs::read_dir(&self.dir).into_iter().flatten();
+        ids.extend(entries.filter_map(|e| {
+            let name = e.ok()?.file_name().into_string().ok()?;
+            let id = name.strip_prefix(DIR_PREFIX)?.to_owned();
+            valid_install_id(&id).then_some(id)
+        }));
+        ids
     }
 
     fn task_dir(&self, id: &str) -> PathBuf {
@@ -440,6 +461,7 @@ impl SoftwareInstaller {
     ) {
         let dir = self.task_dir(&req.id);
         if !valid_install_id(&req.id) || dir.exists() {
+            self.accepted.lock().unwrap().remove(&req.id);
             return; // Not one of ours, or already running.
         }
         let request = Request {
@@ -450,6 +472,7 @@ impl SoftwareInstaller {
         let valid = !request.ids.is_empty() && request.ids.iter().all(|i| valid_id(i));
         let written = std::fs::create_dir_all(&dir)
             .and_then(|()| std::fs::write(dir.join("request.json"), serde_json::to_vec(&request)?));
+        self.accepted.lock().unwrap().remove(&req.id);
         let started = valid && written.is_ok() && cfg!(windows) && self.start(&req.id).await;
         if !started {
             let _ = std::fs::create_dir_all(&dir);
@@ -586,6 +609,21 @@ mod tests {
     use super::*;
 
     const ID: &str = "0198c6d4-7a52-7a52-8a52-0123456789ab";
+
+    #[test]
+    fn the_report_lists_disk_unacknowledged_and_accepted_installs_only() {
+        const ACCEPTED: &str = "0198c6d4-7a52-7a52-8a52-0123456789ac";
+        const ACKED: &str = "0198c6d4-7a52-7a52-8a52-0123456789ad";
+        let dir = tempfile::tempdir().unwrap();
+        let installer = SoftwareInstaller::new(dir.path());
+        std::fs::create_dir(installer.task_dir(ID)).unwrap();
+        installer.accept(ACCEPTED);
+        assert_eq!(
+            installer.ids().into_iter().collect::<HashSet<_>>(),
+            HashSet::from([ID.to_owned(), ACCEPTED.to_owned()])
+        );
+        assert!(!installer.ids().contains(&ACKED.to_owned()));
+    }
 
     #[test]
     fn exit_codes_map_to_results() {

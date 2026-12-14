@@ -1049,6 +1049,9 @@ enum UpdateInstallStatus {
   UPDATE_INSTALL_STATUS_REJECTED_BUSY = 6;
   // The Endpoint had no live Session; nothing was sent.
   UPDATE_INSTALL_STATUS_SKIPPED_OFFLINE = 7;
+  // The Agent has no record of it: it never ran it, or its outcome is unknown. A later outcome
+  // still replaces this.
+  UPDATE_INSTALL_STATUS_LOST = 8;
 }
 
 message UpdateInstallRecord {
@@ -1150,6 +1153,9 @@ enum SoftwareInstallStatus {
   SOFTWARE_INSTALL_STATUS_REJECTED_BUSY = 5;
   // `all` was set and the Endpoint lists no Software updates.
   SOFTWARE_INSTALL_STATUS_NOTHING_TO_INSTALL = 6;
+  // The Agent has no record of it: it never ran it, or its outcome is unknown. A later outcome
+  // still replaces this.
+  SOFTWARE_INSTALL_STATUS_LOST = 7;
 }
 
 message SoftwareInstallRecord {

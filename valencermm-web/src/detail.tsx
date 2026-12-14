@@ -395,6 +395,7 @@ const INSTALL_STATE: Record<number, string> = {
   [UpdateInstallStatus.INTERRUPTED]: "Interrupted",
   [UpdateInstallStatus.REJECTED_BUSY]: "Rejected (busy)",
   [UpdateInstallStatus.SKIPPED_OFFLINE]: "Skipped (Offline)",
+  [UpdateInstallStatus.LOST]: "Lost",
 };
 
 const REBOOT_STATE: Record<number, string> = {
@@ -971,6 +972,7 @@ const SOFTWARE_INSTALL_STATE: Record<number, string> = {
   [SoftwareInstallStatus.NOT_AVAILABLE]: "Not available",
   [SoftwareInstallStatus.REJECTED_BUSY]: "Rejected (busy)",
   [SoftwareInstallStatus.NOTHING_TO_INSTALL]: "Nothing to install",
+  [SoftwareInstallStatus.LOST]: "Lost",
 };
 
 const RESULT_KIND: Record<number, string> = {
