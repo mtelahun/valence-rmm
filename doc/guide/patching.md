@@ -40,17 +40,20 @@ valencermm updates installs web-01
 
 Each Environment can have one Update policy: on which days, from what time and for how long Updates may install. During each window the Server starts one Update Install on every Online Endpoint of the Environment, retrying busy ones every 15 minutes. Times are in each Endpoint's own timezone; the policy's timezone is used for Endpoints that report none.
 
-**Web UI:** the Environment's **Update policy** tab shows the next window, the last window's results and the one in progress, above a form for the whole policy: on or off, days, start time, length (1 to 8 hours), all or security Updates, reboot (never or if required), timezone and the Compliance thresholds. From an Endpoint, **Edit policy** on its **Scheduled patching** tab opens this tab.
+**Web UI:** the Environment's **Update policy** tab shows the next window, the last window's results and the one in progress, above a form for the whole policy: on or off, days, start time, length (1 to 8 hours), all or security Updates, reboot (never or if required), timezone, **Software updates** and the Compliance thresholds. From an Endpoint, **Edit policy** on its **Scheduled patching** tab opens this tab.
 
 **CLI:**
 
 ```sh
 valencermm env policy show "Home"
 valencermm env policy set "Home" --days tue,thu --start 02:00 --length 3 --security --reboot if-required
+valencermm env policy set "Home" --days tue,thu --start 02:00 --length 3 --software-updates on
 valencermm env policy set "Home" --days tue,thu --start 02:00 --length 3 --off   # keep it, but off
 ```
 
-`set` replaces the days, start, length, selection and reboot, and turns the policy on unless `--off`. The timezone and Compliance thresholds keep their stored values unless you give them.
+`set` replaces the days, start, length, selection and reboot, and turns the policy on unless `--off`. The timezone, `--software-updates on|off` and the Compliance thresholds keep their stored values unless you give them.
+
+**Software updates.** With **Software updates** on (off by default), the Server first installs the Endpoint's [Software updates](software.md) in each window, requested by `policy` (Holds apply), and starts the Update Install on the first pass after that install ends, whatever its results. It starts only when at least 30 minutes of the window are left, the Endpoint is Windows with a known, non-empty Software updates list and its Agent can cancel an install; otherwise the Update Install starts as usual. A busy Endpoint is tried again after 15 minutes. The setting is read when the window opens. When the window closes while the Software install is still running, the Server cancels it (the application running finishes; the rest is tried in the next window), and the Update Install is not started. A window used up by the Software install counts as *missed (busy)*, so choose a longer window.
 
 ## Hold packages back
 

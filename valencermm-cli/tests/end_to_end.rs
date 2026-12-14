@@ -174,6 +174,31 @@ async fn operator_pairs_an_agent_and_runs_a_command(pool: PgPool) {
         ]);
         assert_eq!(set["enabled"], true);
         assert_eq!(set["length_hours"], 3);
+        assert_eq!(set["software_updates"], false);
+        let on = r.json(&[
+            "env",
+            "policy",
+            "set",
+            "lab",
+            "--days",
+            "mon",
+            "--start",
+            "02:00",
+            "--length",
+            "3",
+            "--software-updates",
+            "on",
+        ]);
+        assert_eq!(on["software_updates"], true);
+        // Not given: the stored value is kept.
+        let kept = r.json(&[
+            "env", "policy", "set", "lab", "--days", "mon", "--start", "02:00", "--length", "4",
+        ]);
+        assert_eq!(kept["software_updates"], true);
+        assert_eq!(
+            r.json(&["env", "policy", "show", "lab"])["software_updates"],
+            true
+        );
         let hook = r.json(&[
             "env",
             "webhook",
