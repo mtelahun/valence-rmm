@@ -11,6 +11,7 @@ use valencermm_proto::common::v1::{
     Interpreter, RebootPolicy, RebootRequired, SoftwareInstallAction, UpdateResultStatus,
     UpdateSelection,
 };
+use valencermm_proto::operator::v1::upgrade_software_request::Selection;
 use valencermm_proto::operator::v1::*;
 
 use output::{
@@ -18,8 +19,8 @@ use output::{
     render_alerts, render_environment_software_installs, render_notifications, render_software,
     render_software_install, render_software_installs, render_software_matches,
     render_software_update_groups, render_software_update_matches, render_software_updates,
-    render_software_versions, render_updates, safe, software_install_accepted,
-    software_install_succeeded, time, watched_services_details, Table,
+    render_software_upgrade, render_software_versions, render_updates, safe,
+    software_install_accepted, software_install_succeeded, time, watched_services_details, Table,
 };
 use session::{connect, server_url, Api, Saved};
 
@@ -224,13 +225,16 @@ enum SoftwareCmd {
     /// Install or upgrade winget applications on a Windows Endpoint, one at a time. The
     /// Endpoint must be Online. Never reboots. With --environment, do it on every Endpoint of
     /// that Environment instead: all the positionals are then ids, and a table shows each
-    /// Endpoint's outcome (exit 0 even if some were refused).
+    /// Endpoint's outcome (exit 0 even if some were refused). With --upgrade, do it for one id
+    /// on every Endpoint that lists a Software update for it, in one Environment or everywhere
+    /// you have access; it starts without asking and shows the same table.
+    #[command(group(clap::ArgGroup::new("selection").args(["environment", "everywhere"])))]
     Install {
         /// Endpoint id or hostname (with --environment, the first id).
-        #[arg(required_unless_present_any = ["all"])]
+        #[arg(required_unless_present_any = ["all", "upgrade"])]
         endpoint: Option<String>,
         /// winget package ids, such as Git.Git.
-        #[arg(required_unless_present_any = ["all", "environment"], conflicts_with = "all")]
+        #[arg(required_unless_present_any = ["all", "environment", "upgrade"], conflicts_with = "all")]
         ids: Vec<String>,
         /// Every application the Endpoint lists a Software update for.
         #[arg(long)]
@@ -242,6 +246,23 @@ enum SoftwareCmd {
         /// Install on every Endpoint of this Environment (name or id).
         #[arg(long, conflicts_with = "wait")]
         environment: Option<String>,
+        /// Upgrade this winget id (exact, including case) on every Endpoint that lists a Software
+        /// update for it; needs --environment or --everywhere.
+        #[arg(
+            long,
+            value_name = "WINGET_ID",
+            requires = "selection",
+            conflicts_with_all = ["endpoint", "ids", "all", "wait"]
+        )]
+        upgrade: Option<String>,
+        /// With --upgrade, every Environment you have access to.
+        // clap skips `requires` when something given conflicts with --upgrade, so repeat those.
+        #[arg(
+            long,
+            requires = "upgrade",
+            conflicts_with_all = ["endpoint", "ids", "all", "wait"]
+        )]
+        everywhere: bool,
     },
     /// Uninstall winget applications from one Windows Endpoint, one at a time, by exact winget
     /// id. The Endpoint must be Online and its Agent recent enough. Never reboots. With
@@ -1764,9 +1785,29 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     all,
                     wait,
                     environment,
+                    upgrade,
+                    everywhere,
                 },
         } => {
             let mut api = Api::from_saved().await?;
+            if let Some(winget_id) = upgrade {
+                // The parser requires exactly one of --environment and --everywhere.
+                let selection = match environment {
+                    Some(e) => Selection::EnvironmentId(environment_id(&mut api, &e).await?),
+                    None => Selection::Everywhere(everywhere),
+                };
+                let r = api
+                    .client
+                    .upgrade_software(api.req(UpgradeSoftwareRequest {
+                        winget_id: winget_id.clone(),
+                        selection: Some(selection),
+                    }))
+                    .await
+                    .map_err(upgrade_error)?
+                    .into_inner();
+                println!("{}", render_software_upgrade(&winget_id, &r, json));
+                return Ok(ExitCode::SUCCESS);
+            }
             if let Some(environment) = environment {
                 // Every positional is an id here, so `endpoint` holds the first one.
                 if all && endpoint.is_some() {
@@ -1788,7 +1829,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     .into_inner();
                 println!(
                     "{}",
-                    render_environment_software_installs(&r.installs, json)
+                    render_environment_software_installs(&r.installs, &[], json)
                 );
                 return Ok(ExitCode::SUCCESS);
             }
@@ -1841,7 +1882,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     .into_inner();
                 println!(
                     "{}",
-                    render_environment_software_installs(&r.installs, json)
+                    render_environment_software_installs(&r.installs, &[], json)
                 );
                 return Ok(ExitCode::SUCCESS);
             }
@@ -1956,6 +1997,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                         group_by_application: by_application,
                         page_size: 0,
                         page_token,
+                        with_endpoint_ids: false,
                     });
                     let r = api
                         .client
@@ -3453,6 +3495,17 @@ fn environment_uninstall_error(s: Status) -> anyhow::Error {
     }
 }
 
+/// `access`, plus a hint when the Server does not know the upgrade RPC.
+fn upgrade_error(s: Status) -> anyhow::Error {
+    if s.code() == tonic::Code::Unimplemented {
+        anyhow::anyhow!(
+            "The Server is too old for --upgrade. Nothing was started. Upgrade the Server."
+        )
+    } else {
+        access(s)
+    }
+}
+
 /// `status`, but a denied Environment gets a plain message. For the Alert, Notification and
 /// software commands.
 fn access(s: Status) -> anyhow::Error {
@@ -4119,6 +4172,48 @@ mod tests {
         };
         assert!(cancel(&["web-01", "0198c6d4"]));
         assert!(!cancel(&["web-01"]));
+    }
+
+    #[test]
+    fn software_install_upgrade_needs_exactly_one_selection() {
+        let ok = |args: &[&str]| parse(&[&["software", "install"], args].concat()).is_ok();
+        let up = ["--upgrade", "Git.Git"];
+        assert!(ok(&["--upgrade", "Git.Git", "--environment", "prod"]));
+        assert!(ok(&["--upgrade", "Git.Git", "--everywhere"]));
+        assert!(!ok(&up));
+        for extra in [
+            &["--environment", "prod", "--everywhere"][..],
+            &["--everywhere", "Vim.Vim"],
+            &["--environment", "prod", "Vim.Vim"],
+            &["--everywhere", "--all"],
+            &["--environment", "prod", "--all"],
+            &["--everywhere", "--wait"],
+            &["--environment", "prod", "--wait"],
+        ] {
+            assert!(!ok(&[&up[..], extra].concat()), "{extra:?}");
+        }
+        for without in [
+            &["--everywhere"][..],
+            &["--everywhere", "Git.Git"],
+            &["--everywhere", "--all"],
+            &["--everywhere", "web-01", "Git.Git"],
+        ] {
+            assert!(!ok(without), "{without:?}");
+        }
+    }
+
+    #[test]
+    fn upgrade_error_hints_only_for_an_unknown_rpc() {
+        let e = format!("{}", upgrade_error(Status::unimplemented("")));
+        assert!(e.contains("too old for --upgrade"), "{e}");
+        assert!(e.contains("Nothing was started"), "{e}");
+        assert!(e.contains("Upgrade the Server"), "{e}");
+        for s in [
+            Status::permission_denied("no"),
+            Status::invalid_argument("bad id"),
+        ] {
+            assert!(!format!("{}", upgrade_error(s)).contains("too old"));
+        }
     }
 
     #[test]

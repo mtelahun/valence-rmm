@@ -6,7 +6,8 @@ use valencermm_proto::common::v1::{
 use valencermm_proto::operator::v1::{
     Alert, Environment, InstalledSoftwareMatch, ListInstalledSoftwareResponse,
     ListPendingUpdatesResponse, ListSoftwareUpdatesResponse, Notification, SoftwareInstallRecord,
-    SoftwareInstallStatus, SoftwareUpdateGroup, SoftwareUpdateMatch, VersionCount,
+    SoftwareInstallStatus, SoftwareUpdateGroup, SoftwareUpdateMatch, UpgradeSoftwareResponse,
+    VersionCount,
 };
 
 pub struct Table {
@@ -513,23 +514,44 @@ pub fn render_software_install(r: &SoftwareInstallRecord, json: bool) -> String 
     details(&fields, json)
 }
 
-/// One row per Endpoint: its outcome, and the install id when one started.
-pub fn render_environment_software_installs(rs: &[SoftwareInstallRecord], json: bool) -> String {
+/// One row per Endpoint: its outcome, and the install id when one started. The `refused`
+/// Endpoints, known only by id, come last.
+pub fn render_environment_software_installs(
+    rs: &[SoftwareInstallRecord],
+    refused: &[String],
+    json: bool,
+) -> String {
     let mut t = Table::new(&["Endpoint", "Outcome", "Install id"]);
     for r in rs {
         let started = r.status == SoftwareInstallStatus::Running as i32;
         t.row(vec![
             safe(&r.endpoint_hostname),
-            if started {
-                "started"
-            } else {
-                software_install_status_text(r.status)
+            match SoftwareInstallStatus::try_from(r.status) {
+                Ok(SoftwareInstallStatus::Running) => "started",
+                // The Server finishes an install at once only when every id is held.
+                Ok(SoftwareInstallStatus::Finished) => "held",
+                _ => software_install_status_text(r.status),
             }
             .into(),
             if started { r.id.clone() } else { String::new() },
         ]);
     }
+    for id in refused {
+        t.row(vec![
+            safe(id),
+            "refused (no access or deleted)".into(),
+            String::new(),
+        ]);
+    }
     t.render(json)
+}
+
+/// The outcomes of `software install --upgrade`.
+pub fn render_software_upgrade(winget_id: &str, r: &UpgradeSoftwareResponse, json: bool) -> String {
+    if !json && r.installs.is_empty() && r.refused_endpoint_ids.is_empty() {
+        return format!("No Endpoint in reach lists {winget_id} as a Software update.");
+    }
+    render_environment_software_installs(&r.installs, &r.refused_endpoint_ids, json)
 }
 
 /// The history, newest first as given.
@@ -855,6 +877,7 @@ mod tests {
             name: "Git".into(),
             endpoint_count: 3,
             newest_available: "2.10".into(),
+            endpoint_ids: Vec::new(),
         }];
         let t = render_software_update_groups(&g, false);
         let row: Vec<_> = t.lines().nth(1).unwrap().split_whitespace().collect();
@@ -1018,7 +1041,7 @@ mod tests {
         started.endpoint_hostname = "web-01".into();
         let mut busy = record(S::RejectedBusy, &[]);
         busy.endpoint_hostname = "web-02".into();
-        let table = render_environment_software_installs(&[started, busy], false);
+        let table = render_environment_software_installs(&[started, busy], &[], false);
         let lines: Vec<&str> = table.lines().collect();
         assert_eq!(lines.len(), 3, "{table}");
         assert!(lines[0].contains("Endpoint") && lines[0].contains("Install id"));
@@ -1034,7 +1057,7 @@ mod tests {
         let mut refused = record(S::NotAvailable, &[]);
         refused.action = SoftwareInstallAction::Uninstall as i32;
         refused.endpoint_hostname = "web-02".into();
-        let table = render_environment_software_installs(&[started, refused], false);
+        let table = render_environment_software_installs(&[started, refused], &[], false);
         let lines: Vec<&str> = table.lines().collect();
         assert!(
             lines[1].contains("started") && lines[1].contains("u-1"),
@@ -1068,5 +1091,55 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("cancelled by ann"), "{text}");
+    }
+
+    #[test]
+    fn software_upgrade_table_json_and_empty_selection() {
+        use SoftwareInstallStatus as S;
+        let install = |host: &str, status: S| SoftwareInstallRecord {
+            id: format!("id-{host}"),
+            endpoint_hostname: host.into(),
+            status: status as i32,
+            ..Default::default()
+        };
+        let r = UpgradeSoftwareResponse {
+            installs: vec![
+                install("a", S::Running),
+                install("b", S::SkippedOffline),
+                install("c", S::RejectedBusy),
+                install("d", S::NotAvailable),
+                install("e", S::Finished),
+            ],
+            refused_endpoint_ids: vec!["0198".into()],
+        };
+        let want = [
+            ["a", "started", "id-a"],
+            ["b", "skipped (offline)", ""],
+            ["c", "rejected (busy)", ""],
+            ["d", "not available", ""],
+            ["e", "held", ""],
+            ["0198", "refused (no access or deleted)", ""],
+        ];
+        let table = render_software_upgrade("Git.Git", &r, false);
+        assert_eq!(table.lines().count(), 1 + want.len(), "{table}");
+        for (line, want) in table.lines().skip(1).zip(want) {
+            let words: Vec<&str> = line.split_whitespace().collect();
+            assert_eq!(words.join(" "), want.join(" ").trim_end());
+        }
+        let json: Vec<Value> =
+            serde_json::from_str(&render_software_upgrade("Git.Git", &r, true)).unwrap();
+        assert_eq!(json.len(), want.len());
+        for (row, want) in json.iter().zip(want) {
+            assert_eq!(
+                [&row["Endpoint"], &row["Outcome"], &row["Install_id"]],
+                want
+            );
+        }
+        let none = UpgradeSoftwareResponse::default();
+        assert_eq!(
+            render_software_upgrade("Git.Git", &none, false),
+            "No Endpoint in reach lists Git.Git as a Software update."
+        );
+        assert_eq!(render_software_upgrade("Git.Git", &none, true), "[]");
     }
 }
