@@ -137,7 +137,7 @@ valencermm software cancel web-01 <install-id>     # the id shown by `software i
 
 It prints the install like `software installs` does. With `software install --wait`, a cancelled install exits non-zero, as **cancelled** counts as not installed.
 
-The Server refuses, and the command exits non-zero with its message, when the install is not Running (already Finished, or it was refused), when the Endpoint is Offline, or when its Agent is too old to cancel. An Operator's cancel is never kept for later, so cancel again once the Endpoint is back, if the install is still Running. Cancelling an install that already has a cancel requested changes nothing. A cancel that is accepted is in the Audit log (`cancel_software_install`); a refusal is not. The Agent keeps the cancel on disk, so an Agent restart or a reconnect does not lose it.
+The Server refuses, and the command exits non-zero with its message, when the install is not Running (already Finished, or it was refused), when the Endpoint is Offline, or when its Agent is too old to cancel. An Operator's cancel that is refused is not kept for later, so cancel again once the Endpoint is back, if the install is still Running. Cancelling an install that already has a cancel requested changes nothing. A cancel that is accepted is in the Audit log (`cancel_software_install`); a refusal is not. An accepted cancel that did not reach the Endpoint (its connection had just dropped) is sent again when its Agent reconnects, while the install is still Running; it is in the Audit log once. The Agent keeps the cancel on disk, so an Agent restart or a reconnect does not lose it.
 
 ## Lost installs
 
@@ -145,7 +145,7 @@ Each time an Agent connects it reports the installs it knows. A Running Software
 
 ## Automatic Software updates
 
-An Update policy with **Software updates** on (see [Patching](patching.md)) installs each Windows Endpoint's Software updates at the start of its window, before the Updates. The install is requested by `policy`, Holds apply, and it shows in the same lists and in the Audit log as any other. Failures, including *removed*, show only in the install's history. When the window closes first, the Server cancels the install (a cancel the Endpoint could not take is tried again once it can), and what was cancelled is tried in the next window.
+An Update policy with **Software updates** on (see [Patching](patching.md)) installs each Windows Endpoint's Software updates at the start of its window, before the Updates. The install is requested by `policy`, Holds apply, and it shows in the same lists and in the Audit log as any other. Failures, including *removed*, show only in the install's history. When the window closes first, the Server cancels the install (a cancel the Endpoint could not take is tried again once it can, and an accepted one that did not reach it is sent again when its Agent reconnects, as above), and what was cancelled is tried in the next window.
 
 ## Install across an Environment
 
