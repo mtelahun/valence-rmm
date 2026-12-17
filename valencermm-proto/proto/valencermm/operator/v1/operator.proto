@@ -356,6 +356,8 @@ message UpdatePolicy {
   uint32 stale_days = 10;
   // Install the Software updates automatically, before the Updates, in each window.
   bool software_updates = 11;
+  // Days a non-held Software update may stay pending before the Endpoint is Behind; 0 = off.
+  uint32 software_behind_days = 12;
 }
 
 message GetUpdatePolicyRequest {
@@ -572,6 +574,8 @@ enum BehindReason {
   BEHIND_REASON_SCHEDULED_PATCHING = 2;
   // The Update list was last refreshed more than `stale_days` ago.
   BEHIND_REASON_LIST_STALE = 3;
+  // A non-held Software update has been pending longer than `software_behind_days`.
+  BEHIND_REASON_SOFTWARE_TOO_LONG = 4;
 }
 
 message Compliance {
@@ -586,6 +590,8 @@ message Compliance {
   // The thresholds the state was computed with.
   uint32 behind_days = 6;
   uint32 stale_days = 7;
+  // 0 = off.
+  uint32 software_behind_days = 8;
 }
 
 message SetEndpointAlertSettingsRequest {
@@ -625,6 +631,8 @@ enum NotificationKind {
   NOTIFICATION_KIND_DISK_BACK_TO_NORMAL = 13;
   NOTIFICATION_KIND_SERVICE_DOWN = 14;
   NOTIFICATION_KIND_SERVICE_BACK_UP = 15;
+  NOTIFICATION_KIND_APPLICATION_REMOVED = 16;
+  NOTIFICATION_KIND_APPLICATION_BACK = 17;
 }
 
 message Notification {
@@ -682,6 +690,7 @@ enum AlertKind {
   ALERT_KIND_HIGH_MEMORY = 5;
   ALERT_KIND_DISK_ALMOST_FULL = 6;
   ALERT_KIND_SERVICE_DOWN = 7;
+  ALERT_KIND_APPLICATION_REMOVED = 8;
 }
 
 message Alert {

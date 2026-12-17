@@ -29,13 +29,16 @@ Changes apply when the Agent next reconnects. The Endpoint's **Overview** shows 
 | Kind | Opens when | Resolves when | Severity |
 |---|---|---|---|
 | offline | the Endpoint has been Offline longer than its threshold (default 15 minutes) | it is Online again | warning |
-| behind | the Endpoint is Behind on Updates ([Compliance](patching.md#compliance)) | it is Compliant again | warning |
+| behind | the Endpoint is Behind on Updates ([Compliance](patching.md#compliance)), including a Software update pending longer than `--software-behind-days` | it is Compliant again | warning |
 | not back after reboot | an Update Install rebooted it and it did not return within 30 minutes | it returns or is Online again | error |
 | high CPU, high memory | the 15-minute average is at or over the threshold (default 90%, needs at least 10 Samples) | it is 5 points under | warning |
 | disk almost full | the fullest disk in the latest Sample is at or over the threshold (default 90%) | it is 5 points under | warning |
 | service down | a watched service is reported not running in 2 Samples in a row | it runs again or is no longer watched | warning |
+| application removed | an automatic [Software install](software.md#install-or-upgrade-software) (the Update policy's *Software updates* setting) leaves an application removed: its upgrade failed and winget no longer lists it | a later Software install installs it again, or an Operator resolves it | error |
 
 There is at most one open Alert of each kind per Endpoint (per service, for service down), so one outage is one Alert.
+
+**Application removed.** The Alert names the application (its winget id) in the message. It is opened for finished installs of the last 7 days, once per install and application: resolving it, by hand or by a later install that leaves the application installed, upgraded or already up to date, does not open it again for the same install. Installs an Operator started, and failed, timed-out, not-found or lost results, open nothing. Two Notifications go with it, *application removed* ("<id> was removed by an automatic Software install") and *application back* ("<id> is installed again"), to the dashboard, webhooks and email like the others. An Endpoint with alerts off, or Revoked, opens none and resolves an open one silently. Filter with `valencermm alert list --kind application-removed`.
 
 **Thresholds:** an Admin sets the Environment's offline threshold (minutes) and resource thresholds (%) on its **Alerts** tab; 0 turns a resource kind off. One Endpoint can override the offline threshold on its own **Alerts** tab; an empty field means the Environment default. An Endpoint can also override each resource threshold (CPU, memory, disk): empty is the Environment's, 0 is off for this Endpoint, otherwise 50 to 99. The override wins both ways, so it can turn a kind on where the Environment's is 0. On the Endpoint's **Alerts** tab, the CPU, memory and disk fields show the Environment's value as a hint while empty. Type a percent and **Save** to override, or empty a field and **Save** to go back to the Environment's. Saving keeps **Alerts on** and the other fields as they are.
 

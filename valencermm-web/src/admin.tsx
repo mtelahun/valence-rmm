@@ -4,7 +4,7 @@ import { UpdateSelection } from "./gen/valencermm/common/v1/common_pb";
 import { UpdateRebootPolicy, type CreatePairingTokenResponse, type Environment, type EnvironmentWebhook, type OperatorInfo, type PairingToken, type UpdatePolicy } from "./gen/valencermm/operator/v1/operator_pb";
 import { AuditLog } from "./audit";
 import { InstallSoftwareOnEnvironment, RunOnEnvironment } from "./batch";
-import { all, api, message, needsLogin, PERCENT_ERROR, POLICY_DAYS_ERROR, policyDays, policyStatusLines, THRESHOLD_ERROR, thresholdMinutes, thresholdPercent, when } from "./api";
+import { all, api, message, needsLogin, PERCENT_ERROR, POLICY_DAYS_ERROR, policyDays, policyStatusLines, softwareBehindDays, THRESHOLD_ERROR, thresholdMinutes, thresholdPercent, when } from "./api";
 
 // Same one-liners as `valencermm pairing-token create` (valencermm-cli/src/main.rs).
 const RELEASES = "https://github.com/mtelahun/valence-rmm/releases/latest/download";
@@ -273,6 +273,7 @@ type PolicyForm = {
   behindWindows: string;
   staleDays: string;
   softwareUpdates: boolean;
+  softwareBehindDays: string;
 };
 
 const EMPTY_POLICY: PolicyForm = {
@@ -287,6 +288,7 @@ const EMPTY_POLICY: PolicyForm = {
   behindWindows: "",
   staleDays: "",
   softwareUpdates: false,
+  softwareBehindDays: "",
 };
 
 function UpdatePolicySettings({ environment, failed }: { environment: Environment; failed: (e: unknown) => void }) {
@@ -320,6 +322,7 @@ function UpdatePolicySettings({ environment, failed }: { environment: Environmen
       behindWindows: p.behindWindows.toString(),
       staleDays: p.staleDays.toString(),
       softwareUpdates: p.softwareUpdates,
+      softwareBehindDays: p.softwareBehindDays === 0 ? "" : p.softwareBehindDays.toString(),
     });
   };
   useEffect(() => {
@@ -349,8 +352,9 @@ function UpdatePolicySettings({ environment, failed }: { environment: Environmen
     const behindDays = policyDays(form.behindDays);
     const behindWindows = policyDays(form.behindWindows);
     const staleDays = policyDays(form.staleDays);
-    setInvalid(behindDays === undefined || behindWindows === undefined || staleDays === undefined);
-    if (behindDays === undefined || behindWindows === undefined || staleDays === undefined) return;
+    const softwareDays = softwareBehindDays(form.softwareBehindDays);
+    setInvalid(behindDays === undefined || behindWindows === undefined || staleDays === undefined || softwareDays === undefined);
+    if (behindDays === undefined || behindWindows === undefined || staleDays === undefined || softwareDays === undefined) return;
     const policy = {
       enabled: form.enabled,
       days: form.days,
@@ -363,6 +367,7 @@ function UpdatePolicySettings({ environment, failed }: { environment: Environmen
       behindWindows,
       staleDays,
       softwareUpdates: form.softwareUpdates,
+      softwareBehindDays: softwareDays,
     };
     api
       .setUpdatePolicy({ environmentId: environment.id, policy })
@@ -435,6 +440,10 @@ function UpdatePolicySettings({ environment, failed }: { environment: Environmen
         <label>
           Days before the Update list is stale
           <input inputMode="numeric" value={form.staleDays} onInput={(e) => { edit({ staleDays: e.currentTarget.value }); }} />
+        </label>
+        <label>
+          Days a Software update may stay pending before the Endpoint is Behind (empty = off)
+          <input inputMode="numeric" value={form.softwareBehindDays} onInput={(e) => { edit({ softwareBehindDays: e.currentTarget.value }); }} />
         </label>
         <button type="submit" disabled={!loaded}>
           Save

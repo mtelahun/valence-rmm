@@ -100,12 +100,12 @@ pub struct Change {
     pub last_seen_at: DateTime<Utc>,
     /// Some for "back online".
     pub offline_seconds: Option<i64>,
-    /// What was measured, for the resource kinds; the service and its state, for the service kinds.
+    /// What was measured, for the resource kinds; the service and its state, for the service kinds; the application and id, for the application kinds.
     pub detail: Option<String>,
 }
 
 /// Every kind in digest order, with its title (capitalised in the body).
-pub(crate) const KINDS: [(NotificationKind, &str); 15] = [
+pub(crate) const KINDS: [(NotificationKind, &str); 17] = [
     (NotificationKind::WentOffline, "went offline"),
     (NotificationKind::BackOnline, "back online"),
     (NotificationKind::WentBehind, "went behind"),
@@ -130,6 +130,8 @@ pub(crate) const KINDS: [(NotificationKind, &str); 15] = [
     (NotificationKind::DiskBackToNormal, "disk back to normal"),
     (NotificationKind::ServiceDown, "service down"),
     (NotificationKind::ServiceBackUp, "service back up"),
+    (NotificationKind::ApplicationRemoved, "application removed"),
+    (NotificationKind::ApplicationBack, "application back"),
 ];
 
 /// Replaces control characters (CR and LF included) so a name cannot add lines or headers.
@@ -449,6 +451,33 @@ mod tests {
         assert!(body.starts_with("High CPU:\n- a (CPU averaged 97% at "));
         assert!(body.contains("Disk almost full:\n- b (/var is 95% full at "));
         assert!(body.contains("Memory back to normal:\n- c (memory averaged 40% at "));
+    }
+
+    #[test]
+    fn application_kinds_name_the_endpoint_and_the_id() {
+        let change = |kind, d: &str| Change {
+            detail: Some(d.into()),
+            ..of("web1", kind)
+        };
+        let (subject, body) = digest(
+            "lab",
+            "https://rmm.example.com",
+            &[
+                change(
+                    NotificationKind::ApplicationRemoved,
+                    "A.A was removed by an automatic Software install",
+                ),
+                change(NotificationKind::ApplicationBack, "A.A is installed again"),
+            ],
+        );
+        assert_eq!(
+            subject,
+            "lab: 1 Endpoint application removed, 1 application back"
+        );
+        assert!(body.contains(
+            "Application removed:\n- web1 (A.A was removed by an automatic Software install at "
+        ));
+        assert!(body.contains("Application back:\n- web1 (A.A is installed again at "));
     }
 
     #[test]

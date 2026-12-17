@@ -10,7 +10,7 @@ use valencermm_proto::operator::v1::{
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::holds::matching_hold;
+use crate::holds::{matching_hold, matching_winget_hold};
 use crate::operator_service::{hold_from_row, HoldRow, HOLD_SELECT};
 
 /// The Environment's thresholds, in days.
@@ -19,6 +19,8 @@ pub struct Thresholds {
     pub stale_days: u32,
     /// Consecutive missed Update windows that make an Endpoint Behind (0: never).
     pub behind_windows: u32,
+    /// Days a non-held Software update may stay pending (0: off).
+    pub software_behind_days: u32,
 }
 
 /// What is stored about one Endpoint.
@@ -32,6 +34,8 @@ pub struct Stored<'a> {
     pub missed_in_a_row: u32,
     /// Pending Updates as (install key, security, first seen).
     pub pending: &'a [(String, Option<bool>, DateTime<Utc>)],
+    /// Software updates as (winget id, first seen); only for an Endpoint that reports them.
+    pub software: &'a [(String, DateTime<Utc>)],
 }
 
 pub fn compute(stored: &Stored, holds: &[Hold], t: &Thresholds, now: DateTime<Utc>) -> Compliance {
@@ -61,6 +65,14 @@ pub fn compute(stored: &Stored, holds: &[Hold], t: &Thresholds, now: DateTime<Ut
     {
         reasons.push(BehindReason::ScheduledPatching);
     }
+    if t.software_behind_days > 0
+        && stored.software.iter().any(|(id, first)| {
+            now - *first > Duration::days(t.software_behind_days.into())
+                && matching_winget_hold(holds, id, now).is_none()
+        })
+    {
+        reasons.push(BehindReason::SoftwareTooLong);
+    }
     let state = if !reasons.is_empty() {
         ComplianceState::Behind
     } else if stored.refreshed_at.is_none() || stored.last_check_failed {
@@ -79,6 +91,7 @@ pub fn compute(stored: &Stored, holds: &[Hold], t: &Thresholds, now: DateTime<Ut
         }),
         behind_days: t.behind_days,
         stale_days: t.stale_days,
+        software_behind_days: t.software_behind_days,
     }
 }
 
@@ -123,9 +136,17 @@ pub async fn load(
     .bind(ids)
     .fetch_all(pool)
     .await?;
+    let software: Vec<(Uuid, String, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT u.endpoint_id, u.winget_id, u.first_seen_at FROM software_updates u
+         JOIN endpoints e ON e.id = u.endpoint_id
+         WHERE u.endpoint_id = ANY($1) AND e.software_updates_state = 2",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await?;
     let env_ids: Vec<Uuid> = stored.iter().map(|s| s.1).collect();
-    let policies: Vec<(Uuid, i32, i32, i32, bool)> = sqlx::query_as(
-        "SELECT environment_id, behind_days, stale_days, behind_windows, enabled FROM update_policies
+    let policies: Vec<(Uuid, i32, i32, i32, bool, i32)> = sqlx::query_as(
+        "SELECT environment_id, behind_days, stale_days, behind_windows, enabled, software_behind_days FROM update_policies
          WHERE environment_id = ANY($1)",
     )
     .bind(&env_ids)
@@ -152,11 +173,11 @@ pub async fn load(
     Ok(stored
         .iter()
         .map(|(id, env, refreshed_at, behind_since, failed)| {
-            let (behind_days, stale_days, behind_windows, enabled) = policies
+            let (behind_days, stale_days, behind_windows, enabled, software_behind_days) = policies
                 .iter()
                 .find(|p| p.0 == *env)
-                .map_or((14, 7, 2, false), |p| {
-                    (p.1 as u32, p.2 as u32, p.3 as u32, p.4)
+                .map_or((14, 7, 2, false, 0), |p| {
+                    (p.1 as u32, p.2 as u32, p.3 as u32, p.4, p.5 as u32)
                 });
             let (last_run_failed, missed_in_a_row) = if enabled {
                 let runs: Vec<_> = runs
@@ -172,6 +193,11 @@ pub async fn load(
                 .iter()
                 .filter(|p| p.0 == *id)
                 .map(|p| (p.1.clone(), p.2, p.3))
+                .collect();
+            let software: Vec<(String, DateTime<Utc>)> = software
+                .iter()
+                .filter(|u| u.0 == *id)
+                .map(|u| (u.1.clone(), u.2))
                 .collect();
             let holds: Vec<Hold> = holds
                 .iter()
@@ -189,12 +215,14 @@ pub async fn load(
                     last_run_failed,
                     missed_in_a_row,
                     pending: &pending,
+                    software: &software,
                 },
                 &holds,
                 &Thresholds {
                     behind_days,
                     stale_days,
                     behind_windows,
+                    software_behind_days,
                 },
                 now,
             );
@@ -211,6 +239,7 @@ mod tests {
         behind_days: 14,
         stale_days: 7,
         behind_windows: 2,
+        software_behind_days: 0,
     };
 
     fn now() -> DateTime<Utc> {
@@ -259,6 +288,7 @@ mod tests {
             last_run_failed: false,
             missed_in_a_row: 0,
             pending: &pending,
+            software: &[],
         };
         compute(&stored, holds, &T, now())
     }
@@ -368,6 +398,7 @@ mod tests {
             last_run_failed: false,
             missed_in_a_row: 0,
             pending: &pending,
+            software: &[],
         };
         let c = compute(&stored, &[hold("curl")], &T, now());
         assert_eq!(c.state, ComplianceState::Compliant as i32);
@@ -388,6 +419,7 @@ mod tests {
             last_run_failed: failed,
             missed_in_a_row: missed,
             pending: &[],
+            software: &[],
         };
         compute(&stored, &[], &T, now())
     }
@@ -424,6 +456,7 @@ mod tests {
             last_run_failed: false,
             missed_in_a_row: 5,
             pending: &[],
+            software: &[],
         };
         let c = compute(&stored, &[], &t, now());
         assert_eq!(c.state, ComplianceState::Compliant as i32);
@@ -448,6 +481,120 @@ mod tests {
         );
         assert_eq!(scheduled_facts(&[(1, None), (3, None)]), (false, 0));
         assert_eq!(scheduled_facts(&[]), (false, 0));
+    }
+
+    fn winget_hold(id: &str) -> Hold {
+        Hold {
+            os: valencermm_proto::operator::v1::HoldOs::Winget.into(),
+            r#match: id.into(),
+            ..Default::default()
+        }
+    }
+
+    /// Software updates first seen `(id, seconds ago)` with a threshold of 3 days.
+    fn software(updates: &[(&str, i64)], holds: &[Hold], days: u32) -> Compliance {
+        let software: Vec<_> = updates
+            .iter()
+            .map(|(id, secs)| (id.to_string(), now() - Duration::seconds(*secs)))
+            .collect();
+        let stored = Stored {
+            refreshed_at: ago(0),
+            behind_since: None,
+            last_check_failed: false,
+            last_run_failed: false,
+            missed_in_a_row: 0,
+            pending: &[],
+            software: &software,
+        };
+        let t = Thresholds {
+            software_behind_days: days,
+            ..T
+        };
+        compute(&stored, holds, &t, now())
+    }
+
+    const DAY: i64 = 86_400;
+
+    #[test]
+    fn software_update_too_long() {
+        // Exactly S days is not Behind; a second more is.
+        let c = software(&[("A.A", 3 * DAY)], &[], 3);
+        assert_eq!(c.state, ComplianceState::Compliant as i32);
+        assert_eq!(c.software_behind_days, 3);
+        let c = software(&[("A.A", 3 * DAY + 1)], &[], 3);
+        assert_eq!(c.state, ComplianceState::Behind as i32);
+        assert_eq!(reasons(&c), [BehindReason::SoftwareTooLong]);
+        // Under S days, and off.
+        assert!(reasons(&software(&[("A.A", DAY)], &[], 3)).is_empty());
+        assert!(reasons(&software(&[("A.A", 30 * DAY)], &[], 0)).is_empty());
+    }
+
+    #[test]
+    fn held_software_update_does_not_count() {
+        let held = [winget_hold("A.A")];
+        let c = software(&[("A.A", 9 * DAY)], &held, 3);
+        assert_eq!(c.state, ComplianceState::Compliant as i32);
+        assert_eq!(c.held_count, 0);
+        // A second, unheld id still counts.
+        let c = software(&[("A.A", 9 * DAY), ("B.B", 9 * DAY)], &held, 3);
+        assert_eq!(reasons(&c), [BehindReason::SoftwareTooLong]);
+    }
+
+    /// Compliance of an Endpoint with one Software update first seen 10 days ago and S = 3.
+    async fn load_software(
+        pool: &PgPool,
+        state: Option<i32>,
+        rows: bool,
+        sw_setting: bool,
+    ) -> Compliance {
+        let (env, ep) = (Uuid::now_v7(), Uuid::now_v7());
+        sqlx::query("INSERT INTO environments (id, name) VALUES ($1, $1::text)")
+            .bind(env)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO endpoints (id, environment_id, hostname, update_metadata_refreshed_at, software_updates_state) VALUES ($1, $2, 'a', now(), $3)")
+            .bind(ep)
+            .bind(env)
+            .bind(state)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO update_policies (environment_id, software_behind_days, software_updates) VALUES ($1, 3, $2)")
+            .bind(env)
+            .bind(sw_setting)
+            .execute(pool)
+            .await
+            .unwrap();
+        if rows {
+            sqlx::query("INSERT INTO software_updates (endpoint_id, winget_id, name, installed, available, source, first_seen_at) VALUES ($1, 'A.A', 'A', '1', '2', 'winget', now() - interval '10 days')")
+                .bind(ep)
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+        load(pool, &[ep], Utc::now())
+            .await
+            .unwrap()
+            .remove(&ep)
+            .unwrap()
+    }
+
+    #[sqlx::test]
+    async fn load_software_reason(pool: PgPool) {
+        let behind = vec![BehindReason::SoftwareTooLong];
+        // Whatever the install setting says.
+        for setting in [true, false] {
+            let c = load_software(&pool, Some(2), true, setting).await;
+            assert_eq!(c.state, ComplianceState::Behind as i32);
+            assert_eq!(reasons(&c), behind);
+            assert_eq!(c.software_behind_days, 3);
+        }
+        // Not known, never reported, or no rows: no reason.
+        for (state, rows) in [(Some(1), true), (None, true), (Some(2), false)] {
+            let c = load_software(&pool, state, rows, true).await;
+            assert_eq!(c.state, ComplianceState::Compliant as i32);
+        }
     }
 
     async fn load_one(

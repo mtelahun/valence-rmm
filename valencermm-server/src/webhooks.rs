@@ -846,6 +846,29 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn webhook_json_names_the_application_kind() {
+        let change = Change {
+            endpoint_id: Uuid::nil(),
+            hostname: "web1".into(),
+            kind: valencermm_proto::operator::v1::NotificationKind::ApplicationRemoved,
+            last_seen_at: "2026-01-02T03:04:05Z".parse().unwrap(),
+            offline_seconds: None,
+            detail: Some("A.A was removed by an automatic Software install".into()),
+        };
+        let v: serde_json::Value = serde_json::from_str(&payload(
+            Format::Json,
+            "lab",
+            "https://rmm.example.com",
+            &[change],
+        ))
+        .unwrap();
+        assert_eq!(v["changes"][0]["kind"], "application removed");
+        assert!(v["text"].as_str().unwrap().contains(
+            "web1 (A.A was removed by an automatic Software install at 2026-01-02 03:04 UTC)"
+        ));
+    }
+
+    #[test]
     fn webhook_slack_text_escapes_angle_brackets_and_ampersands() {
         let change = Change {
             endpoint_id: Uuid::nil(),

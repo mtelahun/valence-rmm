@@ -4,6 +4,7 @@
 
 ### Added
 
+- Software updates count toward Compliance: `--software-behind-days <S|off>` on `env policy set` (and a field in the policy form) makes an Endpoint Behind when a non-held Software update has been pending more than S days. A new application removed Alert, with two Notifications, opens when an automatic Software install leaves an application removed.
 - Installs the Agent has no record of end as Lost: the Agent reports its installs on each
   connection (protocol 7), and the Server ends the unlisted Running Software installs and
   Requested or Running Update Installs of an earlier connection.

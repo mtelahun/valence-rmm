@@ -199,6 +199,35 @@ async fn operator_pairs_an_agent_and_runs_a_command(pool: PgPool) {
             r.json(&["env", "policy", "show", "lab"])["software_updates"],
             true
         );
+        // The Software update threshold: stored, kept when not given, off sends 0, bad values refused.
+        let policy = |extra: &[&str]| {
+            let mut args = vec![
+                "env", "policy", "set", "lab", "--days", "mon", "--start", "02:00", "--length", "4",
+            ];
+            args.extend(extra);
+            args.into_iter().map(String::from).collect::<Vec<_>>()
+        };
+        let set = |extra: &[&str]| {
+            let args = policy(extra);
+            r.json(&args.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        assert_eq!(set(&[])["software_behind_days"], 0);
+        assert_eq!(
+            set(&["--software-behind-days", "5"])["software_behind_days"],
+            5
+        );
+        assert_eq!(set(&[])["software_behind_days"], 5);
+        let shown = r.cli(&["env", "policy", "show", "lab"]);
+        assert!(String::from_utf8_lossy(&shown.stdout).contains("software_behind_days  5"));
+        assert_eq!(
+            set(&["--software-behind-days", "off"])["software_behind_days"],
+            0
+        );
+        for bad in ["0", "3651"] {
+            let args = policy(&["--software-behind-days", bad]);
+            let out = r.cli(&args.iter().map(String::as_str).collect::<Vec<_>>());
+            assert!(!out.status.success(), "{bad} is refused");
+        }
         let hook = r.json(&[
             "env",
             "webhook",

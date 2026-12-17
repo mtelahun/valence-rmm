@@ -367,12 +367,13 @@ impl OperatorService for OperatorApi {
         sqlx::query(
             "INSERT INTO update_policies
                  (environment_id, enabled, days, start_time, length_hours, selection, reboot, timezone,
-                  behind_days, behind_windows, stale_days, software_updates)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                  behind_days, behind_windows, stale_days, software_updates, software_behind_days)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
              ON CONFLICT (environment_id) DO UPDATE SET
                  enabled = $2, days = $3, start_time = $4, length_hours = $5,
                  selection = $6, reboot = $7, timezone = $8,
-                 behind_days = $9, behind_windows = $10, stale_days = $11, software_updates = $12",
+                 behind_days = $9, behind_windows = $10, stale_days = $11, software_updates = $12,
+                 software_behind_days = $13",
         )
         .bind(id)
         .bind(policy.enabled)
@@ -386,6 +387,7 @@ impl OperatorService for OperatorApi {
         .bind(policy.behind_windows as i32)
         .bind(policy.stale_days as i32)
         .bind(policy.software_updates)
+        .bind(policy.software_behind_days as i32)
         .execute(&mut *tx)
         .await
         .map_err(internal)?;
@@ -3212,6 +3214,9 @@ fn validate_update_policy(p: &UpdatePolicy) -> Result<chrono::NaiveTime, Status>
             return Err(bad("compliance thresholds must be 1 to 3650"));
         }
     }
+    if p.software_behind_days > 3650 {
+        return Err(bad("software_behind_days must be 0 (off) or 1 to 3650"));
+    }
     Ok(start)
 }
 
@@ -3222,6 +3227,7 @@ fn update_policy_json(p: &UpdatePolicy) -> serde_json::Value {
         "timezone": p.timezone, "behind_days": p.behind_days,
         "behind_windows": p.behind_windows, "stale_days": p.stale_days,
         "software_updates": p.software_updates,
+        "software_behind_days": p.software_behind_days,
     })
 }
 
@@ -3237,6 +3243,7 @@ type UpdatePolicyRow = (
     i32,
     i32,
     bool,
+    i32,
 );
 
 /// The stored policy, or the defaults when the Environment has none.
@@ -3246,28 +3253,40 @@ async fn load_update_policy<'e>(
 ) -> Result<UpdatePolicy, sqlx::Error> {
     let row: Option<UpdatePolicyRow> = sqlx::query_as(
         "SELECT enabled, days, start_time, length_hours, selection, reboot, timezone,
-                behind_days, behind_windows, stale_days, software_updates
+                behind_days, behind_windows, stale_days, software_updates, software_behind_days
          FROM update_policies WHERE environment_id = $1",
     )
     .bind(id)
     .fetch_optional(db)
     .await?;
     Ok(match row {
-        Some((enabled, days, start, hours, selection, reboot, timezone, n, k, m, software)) => {
-            UpdatePolicy {
-                enabled,
-                days: days.into_iter().map(|d| d as u32).collect(),
-                start_time: start.format("%H:%M").to_string(),
-                length_hours: hours as u32,
-                selection: selection.into(),
-                reboot: reboot.into(),
-                timezone,
-                behind_days: n as u32,
-                behind_windows: k as u32,
-                stale_days: m as u32,
-                software_updates: software,
-            }
-        }
+        Some((
+            enabled,
+            days,
+            start,
+            hours,
+            selection,
+            reboot,
+            timezone,
+            n,
+            k,
+            m,
+            software,
+            sw_days,
+        )) => UpdatePolicy {
+            enabled,
+            days: days.into_iter().map(|d| d as u32).collect(),
+            start_time: start.format("%H:%M").to_string(),
+            length_hours: hours as u32,
+            selection: selection.into(),
+            reboot: reboot.into(),
+            timezone,
+            behind_days: n as u32,
+            behind_windows: k as u32,
+            stale_days: m as u32,
+            software_updates: software,
+            software_behind_days: sw_days as u32,
+        },
         None => UpdatePolicy {
             enabled: false,
             days: Vec::new(),
@@ -3280,6 +3299,7 @@ async fn load_update_policy<'e>(
             behind_windows: 2,
             stale_days: 7,
             software_updates: false,
+            software_behind_days: 0,
         },
     })
 }
@@ -3375,6 +3395,10 @@ fn alert(
             5 => format!("{hostname} has high memory use: {}.", detail.unwrap_or_default()),
             6 => format!("{hostname} is almost out of disk space: {}.", detail.unwrap_or_default()),
             7 => format!("{hostname}: service {} is not running.", detail.unwrap_or_default()),
+            8 => format!(
+                "{hostname}: {} was removed by a failed automatic Software install.",
+                detail.unwrap_or_default()
+            ),
             _ => format!(
                 "{hostname} has been offline since {}",
                 last_seen_at.format("%Y-%m-%d %H:%M UTC")
@@ -4491,6 +4515,10 @@ mod tests {
             "h has not come back since its reboot, and did not return within 30 minutes."
         );
         assert_eq!(msg(4), "h has high CPU: CPU averaged 97% over 15 minutes.");
+        assert_eq!(
+            msg(8),
+            "h: CPU averaged 97% over 15 minutes was removed by a failed automatic Software install."
+        );
     }
 
     const PASSWORD: &str = "correct horse battery";
@@ -9967,6 +9995,7 @@ mod tests {
             behind_windows: 3,
             stale_days: 10,
             software_updates: true,
+            software_behind_days: 5,
         };
         let set = |token: &str, id: Uuid, policy: UpdatePolicy| {
             authed(
@@ -9991,6 +10020,7 @@ mod tests {
         assert!((1..=8).contains(&p.length_hours));
         assert_eq!((p.behind_days, p.behind_windows, p.stale_days), (14, 2, 7));
         assert!(!p.software_updates);
+        assert_eq!(p.software_behind_days, 0);
 
         // Rejections store nothing.
         let with = |f: &dyn Fn(&mut UpdatePolicy)| {
@@ -10012,6 +10042,7 @@ mod tests {
             with(&|p| p.behind_windows = 0),
             with(&|p| p.stale_days = 0),
             with(&|p| p.stale_days = 3651),
+            with(&|p| p.software_behind_days = 3651),
         ] {
             assert_eq!(
                 code(client.set_update_policy(set(&bob, env, bad)).await),
@@ -10071,6 +10102,8 @@ mod tests {
         assert_eq!(audit[0].3["stale_days"], 10);
         assert_eq!(audit[0].2["software_updates"], false);
         assert_eq!(audit[0].3["software_updates"], true);
+        assert_eq!(audit[0].2["software_behind_days"], 0);
+        assert_eq!(audit[0].3["software_behind_days"], 5);
         assert_eq!(audit[1].2["enabled"], true);
         assert_eq!(audit[1].3["enabled"], false);
 
@@ -11615,6 +11648,7 @@ mod tests {
             behind_windows: 3,
             stale_days: 10,
             software_updates: true,
+            software_behind_days: 5,
         };
         let set = |policy: UpdatePolicy| {
             authed(
