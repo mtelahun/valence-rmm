@@ -23,6 +23,9 @@
 - A Software install cancel that was accepted but never reached the Endpoint, because its
   connection had just dropped, is sent again when its Agent reconnects, while the install is
   still Running.
+- One Agent that stays connected but stops reading no longer delays scheduled work for other
+  Endpoints. Installs, cancels and Agent updates for it are handled as if the Endpoint were
+  Offline.
 
 ## 0.4.2 - 2026-12-11
 

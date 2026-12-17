@@ -40,7 +40,7 @@ Each time an Agent connects it reports the installs it knows. An Update Install 
 
 ## Schedule installs with an Update policy
 
-Each Environment can have one Update policy: on which days, from what time and for how long Updates may install. During each window the Server starts one Update Install on every Online Endpoint of the Environment, retrying busy ones every 15 minutes. Times are in each Endpoint's own timezone; the policy's timezone is used for Endpoints that report none.
+Each Environment can have one Update policy: on which days, from what time and for how long Updates may install. During each window the Server starts one Update Install on every Online Endpoint of the Environment, retrying busy ones every 15 minutes. It skips an Endpoint that is connected but is not taking messages, like an Offline one, and tries again on the next pass (every minute) while the window is open. Times are in each Endpoint's own timezone; the policy's timezone is used for Endpoints that report none.
 
 **Web UI:** the Environment's **Update policy** tab shows the next window, the last window's results and the one in progress, above a form for the whole policy: on or off, days, start time, length (1 to 8 hours), all or security Updates, reboot (never or if required), timezone, **Software updates** and the Compliance thresholds. From an Endpoint, **Edit policy** on its **Scheduled patching** tab opens this tab.
 
