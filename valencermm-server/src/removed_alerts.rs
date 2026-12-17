@@ -76,7 +76,12 @@ pub async fn check_removed_alerts<'a>(
                     OR (i.finished_at > $3
                         AND NOT EXISTS (SELECT 1 FROM alerts h
                                         WHERE h.software_install_id = i.id
-                                          AND h.detail = r AND h.kind = $2)))
+                                          AND h.detail = r AND h.kind = $2)
+                        -- the same application's Alert from another install is open: the insert
+                        -- would do nothing
+                        AND NOT EXISTS (SELECT 1 FROM alerts o
+                                        WHERE o.endpoint_id = i.endpoint_id AND o.detail = r
+                                          AND o.kind = $2 AND o.resolved_at IS NULL)))
          ) q
          WHERE (alert_id IS NOT NULL AND (NOT active OR back))
             OR (alert_id IS NULL AND active AND NOT back)
