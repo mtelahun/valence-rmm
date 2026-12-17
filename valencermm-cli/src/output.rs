@@ -479,6 +479,9 @@ fn software_install_cancel_text(r: &SoftwareInstallRecord) -> Option<String> {
     let at = time(r.cancelled_at.as_ref());
     Some(if r.status == SoftwareInstallStatus::Running as i32 {
         format!("cancel requested by {by} at {at}")
+    } else if r.status == SoftwareInstallStatus::Lost as i32 {
+        // Never confirmed: the Agent has no record of it.
+        format!("cancel was requested by {by} at {at}")
     } else {
         format!("cancelled by {by} at {at}")
     })
@@ -1058,5 +1061,12 @@ mod tests {
         cancelled.status = finished as i32;
         let text = render_software_install(&cancelled, false);
         assert!(text.contains("cancelled by ann at 2023-11-14"), "{text}");
+        cancelled.status = S::Lost as i32;
+        let text = render_software_install(&cancelled, false);
+        assert!(
+            text.contains("cancel was requested by ann at 2023-11-14"),
+            "{text}"
+        );
+        assert!(!text.contains("cancelled by ann"), "{text}");
     }
 }
