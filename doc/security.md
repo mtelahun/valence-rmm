@@ -30,6 +30,8 @@ Agents connect to the Agent port (7443) with mutual TLS: both sides present cert
 
 After Hello, an Agent at protocol 7 or later sends one install report per Session: the ids of the installs it knows. The Server uses it only for that Endpoint's own records: it ends (as Lost) the unfinished ones it does not list that were requested over an earlier Session (never one of a newer Session), and ignores ids it does not know. An Agent that cannot read its install state sends no report that Session. Older Agents send no report and nothing is ended for them. At the start of each Session the Server also sends at most one recorded cancel again, only for that Endpoint's own Running Software install; no Agent message triggers it.
 
+The Server never waits for an Agent to take an install, a cancel or an Agent update: when the connection has no room for the message, it is handled as if the Endpoint were Offline. One Agent that stays connected but stops reading cannot hold up work for the others.
+
 ### Operators
 
 The Operator port serves the web UI and the CLI over TLS with a certificate from a public CA. Passwords are stored as Argon2 hashes. Signing in gives a session token, stored on the Server only as a hash, that lasts 12 hours and ends at logout, on a password change or reset, or when the Operator is disabled.

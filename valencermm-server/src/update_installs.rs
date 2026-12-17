@@ -52,9 +52,10 @@ pub struct NewUpdateInstall {
     pub reboot: RebootPolicy,
 }
 
-/// Records the Update Install and sends it to the Endpoint's live Session. Never queued: an
-/// Offline Endpoint's record ends Skipped (Offline), and a second unfinished one for the same
-/// Endpoint ends Rejected (busy); neither is sent. Returns the record's id and status.
+/// Records the Update Install and sends it to the Endpoint's live Session. Never queued: the
+/// record of an Offline Endpoint, or of one whose channel is full, ends Skipped (Offline), and a
+/// second unfinished one for the same Endpoint ends Rejected (busy); neither is sent. Returns the
+/// record's id and status.
 pub async fn request(
     pool: &PgPool,
     sessions: &Sessions,
@@ -173,8 +174,9 @@ pub async fn request(
             },
         )),
     };
-    if outbound.send(Ok(message)).await.is_err() {
-        // The Session closed between lookup and send: it never reached the Agent.
+    if outbound.try_send(Ok(message)).is_err() {
+        // The Session closed between lookup and send, or its channel is full (never waits for an
+        // Agent that does not read its stream): it never reached the Agent.
         let mut tx = pool.begin().await?;
         set_status(&mut *tx, id, UpdateInstallStatus::SkippedOffline).await?;
         sqlx::query(
@@ -864,5 +866,31 @@ mod tests {
                 .unwrap(),
             before as i64
         );
+    }
+
+    #[sqlx::test]
+    async fn an_agent_that_does_not_read_is_skipped_offline_at_once(pool: PgPool) {
+        let (_, ep) = endpoint(&pool).await;
+        let sessions = Sessions::default();
+        let (mut rx, _reg) = online(&sessions, ep, 2);
+        sessions.fill(ep);
+        let (id, status) = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            request(&pool, &sessions, new(ep, UpdateSelection::All)),
+        )
+        .await
+        .expect("never waits for the Agent")
+        .unwrap();
+        assert_eq!(status, UpdateInstallStatus::SkippedOffline);
+        assert_eq!(
+            status_of(&pool, id).await,
+            UpdateInstallStatus::SkippedOffline as i16
+        );
+        let audited: Vec<String> = sqlx::query_scalar("SELECT detail->>'status' FROM audit_log")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(audited, ["UPDATE_INSTALL_STATUS_SKIPPED_OFFLINE"]);
+        assert!(crate::sessions::drain(&mut rx).is_empty());
     }
 }

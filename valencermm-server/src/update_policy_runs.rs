@@ -188,7 +188,7 @@ pub async fn run_policies(
             changed += set_state(pool, key, state, None, None).await?;
             continue;
         }
-        if !enabled || next_attempt.is_some_and(|t| t > now) || !sessions.is_online(id) {
+        if !enabled || next_attempt.is_some_and(|t| t > now) || !sessions.has_room(id) {
             continue;
         }
         if software {
@@ -226,7 +226,7 @@ pub async fn run_policies(
             Ok((_, UpdateInstallStatus::RejectedBusy)) => {
                 set_state(pool, key, PENDING, None, Some(now + BUSY_RETRY)).await?
             }
-            // Offline (a race), no supported inventory yet, or a Hold the Agent is too old to honour: try again next tick.
+            // Offline or a full channel (a race), no supported inventory yet, or a Hold the Agent is too old to honour: try again next tick.
             Ok(_)
             | Err(
                 RequestError::NotFound | RequestError::Unsupported | RequestError::HoldsUnsupported,
@@ -339,7 +339,7 @@ async fn software_step(
         .bind(install)
         .fetch_one(pool)
         .await?;
-    // A refusal (Offline or busy, raced) is no install of this window; try again.
+    // A refusal (Offline, full channel or busy, raced) is no install of this window; try again.
     if status == SoftwareInstallStatus::Running as i16
         || status == SoftwareInstallStatus::Finished as i16
     {
@@ -356,7 +356,8 @@ async fn software_step(
 }
 
 /// Cancels each automatic Software install still running after its window closed, whatever the
-/// run's state or the policy. A refused cancel (Offline, Agent too old) is tried again next pass.
+/// run's state or the policy. A refused cancel (Offline, full
+/// channel, Agent too old) is tried again next pass.
 async fn cancel_after_close(
     pool: &PgPool,
     sessions: &Sessions,
@@ -584,7 +585,9 @@ async fn set_state(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sessions::drain;
     use chrono::NaiveDate;
+    use valencermm_proto::agent::v1::server_message;
     use valencermm_proto::common::v1::{
         SoftwareInstallOutcome, SoftwareInstallResult, SoftwareInstallResultKind,
         UpdateInstallOutcome, UpdateInstallOutcomeKind,
@@ -1685,5 +1688,139 @@ mod tests {
         tick(&pool, &sessions, "2026-06-10T02:31:00Z").await;
         assert_eq!(sw(&pool, ep).await.len(), 1, "off at opening");
         assert_eq!(update_installs_of(&pool, ep).await, 1);
+    }
+
+    /// `tick`, failing instead of hanging when the pass waits for an Agent.
+    async fn tick_in_time(pool: &PgPool, sessions: &Sessions, now: &str) -> u64 {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            tick(pool, sessions, now),
+        )
+        .await
+        .expect("a pass never waits for an Agent")
+    }
+
+    async fn audits_of(pool: &PgPool, ep: Uuid, action: &str) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE target_id = $1 AND action = $2")
+            .bind(ep)
+            .bind(action)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    #[sqlx::test]
+    async fn an_agent_that_does_not_read_holds_up_no_other_endpoint(pool: PgPool) {
+        let (env, stuck) = endpoint(&pool).await;
+        let other = endpoint_in(&pool, env, "linux", "UTC").await;
+        let sessions = Sessions::default();
+        let (_stuck_rx, _stuck) = online_v(&sessions, stuck, 5);
+        let (mut rx, _other) = online_v(&sessions, other, 5);
+        sessions.fill(stuck);
+        tick_in_time(&pool, &sessions, OPEN).await;
+        assert_eq!(runs(&pool, other).await[0].0, STARTED);
+        let sent = drain(&mut rx);
+        assert!(
+            matches!(sent[..], [server_message::Message::UpdateInstall(_)]),
+            "got {sent:?}"
+        );
+
+        // The stuck one waits for a later pass, and no pass leaves a record.
+        for now in ["2026-06-03T02:31:00Z", "2026-06-03T02:32:00Z"] {
+            tick_in_time(&pool, &sessions, now).await;
+        }
+        assert_eq!(runs(&pool, stuck).await, vec![(PENDING, 2, 1, None)]);
+        let next: Option<DateTime<Utc>> = sqlx::query_scalar(
+            "SELECT next_attempt_at FROM update_policy_runs WHERE endpoint_id = $1",
+        )
+        .bind(stuck)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(next, None);
+        tick_in_time(&pool, &sessions, "2026-06-03T05:00:00Z").await;
+        assert_eq!(runs(&pool, stuck).await[0].0, MISSED);
+        assert!(installs(&pool, stuck).await.is_empty());
+        assert_eq!(audits_of(&pool, stuck, "install_updates").await, 0);
+    }
+
+    #[sqlx::test]
+    async fn an_agent_that_reads_again_gets_its_update_install(pool: PgPool) {
+        let (_, ep) = endpoint(&pool).await;
+        let sessions = Sessions::default();
+        let (mut rx, _on) = online_v(&sessions, ep, 5);
+        sessions.fill(ep);
+        tick_in_time(&pool, &sessions, OPEN).await;
+        assert_eq!(runs(&pool, ep).await[0].0, PENDING);
+        assert!(drain(&mut rx).is_empty());
+        tick_in_time(&pool, &sessions, "2026-06-03T02:31:00Z").await;
+        assert_eq!(runs(&pool, ep).await[0].0, STARTED);
+        assert_eq!(installs(&pool, ep).await.len(), 1);
+        assert_eq!(drain(&mut rx).len(), 1);
+    }
+
+    #[sqlx::test]
+    async fn an_agent_that_does_not_read_gets_no_software_install_rows(pool: PgPool) {
+        let env = env_with_policy(&pool).await;
+        software_on(&pool, env, true).await;
+        let ep = windows_ep(&pool, env).await;
+        let sessions = Sessions::default();
+        let (mut rx, _on) = online_v(&sessions, ep, 5);
+        sessions.fill(ep);
+        for now in [OPEN, "2026-06-03T02:31:00Z", "2026-06-03T02:32:00Z"] {
+            tick_in_time(&pool, &sessions, now).await;
+        }
+        assert!(sw(&pool, ep).await.is_empty());
+        assert_eq!(update_installs_of(&pool, ep).await, 0);
+        assert_eq!(audits_of(&pool, ep, "install_software").await, 0);
+        // The same Endpoint gets one once its Agent reads again.
+        drain(&mut rx);
+        tick_in_time(&pool, &sessions, "2026-06-03T02:33:00Z").await;
+        assert_eq!(sw(&pool, ep).await.len(), 1);
+    }
+
+    #[sqlx::test]
+    async fn the_window_close_cancel_waits_for_no_agent(pool: PgPool) {
+        let env = env_with_policy(&pool).await;
+        software_on(&pool, env, true).await;
+        let stuck = windows_ep(&pool, env).await;
+        let other = windows_ep(&pool, env).await;
+        let sessions = Sessions::default();
+        let (mut stuck_rx, _stuck) = online_v(&sessions, stuck, 5);
+        let (mut rx, _other) = online_v(&sessions, other, 5);
+        tick(&pool, &sessions, OPEN).await;
+        assert_eq!(drain(&mut stuck_rx).len(), 1, "the install request");
+        assert_eq!(drain(&mut rx).len(), 1, "the install request");
+        sessions.fill(stuck);
+        for now in ["2026-06-03T05:00:00Z", "2026-06-03T05:01:00Z"] {
+            tick_in_time(&pool, &sessions, now).await;
+        }
+        let sent = drain(&mut rx);
+        assert!(
+            matches!(
+                sent[..],
+                [server_message::Message::SoftwareInstallCancel(_)]
+            ),
+            "got {sent:?}"
+        );
+        assert_eq!(sw(&pool, other).await[0].4.as_deref(), Some("policy"));
+        assert_eq!(audits_of(&pool, other, "cancel_software_install").await, 1);
+        assert_eq!(sw(&pool, stuck).await[0].4, None);
+        assert_eq!(audits_of(&pool, stuck, "cancel_software_install").await, 0);
+
+        assert!(drain(&mut stuck_rx).is_empty());
+        for now in ["2026-06-03T05:02:00Z", "2026-06-03T05:03:00Z"] {
+            tick_in_time(&pool, &sessions, now).await;
+        }
+        let sent = drain(&mut stuck_rx);
+        assert!(
+            matches!(
+                sent[..],
+                [server_message::Message::SoftwareInstallCancel(_)]
+            ),
+            "got {sent:?}"
+        );
+        assert_eq!(sw(&pool, stuck).await[0].4.as_deref(), Some("policy"));
+        assert_eq!(audits_of(&pool, stuck, "cancel_software_install").await, 1);
     }
 }

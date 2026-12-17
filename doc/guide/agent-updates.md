@@ -28,6 +28,6 @@ valencermm agent updates     # history, newest first
 2. It checks the size, the SHA-256 and that the binary reports the expected `--version`.
 3. It swaps the binary in, keeping the old one, and restarts its service. The Endpoint is Offline for a few seconds.
 
-The update succeeds when the Agent reconnects on the new version. It fails on the Agent's error or after 30 minutes.
+The update succeeds when the Agent reconnects on the new version. It fails on the Agent's error or after 30 minutes, and at once when the Endpoint goes Offline before the update is sent or is connected but is not taking messages.
 
 Agents from before Agent updates existed cannot update themselves: update those once by hand ([deploy.md](../deploy.md#by-hand)).

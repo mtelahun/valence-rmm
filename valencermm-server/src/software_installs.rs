@@ -214,9 +214,10 @@ pub async fn request(
             },
         )),
     };
-    if outbound.send(Ok(message)).await.is_err() {
-        // The Session closed between lookup and send: it never reached the Agent. The audit
-        // entry stays: the request was accepted.
+    if outbound.try_send(Ok(message)).is_err() {
+        // The Session closed between lookup and send, or its channel is full (never waits for an
+        // Agent that does not read its stream): it never reached the Agent. The audit entry stays:
+        // the request was accepted.
         sqlx::query("UPDATE software_installs SET status = $2 WHERE id = $1")
             .bind(id)
             .bind(SoftwareInstallStatus::SkippedOffline as i16)
@@ -294,11 +295,12 @@ async fn insert(
 }
 
 /// Asks the Agent to start no further application of a Running Software install; the one running
-/// finishes. A refused cancel (the Endpoint is Offline or its Agent too old) is not stored for later.
-/// Already cancel-requested is a success that changes and sends nothing. The cancel is kept (and
-/// audited) only once the Session accepted it. That does not prove it reached the Agent, so each new
-/// Session gets it again while the install is Running (`resend_cancel`): the Agent may receive it
-/// more than once.
+/// finishes. A refused cancel (the Endpoint is Offline, its channel is full or its Agent too old) is
+/// not stored for later. Already cancel-requested is a success that changes and sends nothing.
+/// Never waits for the Agent: a place in the Session's channel is reserved first, then the cancel is
+/// stored and audited, and it is sent only after the commit. A Session that closes in between loses
+/// it, and one that took it may not have delivered it, so each new Session gets it again while the
+/// install is Running (`resend_cancel`): the Agent may receive it more than once.
 pub async fn cancel(
     pool: &PgPool,
     sessions: &Sessions,
@@ -337,6 +339,10 @@ pub async fn cancel(
             .fetch_optional(pool)
             .await?
             .ok_or(CancelError::NotFound)?;
+    // Full or closed: refused. An early return below drops the permit, which frees the place.
+    let Ok(permit) = outbound.try_reserve() else {
+        return Err(CancelError::Refused("Endpoint is Offline"));
+    };
     let mut tx = pool.begin().await?;
     let set = sqlx::query(
         "UPDATE software_installs SET cancelled_by = $2, cancelled_at = now()
@@ -366,11 +372,8 @@ pub async fn cancel(
         },
     )
     .await?;
-    // Sent before the commit: a Session that closed in between leaves no cancel and no audit entry.
-    if outbound.send(Ok(cancel_message(install_id))).await.is_err() {
-        return Err(CancelError::Refused("Endpoint is Offline"));
-    }
     tx.commit().await?;
+    permit.send(Ok(cancel_message(install_id)));
     // A Session that replaced ours before the commit looked for a cancel too early to see this one.
     if sessions
         .sender_with_token(endpoint_id)
@@ -860,53 +863,201 @@ mod tests {
         assert_eq!(results(&pool, id).await, stored);
     }
 
-    #[sqlx::test]
-    async fn a_cancel_that_raced_a_reconnect_also_goes_to_the_newer_session(pool: PgPool) {
-        use std::{sync::Arc, time::Duration};
-        let ep = endpoint(&pool).await;
-        let id = install(&pool, ep, SoftwareInstallStatus::Running, None).await;
-        let sessions = Arc::new(Sessions::default());
-        // The old Session's channel is full, so `cancel` waits in its send, before its commit.
-        let (old_tx, mut old_rx) = tokio::sync::mpsc::channel(1);
-        old_tx.send(Ok(ack("filler".into()))).await.unwrap();
-        sessions.register(ep, old_tx, CANCEL_PROTOCOL_VERSION);
+    type Rx = tokio::sync::mpsc::Receiver<Result<ServerMessage, tonic::Status>>;
+
+    async fn cancel_audits(pool: &PgPool) -> Vec<String> {
+        sqlx::query_scalar("SELECT actor FROM audit_log WHERE action = $1")
+            .bind(audit::CANCEL_SOFTWARE_INSTALL)
+            .fetch_all(pool)
+            .await
+            .unwrap()
+    }
+
+    async fn cancelled_by(pool: &PgPool, id: Uuid) -> Option<String> {
+        sqlx::query_scalar("SELECT cancelled_by FROM software_installs WHERE id = $1")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    /// Starts `cancel` and holds it up after it reserved its place in the channel and before its
+    /// commit, until the returned transaction (which locks the install's row) ends.
+    async fn held_up_cancel(
+        pool: &PgPool,
+        sessions: &std::sync::Arc<Sessions>,
+        ep: Uuid,
+        id: Uuid,
+    ) -> (
+        sqlx::Transaction<'static, sqlx::Postgres>,
+        tokio::task::JoinHandle<Result<(), CancelError>>,
+        Rx,
+    ) {
+        let mut lock = pool.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM software_installs WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .execute(&mut *lock)
+            .await
+            .unwrap();
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        sessions.register(ep, tx.clone(), CANCEL_PROTOCOL_VERSION);
         let cancelling = tokio::spawn({
             let (pool, sessions) = (pool.clone(), sessions.clone());
             async move { cancel(&pool, &sessions, ep, id, "alice").await }
         });
-        // The row is locked once `cancel` has recorded itself, with the old channel in hand.
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while sqlx::query(
-                "SELECT 1 FROM software_installs WHERE id = $1 FOR UPDATE SKIP LOCKED",
-            )
-            .bind(id)
-            .fetch_optional(&pool)
-            .await
-            .unwrap()
-            .is_some()
-            {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while tx.capacity() > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
         })
         .await
-        .expect("cancel should lock the install");
+        .expect("cancel should reserve a place");
+        (lock, cancelling, rx)
+    }
+
+    #[sqlx::test]
+    async fn a_cancel_that_raced_a_reconnect_also_goes_to_the_newer_session(pool: PgPool) {
+        let ep = endpoint(&pool).await;
+        let id = install(&pool, ep, SoftwareInstallStatus::Running, None).await;
+        let sessions = std::sync::Arc::new(Sessions::default());
+        let (lock, cancelling, mut old_rx) = held_up_cancel(&pool, &sessions, ep, id).await;
         let (new_tx, mut new_rx) = tokio::sync::mpsc::channel(1);
         sessions.register(ep, new_tx, CANCEL_PROTOCOL_VERSION);
         // The new Session's own look at its start finds nothing yet.
         resend_cancel(&pool, &sessions, ep).await.unwrap();
         assert!(new_rx.try_recv().is_err());
+        assert!(old_rx.try_recv().is_err(), "not sent before the commit");
 
-        assert_eq!(old_rx.recv().await.unwrap().unwrap(), ack("filler".into()));
-        assert_eq!(old_rx.recv().await.unwrap().unwrap(), cancel_message(id));
+        lock.rollback().await.unwrap();
         cancelling.await.unwrap().unwrap();
+        assert_eq!(old_rx.try_recv().unwrap().unwrap(), cancel_message(id));
         assert_eq!(new_rx.try_recv().unwrap().unwrap(), cancel_message(id));
         assert!(new_rx.try_recv().is_err(), "one cancel");
-        let audited: Vec<String> =
-            sqlx::query_scalar("SELECT actor FROM audit_log WHERE action = $1")
-                .bind(audit::CANCEL_SOFTWARE_INSTALL)
-                .fetch_all(&pool)
-                .await
-                .unwrap();
-        assert_eq!(audited, ["alice"]);
+        assert_eq!(cancel_audits(&pool).await, ["alice"]);
+    }
+
+    #[sqlx::test]
+    async fn a_cancel_whose_session_closed_before_the_commit_goes_to_the_next_one(pool: PgPool) {
+        let ep = endpoint(&pool).await;
+        let id = install(&pool, ep, SoftwareInstallStatus::Running, None).await;
+        let sessions = std::sync::Arc::new(Sessions::default());
+        let (lock, cancelling, old_rx) = held_up_cancel(&pool, &sessions, ep, id).await;
+        drop(old_rx);
+        lock.rollback().await.unwrap();
+        cancelling.await.unwrap().unwrap();
+        assert_eq!(cancelled_by(&pool, id).await.as_deref(), Some("alice"));
+
+        let (new_tx, mut new_rx) = tokio::sync::mpsc::channel(4);
+        sessions.register(ep, new_tx, CANCEL_PROTOCOL_VERSION);
+        resend_cancel(&pool, &sessions, ep).await.unwrap();
+        assert_eq!(new_rx.try_recv().unwrap().unwrap(), cancel_message(id));
+        assert!(new_rx.try_recv().is_err(), "one cancel");
+        assert_eq!(cancel_audits(&pool).await, ["alice"]);
+    }
+
+    #[sqlx::test]
+    async fn a_cancel_that_finds_the_install_finished_frees_its_place(pool: PgPool) {
+        let ep = endpoint(&pool).await;
+        let id = install(&pool, ep, SoftwareInstallStatus::Running, None).await;
+        let sessions = std::sync::Arc::new(Sessions::default());
+        let (mut lock, cancelling, mut rx) = held_up_cancel(&pool, &sessions, ep, id).await;
+        sqlx::query("UPDATE software_installs SET status = $2 WHERE id = $1")
+            .bind(id)
+            .bind(SoftwareInstallStatus::Finished as i16)
+            .execute(&mut *lock)
+            .await
+            .unwrap();
+        lock.commit().await.unwrap();
+        assert!(matches!(
+            cancelling.await.unwrap(),
+            Err(CancelError::Refused("the Software install is not running"))
+        ));
+        assert!(rx.try_recv().is_err());
+        assert!(sessions.has_room(ep));
+        assert!(cancel_audits(&pool).await.is_empty());
+    }
+
+    #[sqlx::test]
+    async fn a_cancel_for_an_agent_that_does_not_read_is_refused_at_once(pool: PgPool) {
+        let ep = endpoint(&pool).await;
+        let id = install(&pool, ep, SoftwareInstallStatus::Running, None).await;
+        let sessions = Sessions::default();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        sessions.register(ep, tx, CANCEL_PROTOCOL_VERSION);
+        sessions.fill(ep);
+        let refused = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            cancel(&pool, &sessions, ep, id, "alice"),
+        )
+        .await
+        .expect("never waits for the Agent");
+        assert!(matches!(
+            refused,
+            Err(CancelError::Refused("Endpoint is Offline"))
+        ));
+        assert_eq!(
+            status(&pool, id).await,
+            SoftwareInstallStatus::Running as i16
+        );
+        assert_eq!(cancelled_by(&pool, id).await, None);
+        assert!(cancel_audits(&pool).await.is_empty());
+        assert!(crate::sessions::drain(&mut rx).is_empty());
+    }
+
+    #[sqlx::test]
+    async fn an_agent_that_does_not_read_is_skipped_offline_and_not_left_busy(pool: PgPool) {
+        let ep = endpoint(&pool).await;
+        let inventory = Inventory {
+            os: Some(valencermm_proto::common::v1::OsInfo {
+                family: "windows".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        sqlx::query(
+            "INSERT INTO inventories (endpoint_id, collected_at, received_at, inventory)
+             VALUES ($1, now(), now(), $2)",
+        )
+        .bind(ep)
+        .bind(inventory.encode_to_vec())
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE endpoints SET software_updates_state = $2 WHERE id = $1")
+            .bind(ep)
+            .bind(SoftwareUpdatesState::Known as i32)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let sessions = Sessions::default();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        sessions.register(ep, tx, CANCEL_PROTOCOL_VERSION);
+        sessions.fill(ep);
+        let new = || NewSoftwareInstall {
+            endpoint_id: ep,
+            operator_username: "alice".into(),
+            ids: vec!["git".into()],
+            all: false,
+            action: SoftwareInstallAction::Install,
+        };
+        let id = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            request(&pool, &sessions, new()),
+        )
+        .await
+        .expect("never waits for the Agent")
+        .unwrap();
+        assert_eq!(
+            status(&pool, id).await,
+            SoftwareInstallStatus::SkippedOffline as i16
+        );
+        assert!(crate::sessions::drain(&mut rx).is_empty());
+
+        let id = request(&pool, &sessions, new()).await.unwrap();
+        assert_eq!(
+            status(&pool, id).await,
+            SoftwareInstallStatus::Running as i16
+        );
+        assert_eq!(crate::sessions::drain(&mut rx).len(), 1);
     }
 }
