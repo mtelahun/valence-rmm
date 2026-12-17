@@ -244,6 +244,12 @@ impl Sessions {
         self.live.lock().unwrap().contains_key(&endpoint_id)
     }
 
+    /// Whether the Endpoint is Online and its channel can take a message now.
+    pub fn has_room(&self, endpoint_id: Uuid) -> bool {
+        self.sender(endpoint_id)
+            .is_some_and(|o| !o.is_closed() && o.capacity() > 0)
+    }
+
     /// Closes the Endpoint's Session, e.g. when it is Revoked or deleted.
     pub fn disconnect(&self, endpoint_id: Uuid) {
         if let Some(old) = self.live.lock().unwrap().remove(&endpoint_id) {
@@ -253,8 +259,43 @@ impl Sessions {
 }
 
 #[cfg(test)]
+impl Sessions {
+    /// Fills the live Session's channel, as an Agent that stays connected but stops reading does.
+    pub fn fill(&self, endpoint_id: Uuid) {
+        let outbound = self.sender(endpoint_id).unwrap();
+        while outbound.try_send(Ok(ServerMessage::default())).is_ok() {}
+    }
+}
+
+/// Empties a channel and returns its messages, without those of `Sessions::fill`.
+#[cfg(test)]
+pub fn drain(
+    rx: &mut mpsc::Receiver<Result<ServerMessage, Status>>,
+) -> Vec<server_message::Message> {
+    std::iter::from_fn(|| rx.try_recv().ok())
+        .filter_map(|m| m.unwrap().message)
+        .collect()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn has_room_only_on_a_live_session_with_a_free_place() {
+        let sessions = Sessions::default();
+        let ep = Uuid::now_v7();
+        assert!(!sessions.has_room(ep), "no Session");
+        let (tx, mut rx) = mpsc::channel(2);
+        let _reg = sessions.register(ep, tx, 2);
+        assert!(sessions.has_room(ep));
+        sessions.fill(ep);
+        assert!(!sessions.has_room(ep), "full");
+        drain(&mut rx);
+        assert!(sessions.has_room(ep));
+        drop(rx);
+        assert!(!sessions.has_room(ep), "closed");
+    }
 
     #[tokio::test]
     async fn newest_session_wins_and_old_removal_is_ignored() {

@@ -242,10 +242,10 @@ pub async fn request(
             sha256,
         })),
     };
-    let sent = match sessions.sender(endpoint_id) {
-        Some(outbound) => outbound.send(Ok(msg)).await.is_ok(),
-        None => false,
-    };
+    // False when the channel is closed or full: never waits for an Agent that does not read.
+    let sent = sessions
+        .sender(endpoint_id)
+        .is_some_and(|outbound| outbound.try_send(Ok(msg)).is_ok());
     if !sent {
         fail(pool, endpoint_id, id, "the Endpoint went Offline").await?;
     }
@@ -637,5 +637,31 @@ mod tests {
         // Already pending: skipped, no second entry.
         skipped(request(&pool, &sessions, &releases, "alice", ep, "0.4.0").await);
         assert_eq!(count().await, 1);
+    }
+
+    #[sqlx::test]
+    async fn an_agent_that_does_not_read_fails_the_update_at_once(pool: PgPool) {
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), "0.4.0", LINUX);
+        let releases = Releases::new(dir.path());
+        let sessions = Sessions::default();
+        let ep = endpoint(&pool, "0.3.0", LINUX).await;
+        let mut rx = online(&sessions, ep, SELF_UPDATE_PROTOCOL_VERSION);
+        sessions.fill(ep);
+        let id = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            request(&pool, &sessions, &releases, "alice", ep, "0.4.0"),
+        )
+        .await
+        .expect("never waits for the Agent")
+        .unwrap();
+        assert_eq!(
+            status(&pool, id).await,
+            (
+                AgentUpdateStatus::Failed as i16,
+                "the Endpoint went Offline".into()
+            )
+        );
+        assert!(crate::sessions::drain(&mut rx).is_empty());
     }
 }
