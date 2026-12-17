@@ -451,8 +451,16 @@ pub async fn record_outcome(
     let Ok(id) = outcome.id.parse::<Uuid>() else {
         return Ok(()); // Not one of ours.
     };
-    let results: Vec<_> = outcome
+    // The Agent's list is untrusted: at most `MAX_SOFTWARE_ITEMS` results (a real outcome has one
+    // per requested id), and none whose id Postgres' jsonb refuses (a NUL), which would leave the
+    // install Running to be resent.
+    let reported: Vec<&SoftwareInstallResult> = outcome
         .results
+        .iter()
+        .take(crate::ingest::MAX_SOFTWARE_ITEMS)
+        .filter(|r| !r.winget_id.contains('\0'))
+        .collect();
+    let results: Vec<_> = reported
         .iter()
         .map(|r| {
             json!({"winget_id": r.winget_id, "kind": r.kind, "hresult": r.hresult,
@@ -460,10 +468,13 @@ pub async fn record_outcome(
         })
         .collect();
     let Some((ids, held)): Option<(Vec<String>, Vec<String>)> = sqlx::query_as(
-        "SELECT ids, held_ids FROM software_installs WHERE id = $1 AND endpoint_id = $2",
+        "SELECT ids, held_ids FROM software_installs
+         WHERE id = $1 AND endpoint_id = $2 AND status IN ($3, $4)",
     )
     .bind(id)
     .bind(endpoint_id)
+    .bind(SoftwareInstallStatus::Running as i16)
+    .bind(SoftwareInstallStatus::Lost as i16)
     .fetch_optional(pool)
     .await?
     else {
@@ -471,7 +482,7 @@ pub async fn record_outcome(
     };
     let finished = crate::ingest::agent_time(outcome.finished_at.as_ref()).min(Utc::now());
     let (removed, reinstalled) =
-        alert_ids(pool, endpoint_id, finished, (&ids, &held), &outcome.results).await?;
+        alert_ids(pool, endpoint_id, finished, (&ids, &held), &reported).await?;
     let results = merge_results(&ids, &held, results);
     // The finish time is the Agent's, but never in the future, so an install ages out of the
     // lookback of the application removed Alerts.
@@ -494,7 +505,7 @@ pub async fn record_outcome(
     if stored.rows_affected() == 0 {
         return Ok(());
     }
-    if outcome.results.iter().any(|r| r.reboot_required) {
+    if reported.iter().any(|r| r.reboot_required) {
         sqlx::query(
             "UPDATE endpoints SET reboot_required = $1, reboot_required_since = now()
              WHERE id = $2",
@@ -520,7 +531,7 @@ async fn alert_ids(
     endpoint_id: Uuid,
     finished: chrono::DateTime<Utc>,
     (ids, held): (&[String], &[String]),
-    results: &[SoftwareInstallResult],
+    results: &[&SoftwareInstallResult],
 ) -> sqlx::Result<(Vec<String>, Vec<String>)> {
     use std::collections::HashSet;
     let requested: HashSet<&str> = ids.iter().map(String::as_str).collect();

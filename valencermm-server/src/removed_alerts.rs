@@ -466,6 +466,57 @@ mod tests {
         assert_eq!(open, ["B.B"]);
     }
 
+    #[sqlx::test]
+    async fn an_outcome_stores_at_most_the_cap_of_results_and_skips_nul_ids(pool: PgPool) {
+        let ep = setup(&pool).await;
+        let ids = names(&["A.A"]);
+        let id = begin(&pool, ep, (true, "policy"), (&ids, &[]), 1).await;
+        let mut results: Vec<_> = (0..crate::ingest::MAX_SOFTWARE_ITEMS + 5)
+            .map(|_| (String::new(), 5))
+            .collect();
+        results.insert(0, ("A.A".into(), 7));
+        results.insert(1, ("Bad\0Id".into(), 5));
+        report(&pool, ep, id, 0, &results).await;
+        let (status, n): (i16, i32) = sqlx::query_as(
+            "SELECT status, jsonb_array_length(results) FROM software_installs WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        // Stored (not left Running by the NUL id), and cut to the cap.
+        assert_eq!(
+            (status, n as usize),
+            (2, crate::ingest::MAX_SOFTWARE_ITEMS - 1)
+        );
+        assert_eq!(check(&pool).await, 1);
+    }
+
+    #[sqlx::test]
+    async fn a_resent_outcome_for_a_finished_install_changes_nothing(pool: PgPool) {
+        let ep = setup(&pool).await;
+        let ids = names(&["A.A"]);
+        let id = begin(&pool, ep, (true, "policy"), (&ids, &[]), 1).await;
+        report(&pool, ep, id, 1, &[("A.A".into(), 7)]).await;
+        let read = || async {
+            sqlx::query_as::<_, (serde_json::Value, chrono::DateTime<Utc>, Vec<String>)>(
+                "SELECT results, finished_at, removed_ids FROM software_installs WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        };
+        let before = read().await;
+        // A resent outcome returns before any other query: with `alerts` gone it still succeeds.
+        sqlx::query("DROP TABLE alerts CASCADE")
+            .execute(&pool)
+            .await
+            .unwrap();
+        report(&pool, ep, id, 0, &[("A.A".into(), 2)]).await;
+        assert_eq!(read().await, before);
+    }
+
     async fn check(pool: &PgPool) -> u64 {
         check_removed_alerts(pool, Utc::now(), Some(URL))
             .await
