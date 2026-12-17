@@ -3,10 +3,13 @@ import type {
   Environment,
   InstalledSoftwareMatch,
   SearchSoftwareUpdatesResponse,
+  SoftwareUpdateGroup,
+  UpgradeSoftwareResponse,
   VersionCount,
 } from "./gen/valencermm/operator/v1/operator_pb";
 import { timestampDate } from "@bufbuild/protobuf/wkt";
 import { all, api, message, needsLogin } from "./api";
+import { SoftwareOutcomes } from "./batch";
 
 type Query = { name: string; version: string; environment: string };
 
@@ -268,6 +271,75 @@ function InstalledSoftware({ onSessionEnded }: { onSessionEnded: () => void }) {
   );
 }
 
+/** Confirms, starts and reports one Software install of the group's id on exactly its Endpoints. */
+function UpgradeGroup({
+  group,
+  onClose,
+  onSessionEnded,
+}: {
+  group: SoftwareUpdateGroup;
+  onClose: () => void;
+  onSessionEnded: () => void;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [result, setResult] = useState<UpgradeSoftwareResponse | undefined>(undefined);
+  const count = group.endpointIds.length;
+
+  const run = async () => {
+    setBusy(true);
+    setError("");
+    try {
+      setResult(
+        await api.upgradeSoftware({
+          wingetId: group.wingetId,
+          selection: { case: "endpoints", value: { ids: group.endpointIds } },
+        }),
+      );
+    } catch (e) {
+      if (needsLogin(e)) onSessionEnded();
+      else setError(message(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (result) {
+    return (
+      <div class="stack">
+        <h3>Upgrade {group.wingetId}</h3>
+        <SoftwareOutcomes installs={result.installs} refused={result.refusedEndpointIds} />
+        <div>
+          <button type="button" onClick={onClose}>
+            Back to results
+          </button>
+        </div>
+      </div>
+    );
+  }
+  return (
+    <div class="stack">
+      {error && (
+        <p class="error" role="alert">
+          {error}
+        </p>
+      )}
+      <p>
+        Upgrade {group.wingetId} on {count === 1 ? "1 Endpoint" : `${count} Endpoints`}?
+      </p>
+      <p class="muted">Offline Endpoints, and Endpoints without winget, are skipped, never queued.</p>
+      <div>
+        <button type="button" class="danger" disabled={busy} onClick={() => void run()}>
+          {busy ? "Upgrading…" : "Upgrade"}
+        </button>{" "}
+        <button type="button" disabled={busy} onClick={onClose}>
+          Cancel
+        </button>
+      </div>
+    </div>
+  );
+}
+
 type UpdatesQuery = { text: string; environment: string; groupByApplication: boolean };
 
 function SoftwareUpdates({ onSessionEnded }: { onSessionEnded: () => void }) {
@@ -277,6 +349,7 @@ function SoftwareUpdates({ onSessionEnded }: { onSessionEnded: () => void }) {
   const [grouped, setGrouped] = useState(false);
   const [query, setQuery] = useState<UpdatesQuery | undefined>(undefined);
   const [result, setResult] = useState<SearchSoftwareUpdatesResponse | undefined>(undefined);
+  const [upgrading, setUpgrading] = useState<SoftwareUpdateGroup | undefined>(undefined);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const latest = useRef(0);
@@ -300,7 +373,7 @@ function SoftwareUpdates({ onSessionEnded }: { onSessionEnded: () => void }) {
     setLoading(true);
     setError("");
     api
-      .searchSoftwareUpdates({ ...q, pageToken })
+      .searchSoftwareUpdates({ ...q, withEndpointIds: q.groupByApplication, pageToken })
       .then((r) => {
         if (id !== latest.current) return;
         setResult((prev) =>
@@ -321,6 +394,7 @@ function SoftwareUpdates({ onSessionEnded }: { onSessionEnded: () => void }) {
     e.preventDefault();
     const q = { text: text.trim(), environment: environmentId, groupByApplication: grouped };
     setQuery(q);
+    setUpgrading(undefined);
     setResult(undefined);
     run(q, "");
   };
@@ -366,6 +440,12 @@ function SoftwareUpdates({ onSessionEnded }: { onSessionEnded: () => void }) {
         loading && <p class="muted">Loading…</p>
       ) : (query.groupByApplication ? result.groups : result.matches).length === 0 ? (
         <p class="muted">No Software updates match.</p>
+      ) : upgrading ? (
+        <UpgradeGroup
+          group={upgrading}
+          onClose={() => setUpgrading(undefined)}
+          onSessionEnded={onSessionEnded}
+        />
       ) : query.groupByApplication ? (
         <div class="scroll">
           <table>
@@ -375,6 +455,7 @@ function SoftwareUpdates({ onSessionEnded }: { onSessionEnded: () => void }) {
                 <th>Name</th>
                 <th>Endpoints</th>
                 <th>Available</th>
+                <th />
               </tr>
             </thead>
             <tbody>
@@ -384,6 +465,15 @@ function SoftwareUpdates({ onSessionEnded }: { onSessionEnded: () => void }) {
                   <td>{g.name}</td>
                   <td>{g.endpointCount}</td>
                   <td>{g.newestAvailable}</td>
+                  <td>
+                    <button
+                      type="button"
+                      aria-label={`Upgrade on these Endpoints: ${g.wingetId}`}
+                      onClick={() => setUpgrading(g)}
+                    >
+                      Upgrade on these Endpoints
+                    </button>
+                  </td>
                 </tr>
               ))}
             </tbody>

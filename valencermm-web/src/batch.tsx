@@ -1,6 +1,6 @@
 import { useEffect, useState } from "preact/hooks";
 import { Interpreter, SoftwareInstallAction } from "./gen/valencermm/common/v1/common_pb";
-import { CommandStatus, SoftwareInstallStatus, type CommandRecord, type Endpoint, type Environment, type InstallSoftwareOnEnvironmentResponse, type RunCommandBatchResponse } from "./gen/valencermm/operator/v1/operator_pb";
+import { CommandStatus, SoftwareInstallStatus, type CommandRecord, type Endpoint, type Environment, type InstallSoftwareOnEnvironmentResponse, type RunCommandBatchResponse, type SoftwareInstallRecord } from "./gen/valencermm/operator/v1/operator_pb";
 import { all, api, message, needsLogin } from "./api";
 import { decoder, INTERPRETERS, outcome } from "./detail";
 
@@ -276,11 +276,36 @@ export function RunOnEnvironment({ environment, failed }: { environment: Environ
 
 const SOFTWARE_OUTCOMES = new Map([
   [SoftwareInstallStatus.RUNNING, "started"],
+  // The Server finishes an install at once only when every id is held.
+  [SoftwareInstallStatus.FINISHED, "held"],
   [SoftwareInstallStatus.SKIPPED_OFFLINE, "skipped (offline)"],
   [SoftwareInstallStatus.NOT_AVAILABLE, "not available"],
   [SoftwareInstallStatus.REJECTED_BUSY, "rejected (busy)"],
   [SoftwareInstallStatus.NOTHING_TO_INSTALL, "nothing to install"],
 ]);
+
+/** Each Endpoint's outcome of one request; `refused` Endpoints are known only by id. */
+export function SoftwareOutcomes({ installs, refused = [] }: { installs: SoftwareInstallRecord[]; refused?: string[] }) {
+  return (
+    <>
+      <h4>Endpoints ({installs.length + refused.length})</h4>
+      {installs.map((i) => {
+        const hostname = i.endpointHostname || <span class="muted">(not reported yet)</span>;
+        return (
+          <p key={i.id}>
+            {i.status === SoftwareInstallStatus.RUNNING ? <a href={`#/endpoints/${i.endpointId}/software`}>{hostname}</a> : hostname} ·{" "}
+            <strong>{SOFTWARE_OUTCOMES.get(i.status)}</strong>
+          </p>
+        );
+      })}
+      {refused.map((id) => (
+        <p key={id}>
+          {id} · <strong>refused (no access or deleted)</strong>
+        </p>
+      ))}
+    </>
+  );
+}
 
 export function InstallSoftwareOnEnvironment({ environment, failed }: { environment: Environment; failed: (e: unknown) => void }) {
   const [count, setCount] = useState<number | undefined>(undefined);
@@ -331,17 +356,8 @@ export function InstallSoftwareOnEnvironment({ environment, failed }: { environm
       <section>
         <h3>{uninstall ? "Uninstall" : "Install"} software</h3>
         <div class="stack">
-          <h4>Endpoints ({result.installs.length})</h4>
+          <SoftwareOutcomes installs={result.installs} />
           {result.installs.length === 0 && <p class="muted">This Environment has no Endpoints.</p>}
-          {result.installs.map((i) => {
-            const hostname = i.endpointHostname || <span class="muted">(not reported yet)</span>;
-            return (
-              <p key={i.id}>
-                {i.status === SoftwareInstallStatus.RUNNING ? <a href={`#/endpoints/${i.endpointId}/software`}>{hostname}</a> : hostname} ·{" "}
-                <strong>{SOFTWARE_OUTCOMES.get(i.status)}</strong>
-              </p>
-            );
-          })}
           <div>
             <button
               type="button"
