@@ -251,11 +251,23 @@ def transcripts_dir():
     return config / "projects" / re.sub(r"[^A-Za-z0-9]", "-", str(REPO))
 
 
-def prompt_text(line):
-    content = json.loads(line)["message"]["content"]
-    if isinstance(content, str):
-        return content
-    return " ".join(b.get("text", "") for b in content if isinstance(b, dict))
+def entries(f):
+    for line in f:
+        try:
+            yield json.loads(line)
+        except json.JSONDecodeError:
+            continue  # a line cut short (e.g. disk full) only loses its own cost
+
+
+def prompt_text(transcript):
+    """The first user message. Claude Code can write attachment entries before it."""
+    for entry in transcript:
+        if entry.get("type") == "user":
+            content = entry["message"]["content"]
+            if isinstance(content, str):
+                return content
+            return " ".join(b.get("text", "") for b in content if isinstance(b, dict))
+    return ""
 
 
 def cost_usd(job):
@@ -271,15 +283,11 @@ def cost_usd(job):
     total = 0.0
     for path in transcripts_dir().glob("*/subagents/agent-*.jsonl"):
         with path.open() as f:
-            first = f.readline()
-            if not first or needle not in prompt_text(first):
+            transcript = entries(f)
+            if needle not in prompt_text(transcript):
                 continue
             usage_by_message = {}
-            for line in f:
-                try:
-                    entry = json.loads(line)
-                except json.JSONDecodeError:
-                    continue  # a line cut short (e.g. disk full) only loses its own cost
+            for entry in transcript:
                 msg = entry.get("message")
                 if entry.get("type") == "assistant" and isinstance(msg, dict) and msg.get("usage"):
                     usage_by_message[msg["id"]] = (msg["model"], msg["usage"])
