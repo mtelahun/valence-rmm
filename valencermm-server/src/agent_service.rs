@@ -217,6 +217,11 @@ async fn run_session(
     mut inbound: Streaming<AgentMessage>,
 ) {
     let mut last_seen_written = Instant::now();
+    // Once per Session, never in answer to an Agent message.
+    let resend = software_installs::resend_cancel(&pool, &sessions, endpoint_id);
+    if let Ok(r) = timeout(settings.offline_after, resend).await {
+        log_err(r);
+    }
     loop {
         let msg = tokio::select! {
             _ = registration.close.notified() => break,
@@ -339,7 +344,7 @@ fn proto_duration(d: std::time::Duration) -> prost_types::Duration {
     }
 }
 
-fn log_err(r: sqlx::Result<()>) {
+pub(crate) fn log_err(r: sqlx::Result<()>) {
     if let Err(e) = r {
         // shortcut: stderr until the Server adopts structured logging.
         eprintln!("session storage error: {e}");
@@ -1412,5 +1417,164 @@ mod tests {
         .unwrap();
         flush(&h, &tx).await;
         assert_eq!(statuses().await, (7, 8));
+    }
+
+    /// A Running Software install of `ep`, cancelled by `cancelled_by` if given.
+    async fn running_install(h: &Harness, ep: Uuid, cancelled_by: Option<&str>) -> Uuid {
+        let id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO software_installs (id, endpoint_id, endpoint_hostname, operator_username,
+                                            status, cancelled_by, cancelled_at)
+             VALUES ($1, $2, '', 'alice', 1, $3, CASE WHEN $3 IS NOT NULL THEN now() END)",
+        )
+        .bind(id)
+        .bind(ep)
+        .bind(cancelled_by)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+        id
+    }
+
+    /// Opens a Session and reads its HelloAck.
+    async fn open_acked(
+        h: &Harness,
+        identity: &Identity,
+        version: u32,
+    ) -> (mpsc::Sender<AgentMessage>, Streaming<ServerMessage>) {
+        let (tx, resp) = open(h, identity.clone(), hello(version)).await;
+        let mut stream = resp.unwrap();
+        let first = next_message(&mut stream).await;
+        assert!(matches!(first, server_message::Message::HelloAck(_)));
+        (tx, stream)
+    }
+
+    async fn next_message(stream: &mut Streaming<ServerMessage>) -> server_message::Message {
+        let next = timeout(WAIT, stream.message()).await.expect("a message");
+        next.unwrap().unwrap().message.unwrap()
+    }
+
+    async fn expect_cancel(stream: &mut Streaming<ServerMessage>, id: Uuid) {
+        let next = next_message(stream).await;
+        let server_message::Message::SoftwareInstallCancel(cancel) = next else {
+            panic!("expected SoftwareInstallCancel, got {next:?}");
+        };
+        assert_eq!(cancel.id, id.to_string());
+    }
+
+    /// The Session works and nothing else was sent before: the next message is the
+    /// acknowledgement of an outcome sent now.
+    async fn expect_nothing_sent(
+        tx: &mpsc::Sender<AgentMessage>,
+        stream: &mut Streaming<ServerMessage>,
+    ) {
+        use valencermm_proto::common::v1::SoftwareInstallOutcome;
+        let id = Uuid::now_v7().to_string();
+        tx.send(msg(agent_message::Message::SoftwareInstallOutcome(
+            SoftwareInstallOutcome {
+                id: id.clone(),
+                ..Default::default()
+            },
+        )))
+        .await
+        .unwrap();
+        let next = next_message(stream).await;
+        let server_message::Message::SoftwareInstallAck(ack) = next else {
+            panic!("expected SoftwareInstallAck, got {next:?}");
+        };
+        assert_eq!(ack.id, id);
+    }
+
+    #[sqlx::test]
+    async fn a_lost_cancel_is_sent_again_once_per_session_and_audited_once(pool: PgPool) {
+        use valencermm_proto::agent::v1::InstallReport;
+        let h = start(pool).await;
+        for (requester, version) in [("alice", 5), ("policy", 7)] {
+            let (ep, identity) = paired_endpoint(&h).await;
+            let id = running_install(&h, ep, None).await;
+            // A dead Session: it accepts the cancel and never delivers it.
+            let (dead, _undelivered) = mpsc::channel(16);
+            h.sessions.register(ep, dead, version);
+            software_installs::cancel(&h.pool, &h.sessions, ep, id, requester)
+                .await
+                .unwrap();
+            let cancelled = || async {
+                let c: (String, chrono::DateTime<chrono::Utc>) = sqlx::query_as(
+                    "SELECT cancelled_by, cancelled_at FROM software_installs WHERE id = $1",
+                )
+                .bind(id)
+                .fetch_one(&h.pool)
+                .await
+                .unwrap();
+                c
+            };
+            let before = cancelled().await;
+            assert_eq!(before.0, requester);
+
+            for _ in 0..2 {
+                let (tx, mut stream) = open_acked(&h, &identity, version).await;
+                expect_cancel(&mut stream, id).await;
+                // A repeated Hello and a report listing the install cause no further cancel.
+                tx.send(hello(version)).await.unwrap();
+                tx.send(msg(agent_message::Message::InstallReport(InstallReport {
+                    ids: vec![id.to_string()],
+                })))
+                .await
+                .unwrap();
+                expect_nothing_sent(&tx, &mut stream).await;
+            }
+            assert_eq!(cancelled().await, before);
+            let audited: Vec<String> = sqlx::query_scalar(
+                "SELECT actor FROM audit_log
+                 WHERE action = 'cancel_software_install' AND target_id = $1",
+            )
+            .bind(ep)
+            .fetch_all(&h.pool)
+            .await
+            .unwrap();
+            assert_eq!(audited, [requester]);
+        }
+    }
+
+    #[sqlx::test]
+    async fn no_cancel_is_sent_again_without_a_cancelled_running_install(pool: PgPool) {
+        let h = start(pool).await;
+        // Another Endpoint's cancelled Running install is never sent here.
+        let (other, _) = paired_endpoint(&h).await;
+        running_install(&h, other, Some("alice")).await;
+        let (ep, identity) = paired_endpoint(&h).await;
+        let (tx, mut stream) = open_acked(&h, &identity, 7).await;
+        expect_nothing_sent(&tx, &mut stream).await;
+
+        // Running but not cancelled.
+        let id = running_install(&h, ep, None).await;
+        let (tx, mut stream) = open_acked(&h, &identity, 7).await;
+        expect_nothing_sent(&tx, &mut stream).await;
+
+        sqlx::query(
+            "UPDATE software_installs SET cancelled_by = 'alice', cancelled_at = now()
+             WHERE id = $1",
+        )
+        .bind(id)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+        // An Agent too old to cancel.
+        let (tx, mut stream) = open_acked(&h, &identity, 4).await;
+        expect_nothing_sent(&tx, &mut stream).await;
+        // The same record is sent to a newer Agent, until the install ends.
+        let (_tx, mut stream) = open_acked(&h, &identity, 5).await;
+        expect_cancel(&mut stream, id).await;
+        use valencermm_proto::operator::v1::SoftwareInstallStatus::{Finished, Lost};
+        for ended in [Finished, Lost] {
+            sqlx::query("UPDATE software_installs SET status = $2 WHERE id = $1")
+                .bind(id)
+                .bind(ended as i16)
+                .execute(&h.pool)
+                .await
+                .unwrap();
+            let (tx, mut stream) = open_acked(&h, &identity, 7).await;
+            expect_nothing_sent(&tx, &mut stream).await;
+        }
     }
 }
