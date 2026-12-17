@@ -30,6 +30,8 @@ const MAX_IDS: usize = 50;
 const MAX_ID_LEN: usize = 128;
 /// Most REMOVED ids kept per install for the application removed Alerts.
 const MAX_REMOVED_IDS: usize = 50;
+/// `SoftwareInstallResultKind`: Installed, Upgraded, Already up to date.
+const INSTALLED_KINDS: [i32; 3] = [1, 2, 3];
 
 #[derive(Debug, thiserror::Error)]
 pub enum RequestError {
@@ -467,8 +469,9 @@ pub async fn record_outcome(
     else {
         return Ok(());
     };
+    let finished = crate::ingest::agent_time(outcome.finished_at.as_ref()).min(Utc::now());
     let (removed, reinstalled) =
-        alert_ids(pool, endpoint_id, &ids, &held, &outcome.results).await?;
+        alert_ids(pool, endpoint_id, finished, (&ids, &held), &outcome.results).await?;
     let results = merge_results(&ids, &held, results);
     // The finish time is the Agent's, but never in the future, so an install ages out of the
     // lookback of the application removed Alerts.
@@ -510,19 +513,20 @@ pub async fn record_outcome(
 /// The ids of an outcome the application removed Alerts need, from the Agent's untrusted results:
 /// (removed: requested, unheld, valid, distinct, at most `MAX_REMOVED_IDS`; reinstalled: left
 /// installed, upgraded or up to date, and named by an open Alert or a recent install's removed
-/// ids of the Endpoint). Both are small however many results the Agent sent.
+/// ids of the Endpoint). Both are small however many results the Agent sent. A removed id that a
+/// later finished install of the Endpoint already left installed is dropped.
 async fn alert_ids(
     pool: &PgPool,
     endpoint_id: Uuid,
-    ids: &[String],
-    held: &[String],
+    finished: chrono::DateTime<Utc>,
+    (ids, held): (&[String], &[String]),
     results: &[SoftwareInstallResult],
 ) -> sqlx::Result<(Vec<String>, Vec<String>)> {
     use std::collections::HashSet;
     let requested: HashSet<&str> = ids.iter().map(String::as_str).collect();
     let held: HashSet<&str> = held.iter().map(String::as_str).collect();
     let mut seen = HashSet::new();
-    let removed: Vec<String> = results
+    let mut removed: Vec<String> = results
         .iter()
         .filter(|r| r.kind == SoftwareInstallResultKind::Removed as i32)
         .map(|r| r.winget_id.as_str())
@@ -530,6 +534,25 @@ async fn alert_ids(
         .take(MAX_REMOVED_IDS)
         .map(str::to_string)
         .collect();
+    // A late outcome (of an install that was Lost) can follow a later install that put an
+    // application back: those ids open nothing. Only the at most 50 candidates are looked up, and
+    // only in installs finished after this one, within 8 days.
+    if !removed.is_empty() {
+        let back: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT r->>'winget_id' FROM software_installs j, jsonb_array_elements(j.results) r
+             WHERE j.endpoint_id = $1 AND j.status = $2 AND j.finished_at > $3
+               AND j.finished_at > now() - interval '8 days'
+               AND (r->>'kind')::int = ANY($4) AND r->>'winget_id' = ANY($5)",
+        )
+        .bind(endpoint_id)
+        .bind(SoftwareInstallStatus::Finished as i16)
+        .bind(finished)
+        .bind(&INSTALLED_KINDS[..])
+        .bind(&removed)
+        .fetch_all(pool)
+        .await?;
+        removed.retain(|i| !back.contains(i));
+    }
     let wanted: HashSet<String> = sqlx::query_scalar(
         "SELECT detail FROM alerts WHERE endpoint_id = $1 AND kind = 8 AND resolved_at IS NULL
          UNION SELECT unnest(removed_ids) FROM software_installs

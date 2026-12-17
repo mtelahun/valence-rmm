@@ -180,8 +180,10 @@ pub async fn software_updates(
     let sources: Vec<&str> = items.iter().map(|i| i.source.as_str()).collect();
     let mut tx = pool.begin().await?;
     // Ids not listed go; a listed id keeps its first_seen_at, so a returning id starts again.
+    // NOT IN over the unnested list stays fast under a generic plan; the ids are never null.
     sqlx::query(
-        "DELETE FROM software_updates WHERE endpoint_id = $1 AND NOT (winget_id = ANY($2))",
+        "DELETE FROM software_updates
+         WHERE endpoint_id = $1 AND winget_id NOT IN (SELECT unnest($2::text[]))",
     )
     .bind(endpoint_id)
     .bind(&ids)

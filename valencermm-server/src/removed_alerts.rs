@@ -225,17 +225,31 @@ mod tests {
         days_ago: i64,
         results: &[(String, i32)],
     ) -> Uuid {
+        let id = begin(pool, ep, (automatic, user), (ids, held), 1).await;
+        report(pool, ep, id, days_ago, results).await;
+        id
+    }
+
+    /// An unfinished install (`status` 1 Running, 7 Lost) of `ids`.
+    async fn begin(
+        pool: &PgPool,
+        ep: Uuid,
+        (automatic, user): (bool, &str),
+        (ids, held): (&[String], &[String]),
+        status: i16,
+    ) -> Uuid {
         let id = Uuid::now_v7();
         sqlx::query(
             "INSERT INTO software_installs (id, endpoint_id, endpoint_hostname, operator_username,
                                             status, ids, held_ids)
-             VALUES ($1, $2, 'h', $3, 1, $4, $5)",
+             VALUES ($1, $2, 'h', $3, $6, $4, $5)",
         )
         .bind(id)
         .bind(ep)
         .bind(user)
         .bind(ids)
         .bind(held)
+        .bind(status)
         .execute(pool)
         .await
         .unwrap();
@@ -251,6 +265,11 @@ mod tests {
             .await
             .unwrap();
         }
+        id
+    }
+
+    /// The Agent's outcome for install `id`, finished `days_ago` days ago.
+    async fn report(pool: &PgPool, ep: Uuid, id: Uuid, days_ago: i64, results: &[(String, i32)]) {
         let outcome = SoftwareInstallOutcome {
             id: id.to_string(),
             results: results
@@ -270,7 +289,6 @@ mod tests {
         crate::software_installs::record_outcome(pool, ep, &outcome)
             .await
             .unwrap();
-        id
     }
 
     /// `finish` with one requested id and one result.
@@ -431,6 +449,21 @@ mod tests {
         // Reinstalled before the job ran: no Alert opens.
         assert_eq!(check(&pool).await, 0);
         assert!(alerts(&pool).await.is_empty());
+    }
+
+    #[sqlx::test]
+    async fn a_late_outcome_opens_nothing_for_an_id_a_later_install_put_back(pool: PgPool) {
+        let ep = setup(&pool).await;
+        let ids = names(&["A.A", "B.B"]);
+        let lost = begin(&pool, ep, (true, "policy"), (&ids, &[]), 7).await;
+        // A later install puts A.A back; then the Lost install's REMOVED outcome arrives.
+        install(&pool, ep, false, "bob", 0, ("A.A", 2)).await;
+        let removed: Vec<_> = ids.iter().map(|i| (i.clone(), 7)).collect();
+        report(&pool, ep, lost, 1, &removed).await;
+        assert_eq!(check(&pool).await, 1);
+        // Only B.B, which nothing put back.
+        let open: Vec<_> = alerts(&pool).await.into_iter().map(|a| a.0).collect();
+        assert_eq!(open, ["B.B"]);
     }
 
     async fn check(pool: &PgPool) -> u64 {
