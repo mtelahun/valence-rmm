@@ -12,7 +12,7 @@ use valencermm_proto::agent::v1::{
 };
 use valencermm_proto::common::v1::{
     Inventory, SoftwareInstallAction, SoftwareInstallOutcome, SoftwareInstallRequest,
-    SoftwareInstallResultKind, SoftwareUpdatesState,
+    SoftwareInstallResult, SoftwareInstallResultKind, SoftwareUpdatesState,
 };
 use valencermm_proto::operator::v1::{SoftwareInstallRecord, SoftwareInstallStatus};
 
@@ -28,6 +28,8 @@ pub const CANCEL_PROTOCOL_VERSION: u32 = 5;
 pub const UNINSTALL_PROTOCOL_VERSION: u32 = 6;
 const MAX_IDS: usize = 50;
 const MAX_ID_LEN: usize = 128;
+/// Most REMOVED ids kept per install for the application removed Alerts.
+const MAX_REMOVED_IDS: usize = 50;
 
 #[derive(Debug, thiserror::Error)]
 pub enum RequestError {
@@ -465,9 +467,14 @@ pub async fn record_outcome(
     else {
         return Ok(());
     };
+    let (removed, reinstalled) =
+        alert_ids(pool, endpoint_id, &ids, &held, &outcome.results).await?;
     let results = merge_results(&ids, &held, results);
+    // The finish time is the Agent's, but never in the future, so an install ages out of the
+    // lookback of the application removed Alerts.
     let stored = sqlx::query(
-        "UPDATE software_installs SET status = $3, results = $4, finished_at = $5
+        "UPDATE software_installs SET status = $3, results = $4, finished_at = least($5, now()),
+                removed_ids = $8, reinstalled_ids = $9
          WHERE id = $1 AND endpoint_id = $2 AND status IN ($6, $7)",
     )
     .bind(id)
@@ -477,6 +484,8 @@ pub async fn record_outcome(
     .bind(crate::ingest::agent_time(outcome.finished_at.as_ref()))
     .bind(SoftwareInstallStatus::Running as i16)
     .bind(SoftwareInstallStatus::Lost as i16)
+    .bind(&removed)
+    .bind(&reinstalled)
     .execute(pool)
     .await?;
     if stored.rows_affected() == 0 {
@@ -496,6 +505,57 @@ pub async fn record_outcome(
         crate::ingest::software_updates(pool, endpoint_id, updates).await?;
     }
     Ok(())
+}
+
+/// The ids of an outcome the application removed Alerts need, from the Agent's untrusted results:
+/// (removed: requested, unheld, valid, distinct, at most `MAX_REMOVED_IDS`; reinstalled: left
+/// installed, upgraded or up to date, and named by an open Alert or a recent install's removed
+/// ids of the Endpoint). Both are small however many results the Agent sent.
+async fn alert_ids(
+    pool: &PgPool,
+    endpoint_id: Uuid,
+    ids: &[String],
+    held: &[String],
+    results: &[SoftwareInstallResult],
+) -> sqlx::Result<(Vec<String>, Vec<String>)> {
+    use std::collections::HashSet;
+    let requested: HashSet<&str> = ids.iter().map(String::as_str).collect();
+    let held: HashSet<&str> = held.iter().map(String::as_str).collect();
+    let mut seen = HashSet::new();
+    let removed: Vec<String> = results
+        .iter()
+        .filter(|r| r.kind == SoftwareInstallResultKind::Removed as i32)
+        .map(|r| r.winget_id.as_str())
+        .filter(|i| requested.contains(i) && !held.contains(i) && valid_id(i) && seen.insert(*i))
+        .take(MAX_REMOVED_IDS)
+        .map(str::to_string)
+        .collect();
+    let wanted: HashSet<String> = sqlx::query_scalar(
+        "SELECT detail FROM alerts WHERE endpoint_id = $1 AND kind = 8 AND resolved_at IS NULL
+         UNION SELECT unnest(removed_ids) FROM software_installs
+                WHERE endpoint_id = $1 AND status = $2 AND finished_at > now() - interval '8 days'",
+    )
+    .bind(endpoint_id)
+    .bind(SoftwareInstallStatus::Finished as i16)
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .collect();
+    let mut seen = HashSet::new();
+    let reinstalled = results
+        .iter()
+        .filter(|r| {
+            matches!(
+                SoftwareInstallResultKind::try_from(r.kind),
+                Ok(SoftwareInstallResultKind::Installed
+                    | SoftwareInstallResultKind::Upgraded
+                    | SoftwareInstallResultKind::AlreadyUpToDate)
+            )
+        })
+        .filter(|r| wanted.contains(&r.winget_id) && seen.insert(r.winget_id.as_str()))
+        .map(|r| r.winget_id.clone())
+        .collect();
+    Ok((removed, reinstalled))
 }
 
 /// The acknowledgement of a stored outcome, sent on every receipt.

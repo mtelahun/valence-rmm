@@ -7,7 +7,6 @@ use uuid::Uuid;
 use valencermm_proto::operator::v1::AlertSeverity;
 
 use crate::jobs::{notify_recipients, queue_digests, Digests, Links, Pending};
-use crate::software_installs::valid_id;
 
 /// `alerts.kind` of an application removed Alert.
 const APPLICATION_REMOVED: i16 = 8;
@@ -16,13 +15,8 @@ const WENT_REMOVED: i16 = 16;
 const BACK: i16 = 17;
 /// `software_installs.status` Finished.
 const FINISHED: i16 = 2;
-/// `SoftwareInstallResultKind`: Removed, and Installed, Upgraded or Already up to date.
-const REMOVED: i32 = 7;
-const INSTALLED_KINDS: [i32; 3] = [1, 2, 3];
 /// Installs older than this never open an Alert, so old history stays quiet after downtime.
 const LOOKBACK: chrono::Duration = chrono::Duration::days(7);
-/// Most Alerts one install can have: the Agent's result ids are untrusted.
-const MAX_PER_INSTALL: usize = 50;
 
 /// An application of an Endpoint with its Environment; `alert_id` is set when the Alert is open.
 #[derive(sqlx::FromRow)]
@@ -44,9 +38,8 @@ struct Row {
 /// Opens an Error Alert for each application a finished automatic Software install in the last
 /// 7 days left REMOVED, once per install and application (a resolved one is not reopened), and
 /// resolves it when a later finished install installs the application again. An Alert of an
-/// Endpoint with alerts off or Revoked resolves silently. Only ids the install asked for (and did
-/// not hold) that are valid winget ids count, at most `MAX_PER_INSTALL` per install, and a finish
-/// time in the future counts as now. A row that fails is logged and skipped. Returns the Alerts
+/// Endpoint with alerts off or Revoked resolves silently. The ids are the install's `removed_ids`
+/// (see `software_installs::record_outcome`). A row that fails is logged and skipped. Returns the Alerts
 /// opened plus resolved.
 pub async fn check_removed_alerts<'a>(
     pool: &PgPool,
@@ -54,63 +47,41 @@ pub async fn check_removed_alerts<'a>(
     links: impl Into<Links<'a>>,
 ) -> sqlx::Result<u64> {
     let links = links.into();
-    // One row per (install, application) with a REMOVED result; `alert_id` is its open Alert.
-    // Only open Alerts and installs without any Alert are wanted (hence the NOT EXISTS below).
+    // One row per (install, removed id); `alert_id` is its open Alert. Only open Alerts and
+    // installs without any Alert are wanted (hence the NOT EXISTS below). The ids are the install's
+    // `removed_ids` and `reinstalled_ids`, which `record_outcome` bounds.
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT i.endpoint_id, e.environment_id, env.name AS environment_name, e.hostname,
-                r->>'winget_id' AS winget_id, i.id AS install_id,
-                least(i.finished_at, $6) AS finished_at,
-                a.id AS alert_id,
+                r AS winget_id, i.id AS install_id, i.finished_at, a.id AS alert_id,
                 e.alerts_enabled AND e.revoked_at IS NULL AS active,
-                EXISTS (SELECT 1 FROM software_installs j, jsonb_array_elements(j.results) jr
+                EXISTS (SELECT 1 FROM software_installs j
                         WHERE j.endpoint_id = i.endpoint_id AND j.status = $1
-                          AND j.finished_at > least(i.finished_at, $6)
-                          AND jr->>'winget_id' = r->>'winget_id'
-                          AND (jr->>'kind')::int = ANY($3)) AS back
+                          AND j.finished_at > i.finished_at
+                          AND r = ANY(j.reinstalled_ids)) AS back
          FROM software_installs i
-         CROSS JOIN LATERAL jsonb_array_elements(i.results) r
+         CROSS JOIN LATERAL unnest(i.removed_ids) r
          JOIN endpoints e ON e.id = i.endpoint_id
          JOIN environments env ON env.id = e.environment_id
-         LEFT JOIN alerts a ON a.software_install_id = i.id AND a.detail = r->>'winget_id'
-                           AND a.kind = $4 AND a.resolved_at IS NULL
-         WHERE i.status = $1 AND (r->>'kind')::int = $2
-           AND (least(i.finished_at, $6) > $5
-                OR EXISTS (SELECT 1 FROM alerts o WHERE o.software_install_id = i.id
-                                                    AND o.kind = $4 AND o.resolved_at IS NULL))
-           AND r->>'winget_id' = ANY(i.ids) AND NOT r->>'winget_id' = ANY(i.held_ids)
-           AND length(r->>'winget_id') <= 128
+         LEFT JOIN alerts a ON a.software_install_id = i.id AND a.detail = r
+                           AND a.kind = $2 AND a.resolved_at IS NULL
+         WHERE i.status = $1
            AND EXISTS (SELECT 1 FROM update_policy_runs p WHERE p.software_install_id = i.id)
            AND (a.id IS NOT NULL
-                OR (least(i.finished_at, $6) > $5
+                OR (i.finished_at > $3
                     AND NOT EXISTS (SELECT 1 FROM alerts h
                                     WHERE h.software_install_id = i.id
-                                      AND h.detail = r->>'winget_id' AND h.kind = $4)))
-         ORDER BY i.id, a.id IS NULL, r->>'winget_id'",
+                                      AND h.detail = r AND h.kind = $2)))
+         ORDER BY i.id, r",
     )
     .bind(FINISHED)
-    .bind(REMOVED)
-    .bind(&INSTALLED_KINDS[..])
     .bind(APPLICATION_REMOVED)
     .bind(now - LOOKBACK)
-    .bind(now)
     .fetch_all(pool)
     .await?;
 
     let mut changed = 0;
     let mut digests = Digests::new();
-    let mut counted: (Option<Uuid>, usize) = (None, 0);
     for r in rows {
-        if !valid_id(&r.winget_id) {
-            continue;
-        }
-        counted = if counted.0 == Some(r.install_id) {
-            (counted.0, counted.1 + 1)
-        } else {
-            (Some(r.install_id), 1)
-        };
-        if counted.1 > MAX_PER_INSTALL {
-            continue;
-        }
         match one(pool, &r, now, links).await {
             Ok(Some(pending)) => {
                 digests.add(r.environment_id, &r.environment_name, pending);
@@ -200,7 +171,7 @@ async fn one(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use valencermm_proto::common::v1::{SoftwareInstallOutcome, SoftwareInstallResult};
 
     const URL: &str = "https://rmm.example.com/";
 
@@ -243,32 +214,28 @@ mod tests {
         ep
     }
 
-    /// A finished Software install `days_ago` days ago with one result `(id, kind)`; `automatic`
-    /// links it from an Update policy run. Returns its id.
-    async fn install(
+    /// A Software install of `ids` (some `held`) that the Agent finished `days_ago` days ago
+    /// (negative: in the future) with these `(id, kind)` results, stored by `record_outcome`;
+    /// `automatic` links it from an Update policy run. Returns its id.
+    async fn finish(
         pool: &PgPool,
         ep: Uuid,
-        automatic: bool,
-        username: &str,
-        days_ago: i32,
-        result: (&str, i32),
+        (automatic, user): (bool, &str),
+        (ids, held): (&[String], &[String]),
+        days_ago: i64,
+        results: &[(String, i32)],
     ) -> Uuid {
         let id = Uuid::now_v7();
         sqlx::query(
             "INSERT INTO software_installs (id, endpoint_id, endpoint_hostname, operator_username,
-                                            status, finished_at, ids, results)
-             VALUES ($1, $2, 'h', $3, $4, now() - make_interval(days => $5), ARRAY[$6], $7)",
+                                            status, ids, held_ids)
+             VALUES ($1, $2, 'h', $3, 1, $4, $5)",
         )
         .bind(id)
         .bind(ep)
-        .bind(username)
-        .bind(FINISHED)
-        .bind(days_ago)
-        .bind(result.0)
-        .bind(
-            json!([{"winget_id": result.0, "kind": result.1, "hresult": null,
-                      "reboot_required": false}]),
-        )
+        .bind(user)
+        .bind(ids)
+        .bind(held)
         .execute(pool)
         .await
         .unwrap();
@@ -284,48 +251,46 @@ mod tests {
             .await
             .unwrap();
         }
+        let outcome = SoftwareInstallOutcome {
+            id: id.to_string(),
+            results: results
+                .iter()
+                .map(|(i, k)| SoftwareInstallResult {
+                    winget_id: i.clone(),
+                    kind: *k,
+                    ..Default::default()
+                })
+                .collect(),
+            finished_at: Some(prost_types::Timestamp {
+                seconds: Utc::now().timestamp() - days_ago * 86_400,
+                nanos: 0,
+            }),
+            ..Default::default()
+        };
+        crate::software_installs::record_outcome(pool, ep, &outcome)
+            .await
+            .unwrap();
         id
     }
 
-    /// An automatic finished install of `ids` (the first `held` of them held) with REMOVED
-    /// results for `removed`, finished `days_ago` days ago (negative: in the future).
-    async fn raw_install(
+    /// `finish` with one requested id and one result.
+    async fn install(
         pool: &PgPool,
         ep: Uuid,
-        (ids, held, removed): (&[String], &[String], &[String]),
-        days_ago: i32,
+        automatic: bool,
+        user: &str,
+        days_ago: i64,
+        result: (&str, i32),
     ) -> Uuid {
-        let id = Uuid::now_v7();
-        let results: Vec<_> = removed
-            .iter()
-            .map(|r| json!({"winget_id": r, "kind": 7, "hresult": null, "reboot_required": false}))
-            .collect();
-        sqlx::query(
-            "INSERT INTO software_installs (id, endpoint_id, endpoint_hostname, operator_username,
-                                            status, finished_at, ids, held_ids, results)
-             VALUES ($1, $2, 'h', 'policy', $3, now() - make_interval(days => $4), $5, $6, $7)",
-        )
-        .bind(id)
-        .bind(ep)
-        .bind(FINISHED)
-        .bind(days_ago)
-        .bind(ids)
-        .bind(held)
-        .bind(json!(results))
-        .execute(pool)
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT INTO update_policy_runs (endpoint_id, window_start, window_end, state,
-                                             selection, reboot, software_install_id)
-             VALUES ($1, now(), now(), 2, 1, 1, $2)",
-        )
-        .bind(ep)
-        .bind(id)
-        .execute(pool)
-        .await
-        .unwrap();
-        id
+        let ids = names(&[result.0]);
+        let results = [(result.0.into(), result.1)];
+        finish(pool, ep, (automatic, user), (&ids, &[]), days_ago, &results).await
+    }
+
+    /// An automatic install of `ids`, all REMOVED.
+    async fn removed_all(pool: &PgPool, ep: Uuid, ids: &[String], days_ago: i64) -> Uuid {
+        let results: Vec<_> = ids.iter().map(|i| (i.clone(), 7)).collect();
+        finish(pool, ep, (true, "policy"), (ids, &[]), days_ago, &results).await
     }
 
     fn names(ids: &[&str]) -> Vec<String> {
@@ -353,7 +318,16 @@ mod tests {
         let ids = names(&["A.A", "H.H", "-bad", &long]);
         // The Agent also reports ids nobody asked for.
         let removed = names(&["A.A", "H.H", "-bad", &long, "Evil.Unasked", "bad id!"]);
-        raw_install(&pool, ep, (&ids, &names(&["H.H"]), &removed), 0).await;
+        let results: Vec<_> = removed.iter().map(|r| (r.clone(), 7)).collect();
+        finish(
+            &pool,
+            ep,
+            (true, "policy"),
+            (&ids, &names(&["H.H"])),
+            0,
+            &results,
+        )
+        .await;
         assert_eq!(check(&pool).await, 1);
         let open: Vec<_> = alerts(&pool).await.into_iter().map(|a| a.0).collect();
         assert_eq!(open, ["A.A"]);
@@ -365,9 +339,9 @@ mod tests {
         let other = second_endpoint(&pool, ep).await;
         let long = "a".repeat(6400);
         let ids = names(&[&long]);
-        raw_install(&pool, ep, (&ids, &[], &ids), 0).await;
+        removed_all(&pool, ep, &ids, 0).await;
         let ids = names(&["Good.Id"]);
-        raw_install(&pool, other, (&ids, &[], &ids), 0).await;
+        removed_all(&pool, other, &ids, 0).await;
         assert_eq!(check(&pool).await, 1);
         assert_eq!(alerts(&pool).await.len(), 1);
     }
@@ -389,35 +363,74 @@ mod tests {
         .await
         .unwrap();
         let ids = names(&["Bad.Id", "Good.Id"]);
-        raw_install(&pool, ep, (&ids, &[], &ids), 0).await;
+        removed_all(&pool, ep, &ids, 0).await;
         assert_eq!(check(&pool).await, 1);
         let open: Vec<_> = alerts(&pool).await.into_iter().map(|a| a.0).collect();
         assert_eq!(open, ["Good.Id"]);
     }
 
     #[sqlx::test]
-    async fn an_install_opens_at_most_the_cap(pool: PgPool) {
+    async fn an_install_keeps_at_most_the_cap_and_resolving_does_not_refill_it(pool: PgPool) {
         let ep = setup(&pool).await;
-        let ids: Vec<String> = (0..MAX_PER_INSTALL + 10)
-            .map(|i| format!("App.N{i}"))
-            .collect();
-        raw_install(&pool, ep, (&ids, &[], &ids), 0).await;
-        assert_eq!(check(&pool).await, MAX_PER_INSTALL as u64);
+        let ids: Vec<String> = (0..120).map(|i| format!("App.N{i}")).collect();
+        let i = removed_all(&pool, ep, &ids, 0).await;
+        let stored: i32 = sqlx::query_scalar(
+            "SELECT cardinality(removed_ids) FROM software_installs WHERE id = $1",
+        )
+        .bind(i)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(stored, 50);
+        assert_eq!(check(&pool).await, 50);
+        // Resolved by hand: the other 70 are not offered.
+        sqlx::query("UPDATE alerts SET resolved_at = now()")
+            .execute(&pool)
+            .await
+            .unwrap();
         assert_eq!(check(&pool).await, 0);
-        assert_eq!(alerts(&pool).await.len(), MAX_PER_INSTALL);
+        assert_eq!(alerts(&pool).await.len(), 50);
     }
 
     #[sqlx::test]
-    async fn a_finish_time_in_the_future_counts_as_now(pool: PgPool) {
+    async fn a_finish_time_in_the_future_is_stored_as_now_and_ages_out(pool: PgPool) {
         let ep = setup(&pool).await;
         let ids = names(&["A.A"]);
-        raw_install(&pool, ep, (&ids, &[], &ids), -3650).await;
-        assert_eq!(check(&pool).await, 1);
-        let ahead: bool = sqlx::query_scalar("SELECT last_seen_at > now() FROM alerts")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        let i = removed_all(&pool, ep, &ids, -3650).await;
+        let ahead: bool =
+            sqlx::query_scalar("SELECT finished_at > now() FROM software_installs WHERE id = $1")
+                .bind(i)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert!(!ahead);
+        // 8 days later the install is out of the 7-day lookback.
+        let later = Utc::now() + chrono::Duration::days(8);
+        assert_eq!(
+            check_removed_alerts(&pool, later, Some(URL)).await.unwrap(),
+            0
+        );
+    }
+
+    #[sqlx::test]
+    async fn a_later_install_stores_only_the_ids_an_alert_could_use(pool: PgPool) {
+        let ep = setup(&pool).await;
+        install(&pool, ep, true, "policy", 1, ("A.A", 7)).await;
+        let ids: Vec<String> = (0..1000).map(|i| format!("App.N{i}")).collect();
+        let mut results: Vec<_> = ids.iter().map(|i| (i.clone(), 2)).collect();
+        results.push(("A.A".into(), 2));
+        let later = finish(&pool, ep, (false, "bob"), (&ids, &[]), 0, &results).await;
+        let stored: Vec<String> = sqlx::query_scalar(
+            "SELECT unnest(reinstalled_ids) FROM software_installs WHERE id = $1",
+        )
+        .bind(later)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(stored, ["A.A"]);
+        // Reinstalled before the job ran: no Alert opens.
+        assert_eq!(check(&pool).await, 0);
+        assert!(alerts(&pool).await.is_empty());
     }
 
     async fn check(pool: &PgPool) -> u64 {

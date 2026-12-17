@@ -10,6 +10,13 @@ ALTER TABLE software_updates ADD COLUMN first_seen_at timestamptz NOT NULL DEFAU
 ALTER TABLE alerts DROP CONSTRAINT alerts_kind_check;
 ALTER TABLE alerts ADD CONSTRAINT alerts_kind_check CHECK (kind BETWEEN 1 AND 8);
 ALTER TABLE alerts ADD COLUMN software_install_id uuid;
+-- Set when the Agent's outcome is stored, so the job never reads Agent-sized lists: removed_ids are
+-- the (at most 50) requested, unheld, valid ids the install left REMOVED; reinstalled_ids are the
+-- ids it left installed that an open Alert or a recent install's removed_ids names. Installs that
+-- finished before the upgrade have neither, so they open and resolve nothing.
+ALTER TABLE software_installs
+    ADD COLUMN removed_ids text[] NOT NULL DEFAULT '{}',
+    ADD COLUMN reinstalled_ids text[] NOT NULL DEFAULT '{}';
 DROP INDEX alerts_one_open_per_endpoint_kind;
 CREATE UNIQUE INDEX alerts_one_open_per_endpoint_kind ON alerts (endpoint_id, kind)
     WHERE resolved_at IS NULL AND kind NOT IN (7, 8);
