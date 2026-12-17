@@ -298,8 +298,9 @@ pub fn final_status(outcome: &UpdateInstallOutcome) -> Option<UpdateInstallStatu
 }
 
 /// Ends the Endpoint's Requested and Running Update Installs the Agent's report does not list,
-/// unless requested over this Session (`token`): they are Lost. A record without a token counts
-/// as another Session's.
+/// but only those requested over an earlier Session than this one (`token`, a UUID v7: older
+/// sorts lower), so a late report never ends an install of a newer Session. They are Lost. A
+/// record without a token counts as earlier.
 pub async fn end_unlisted(
     pool: &PgPool,
     endpoint_id: Uuid,
@@ -308,7 +309,7 @@ pub async fn end_unlisted(
 ) -> sqlx::Result<()> {
     sqlx::query(
         "UPDATE update_installs SET status = $4, finished_at = now()
-         WHERE endpoint_id = $1 AND status IN ($5, $6) AND session_token IS DISTINCT FROM $2
+         WHERE endpoint_id = $1 AND status IN ($5, $6) AND (session_token IS NULL OR session_token < $2)
            AND id::text <> ALL($3)",
     )
     .bind(endpoint_id)
@@ -323,7 +324,8 @@ pub async fn end_unlisted(
 }
 
 /// Stores an Update Install outcome. Only the Endpoint it was sent to can end it, and only once
-/// (a Lost record counts as unfinished): a resent outcome is ignored. A late outcome with results still ends one marked Interrupted.
+/// (a Lost record counts as unfinished): a resent outcome is ignored. A late outcome with results
+/// still ends one marked Interrupted.
 pub async fn record_outcome(
     pool: &PgPool,
     endpoint_id: Uuid,
@@ -726,7 +728,9 @@ mod tests {
         use UpdateInstallStatus::{Lost, Requested, Running, Succeeded};
         let (_, ep) = endpoint(&pool).await;
         let sessions = Sessions::default();
+        let earlier = Uuid::now_v7();
         let (_rx, reg) = online(&sessions, ep, 7);
+        let newer = Uuid::now_v7();
         // Requested over this Session: kept though unlisted.
         let (own, status) = request(&pool, &sessions, new(ep, UpdateSelection::All))
             .await
@@ -736,12 +740,14 @@ mod tests {
         assert_eq!(status_of(&pool, own).await, Requested as i16);
 
         // One unfinished record at a time: (status, token, listed, expected).
-        let earlier = Uuid::now_v7();
         let cases = [
             (Requested, Some(earlier), false, Lost),
             (Running, Some(earlier), false, Lost),
             (Requested, None, false, Lost),
             (Running, Some(earlier), true, Running),
+            // A late report from a replaced Session: this record is newer.
+            (Requested, Some(newer), false, Requested),
+            (Running, Some(newer), false, Running),
             (Succeeded, Some(earlier), false, Succeeded),
         ];
         for (before, token, listed, expected) in cases {
@@ -768,7 +774,7 @@ mod tests {
             assert_eq!(status_of(&pool, id).await, expected as i16);
             assert_eq!(
                 busy_with_update_install(&pool, ep).await.unwrap(),
-                expected == Running
+                matches!(expected, Requested | Running)
             );
         }
 

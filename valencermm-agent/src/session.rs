@@ -132,12 +132,18 @@ pub async fn session_once(
     };
     let heartbeat_every = interval_or(ack.heartbeat_interval, 30);
     // First, before telemetry or any outcome resend: the Server ends the installs not listed.
-    let mut ids = installer.ids();
-    ids.extend(software_installer.ids());
-    tx.send(message(agent_message::Message::InstallReport(
-        InstallReport { ids },
-    )))
-    .await?;
+    // An unreadable state means no report this Session, so nothing is ended.
+    match (installer.ids(), software_installer.ids()) {
+        (Ok(mut ids), Ok(software)) => {
+            ids.extend(software);
+            tx.send(message(agent_message::Message::InstallReport(
+                InstallReport { ids },
+            )))
+            .await?;
+        }
+        (Err(e), _) => eprintln!("no install report this Session: {e:#}"),
+        (_, Err(e)) => eprintln!("no install report this Session: {e:#}"),
+    }
     // Telemetry runs beside the Session loop (a slow update check must not delay heartbeats)
     // and stops when the Session ends.
     let _samples = AbortOnDrop(tokio::spawn(telemetry::send_samples(

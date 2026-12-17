@@ -47,7 +47,9 @@ struct Handle {
     id: u64,
     /// The Agent's Hello `protocol_version`.
     protocol_version: u32,
-    /// Unique to this Session, stored on the installs requested over it.
+    /// Unique to this Session, stored on the installs requested over it. A UUID v7 made under
+    /// the `live` lock, so a later Session's token sorts after an earlier one's: a report ends
+    /// only records with an older token.
     token: Uuid,
     outbound: Outbound,
     close: Arc<Notify>,
@@ -100,8 +102,9 @@ impl Sessions {
     ) -> Registration {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let close = Arc::new(Notify::new());
+        let mut live = self.live.lock().unwrap();
         let token = Uuid::now_v7();
-        let old = self.live.lock().unwrap().insert(
+        let old = live.insert(
             endpoint_id,
             Handle {
                 id,
@@ -111,6 +114,7 @@ impl Sessions {
                 close: close.clone(),
             },
         );
+        drop(live);
         if let Some(old) = old {
             // notify_one stores a permit, so the old Session sees it even if not yet waiting.
             old.close.notify_one();

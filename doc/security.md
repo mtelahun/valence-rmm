@@ -26,9 +26,9 @@ From then on the Agent trusts only the Agent CA it saved, not the system's CA li
 
 ### The Agent connection
 
-After Hello, an Agent at protocol 7 or later sends one install report per Session: the ids of the installs it knows. The Server uses it only for that Endpoint's own records: it ends (as Lost) the unfinished ones it does not list that were requested over an earlier Session, and ignores ids it does not know. Older Agents send no report and nothing is ended for them.
-
 Agents connect to the Agent port (7443) with mutual TLS: both sides present certificates from the Agent CA. On every call the Server checks that the certificate was issued by it to an Endpoint that still exists and is not Revoked, so revoking or deleting an Endpoint cuts it off at once, including an open connection. Agents renew their certificate when it has under 30 days left.
+
+After Hello, an Agent at protocol 7 or later sends one install report per Session: the ids of the installs it knows. The Server uses it only for that Endpoint's own records: it ends (as Lost) the unfinished ones it does not list that were requested over an earlier Session (never one of a newer Session), and ignores ids it does not know. An Agent that cannot read its install state sends no report that Session. Older Agents send no report and nothing is ended for them.
 
 ### Operators
 

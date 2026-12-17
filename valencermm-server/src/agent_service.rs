@@ -1347,4 +1347,70 @@ mod tests {
             .unwrap();
         assert_eq!(state(id).await.unwrap().2.as_deref(), Some("no shutdown"));
     }
+
+    #[sqlx::test]
+    async fn only_a_protocol_7_report_ends_unfinished_installs(pool: PgPool) {
+        use valencermm_proto::agent::v1::InstallReport;
+        let h = start(pool).await;
+        let (ep, identity) = paired_endpoint(&h).await;
+        let (software, update) = (Uuid::now_v7(), Uuid::now_v7());
+        sqlx::query(
+            "INSERT INTO software_installs (id, endpoint_id, endpoint_hostname, operator_username,
+                                            status)
+             VALUES ($1, $2, '', 'alice', 1)",
+        )
+        .bind(software)
+        .bind(ep)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO update_installs (id, endpoint_id, endpoint_hostname, operator_username,
+                                          selection, reboot, status)
+             VALUES ($1, $2, '', 'alice', 1, 1, 1)",
+        )
+        .bind(update)
+        .bind(ep)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+        let statuses = || async {
+            let s: (i16, i16) = sqlx::query_as(
+                "SELECT (SELECT status FROM software_installs WHERE id = $1),
+                        (SELECT status FROM update_installs WHERE id = $2)",
+            )
+            .bind(software)
+            .bind(update)
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+            s
+        };
+
+        // A protocol 6 Agent sends no report: nothing is ended.
+        let (tx, resp) = open(&h, identity.clone(), hello(6)).await;
+        resp.unwrap().message().await.unwrap();
+        flush(&h, &tx).await;
+        assert_eq!(statuses().await, (1, 1));
+
+        // A report on a later Session that lists the Update Install ends only the other one.
+        let (tx, resp) = open(&h, identity.clone(), hello(7)).await;
+        resp.unwrap().message().await.unwrap();
+        tx.send(msg(agent_message::Message::InstallReport(InstallReport {
+            ids: vec![update.to_string()],
+        })))
+        .await
+        .unwrap();
+        flush(&h, &tx).await;
+        assert_eq!(statuses().await, (7, 1));
+
+        // Unlisted, it is ended too.
+        tx.send(msg(agent_message::Message::InstallReport(InstallReport {
+            ids: Vec::new(),
+        })))
+        .await
+        .unwrap();
+        flush(&h, &tx).await;
+        assert_eq!(statuses().await, (7, 8));
+    }
 }

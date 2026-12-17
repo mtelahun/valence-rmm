@@ -410,8 +410,10 @@ pub async fn running(pool: &PgPool, endpoint_id: Uuid) -> sqlx::Result<bool> {
     .await
 }
 
-/// Ends the Endpoint's Running installs the Agent's report does not list, unless requested over
-/// this Session (`token`): they are Lost. A record without a token counts as another Session's.
+/// Ends the Endpoint's Running installs the Agent's report does not list, but only those
+/// requested over an earlier Session than this one (`token`, a UUID v7: older sorts lower), so a
+/// late report never ends an install of a newer Session. They are Lost. A record without a token
+/// counts as earlier.
 pub async fn end_unlisted(
     pool: &PgPool,
     endpoint_id: Uuid,
@@ -420,7 +422,7 @@ pub async fn end_unlisted(
 ) -> sqlx::Result<()> {
     sqlx::query(
         "UPDATE software_installs SET status = $4, finished_at = now()
-         WHERE endpoint_id = $1 AND status = $5 AND session_token IS DISTINCT FROM $2
+         WHERE endpoint_id = $1 AND status = $5 AND (session_token IS NULL OR session_token < $2)
            AND id::text <> ALL($3)",
     )
     .bind(endpoint_id)
@@ -434,8 +436,9 @@ pub async fn end_unlisted(
 }
 
 /// Stores an Agent outcome. Only the Endpoint it was sent to can end it, and only once (a Lost
-/// record counts as unfinished): a resent outcome is ignored. A reboot-required result sets the Endpoint's Reboot required to yes, and
-/// the fresh Software updates are stored as the Agent's report of them is.
+/// record counts as unfinished): a resent outcome is ignored. A reboot-required result sets the
+/// Endpoint's Reboot required to yes, and the fresh Software updates are stored as the Agent's
+/// report of them is.
 pub async fn record_outcome(
     pool: &PgPool,
     endpoint_id: Uuid,
@@ -607,23 +610,38 @@ mod tests {
             .unwrap()
     }
 
-    fn outcome(id: Uuid) -> SoftwareInstallOutcome {
+    fn outcome(id: Uuid, kind: SoftwareInstallResultKind) -> SoftwareInstallOutcome {
         SoftwareInstallOutcome {
             id: id.to_string(),
+            results: vec![valencermm_proto::common::v1::SoftwareInstallResult {
+                winget_id: "git".into(),
+                kind: kind as i32,
+                ..Default::default()
+            }],
             ..Default::default()
         }
+    }
+
+    async fn results(pool: &PgPool, id: Uuid) -> serde_json::Value {
+        sqlx::query_scalar("SELECT results FROM software_installs WHERE id = $1")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
     }
 
     #[sqlx::test]
     async fn a_report_ends_only_unlisted_installs_of_earlier_sessions(pool: PgPool) {
         use SoftwareInstallStatus::{Finished, Lost, Running};
-        let (earlier, own) = (Uuid::now_v7(), Uuid::now_v7());
+        let (earlier, own, newer) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
         // (status, token, listed, expected): one record per Endpoint, as one Running is allowed.
         let cases = [
             (Running, Some(earlier), false, Lost),
             (Running, None, false, Lost),
             (Running, Some(earlier), true, Running),
             (Running, Some(own), false, Running),
+            // A late report from a replaced Session: this one is newer.
+            (Running, Some(newer), false, Running),
             (Finished, Some(earlier), false, Finished),
         ];
         for (status_before, token, listed, expected) in cases {
@@ -663,22 +681,26 @@ mod tests {
         // Another install is accepted by the partial unique index.
         install(&pool, ep, SoftwareInstallStatus::Running, None).await;
 
-        record_outcome(&pool, ep, &outcome(id)).await.unwrap();
+        record_outcome(
+            &pool,
+            ep,
+            &outcome(id, SoftwareInstallResultKind::Installed),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             status(&pool, id).await,
             SoftwareInstallStatus::Finished as i16
         );
-        sqlx::query("UPDATE software_installs SET status = $2 WHERE id = $1")
-            .bind(id)
-            .bind(SoftwareInstallStatus::Lost as i16)
-            .execute(&pool)
+        let stored = results(&pool, id).await;
+        assert_eq!(
+            stored[0]["kind"],
+            SoftwareInstallResultKind::Installed as i32
+        );
+        // A second, different outcome for the same install is ignored once it is Finished.
+        record_outcome(&pool, ep, &outcome(id, SoftwareInstallResultKind::Failed))
             .await
             .unwrap();
-        // A second outcome for the same install is ignored once it is Finished.
-        record_outcome(&pool, ep, &outcome(id)).await.unwrap();
-        assert_eq!(
-            status(&pool, id).await,
-            SoftwareInstallStatus::Finished as i16
-        );
+        assert_eq!(results(&pool, id).await, stored);
     }
 }

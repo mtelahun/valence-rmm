@@ -208,6 +208,7 @@ function ScheduledPatching({ endpoint }: { endpoint: Endpoint }) {
           {sp.currentWindow && <p>Window open now until {at(sp.currentWindow.end)} ({sp.timezone})</p>}
           {sp.nextWindow && <p>{sp.currentWindow ? "Then" : "Next window"}: {range(sp.nextWindow)}</p>}
           <p class="muted">Last scheduled result: {run ? `${result}, window ${at(run.windowStart)}` : "None yet"}</p>
+          {run?.installStatus === UpdateInstallStatus.LOST && <p class="muted">{LOST_TEXT}</p>}
         </>
       )}
     </section>
@@ -387,6 +388,8 @@ function InstallButton({ id, installed, failed }: { id: string; installed: () =>
   );
 }
 
+const LOST_TEXT = "The Agent has no record of it; it never ran it, or its outcome is unknown.";
+
 const INSTALL_STATE: Record<number, string> = {
   [UpdateInstallStatus.REQUESTED]: "Requested",
   [UpdateInstallStatus.RUNNING]: "Running",
@@ -461,7 +464,10 @@ function UpdateInstalls({ id, macos, reloads, failed }: { id: string; macos: boo
             <tbody>
               {installs.map((i) => (
                 <tr key={i.id}>
-                  <td>{INSTALL_STATE[i.status] ?? "Unknown"}</td>
+                  <td>
+                    {INSTALL_STATE[i.status] ?? "Unknown"}
+                    {i.status === UpdateInstallStatus.LOST && <div class="muted">{LOST_TEXT}</div>}
+                  </td>
                   <td>{when(i.createdAt)}</td>
                   <td>{i.selection === UpdateSelection.SECURITY ? "Security" : "All"}</td>
                   <td>{rebootCell(i)}</td>
@@ -1083,9 +1089,10 @@ function SoftwareInstalls({ id, reloads, installed, failed }: { id: string; relo
                   <td>{i.action === SoftwareInstallAction.UNINSTALL ? "Uninstall" : "Install"}</td>
                   <td>
                     {SOFTWARE_INSTALL_STATE[i.status] ?? "Unknown"}
+                    {i.status === SoftwareInstallStatus.LOST && <div class="muted">{LOST_TEXT}</div>}
                     {i.cancelledBy !== undefined && (
                       <div class="muted">
-                        {i.status === SoftwareInstallStatus.RUNNING ? "cancel requested" : "cancelled"} by {i.cancelledBy} at {when(i.cancelledAt)}
+                        {i.status === SoftwareInstallStatus.RUNNING ? "cancel requested" : i.status === SoftwareInstallStatus.LOST ? "cancel was requested" : "cancelled"} by {i.cancelledBy} at {when(i.cancelledAt)}
                       </div>
                     )}
                     {i.status === SoftwareInstallStatus.RUNNING && i.cancelledBy === undefined && (

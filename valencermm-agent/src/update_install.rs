@@ -209,11 +209,17 @@ impl<H: Host> Installer<H> {
         self.accepted.lock().unwrap().insert(id.to_owned());
     }
 
-    /// The ids this Agent knows: accepted, running, or finished and not yet acknowledged.
-    pub fn ids(&self) -> Vec<String> {
+    /// The ids this Agent knows: accepted, running, or finished and not yet acknowledged. An
+    /// unreadable or unparsable record is an error, not "none": a report must never omit an
+    /// install that may still be running.
+    pub fn ids(&self) -> anyhow::Result<Vec<String>> {
         let mut ids: Vec<String> = self.accepted.lock().unwrap().iter().cloned().collect();
-        ids.extend(load(&self.dir).filter(|r| !r.reboot_acked).map(|r| r.id));
-        ids
+        ids.extend(
+            try_load(&self.dir)?
+                .filter(|r| !r.reboot_acked)
+                .map(|r| r.id),
+        );
+        Ok(ids)
     }
 
     /// Handles a request from the Server. "Started" and a busy refusal go to `tx` (the current
@@ -703,9 +709,23 @@ pub(crate) fn valid_id(id: &str) -> bool {
 }
 
 pub fn load(dir: &Path) -> Option<Record> {
-    let record: Record = serde_json::from_slice(&std::fs::read(dir.join(STATE)).ok()?).ok()?;
+    try_load(dir).ok().flatten()
+}
+
+/// Like `load`, but only a missing record is `None`: any other failure to read it is an error.
+fn try_load(dir: &Path) -> anyhow::Result<Option<Record>> {
+    let bytes = match std::fs::read(dir.join(STATE)) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let record: Record = serde_json::from_slice(&bytes)?;
     // The state directory may be writable by others: the id names files and a task.
-    valid_id(&record.id).then_some(record)
+    anyhow::ensure!(
+        valid_id(&record.id),
+        "the Update Install record has an invalid id"
+    );
+    Ok(Some(record))
 }
 
 /// Atomic, so a crash never leaves the record half-written.
@@ -1387,15 +1407,21 @@ mod tests {
         };
         let dir = tempfile::tempdir().unwrap();
         let installer = Installer::new(dir.path(), Fake::new(&[], &[]));
-        assert!(installer.ids().is_empty());
+        assert!(installer.ids().unwrap().is_empty());
         save(dir.path(), &record).unwrap();
-        assert_eq!(installer.ids(), vec![ID.to_owned()]);
+        assert_eq!(installer.ids().unwrap(), vec![ID.to_owned()]);
         installer.accept("other");
-        assert_eq!(installer.ids().len(), 2);
+        assert_eq!(installer.ids().unwrap().len(), 2);
         // Acknowledged (waiting for the reboot): the Server has its outcome.
         record.reboot_acked = true;
         save(dir.path(), &record).unwrap();
-        assert_eq!(installer.ids(), vec!["other".to_owned()]);
+        assert_eq!(installer.ids().unwrap(), vec!["other".to_owned()]);
+        // An unparsable record, or a state folder that is a regular file, is an error.
+        std::fs::write(dir.path().join(STATE), b"{").unwrap();
+        assert!(installer.ids().is_err());
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(Installer::new(&file, Fake::new(&[], &[])).ids().is_err());
     }
 
     #[tokio::test]
