@@ -47,31 +47,40 @@ pub async fn check_removed_alerts<'a>(
     links: impl Into<Links<'a>>,
 ) -> sqlx::Result<u64> {
     let links = links.into();
-    // One row per (install, removed id); `alert_id` is its open Alert. Only open Alerts and
-    // installs without any Alert are wanted (hence the NOT EXISTS below). The ids are the install's
-    // `removed_ids` and `reinstalled_ids`, which `record_outcome` bounds.
+    // One row per (install, removed id) with something to do: `alert_id` is its open Alert, which
+    // resolves when alerts are off, the Endpoint is Revoked or a later install put the application
+    // back; an install without any Alert opens one. The ids are the install's `removed_ids` and
+    // `reinstalled_ids`, which `record_outcome` bounds. `b` reads each recent install's list once:
+    // only installs finished in the last 8 days put an application back, so an outcome whose finish
+    // time is older than that (an Agent offline for over a week with the outcome unsent) resolves
+    // nothing, and the Operator resolves the Alert by hand.
     let rows: Vec<Row> = sqlx::query_as(
-        "SELECT i.endpoint_id, e.environment_id, env.name AS environment_name, e.hostname,
-                r AS winget_id, i.id AS install_id, i.finished_at, a.id AS alert_id,
-                e.alerts_enabled AND e.revoked_at IS NULL AS active,
-                EXISTS (SELECT 1 FROM software_installs j
-                        WHERE j.endpoint_id = i.endpoint_id AND j.status = $1
-                          AND j.finished_at > i.finished_at
-                          AND r = ANY(j.reinstalled_ids)) AS back
-         FROM software_installs i
-         CROSS JOIN LATERAL unnest(i.removed_ids) r
-         JOIN endpoints e ON e.id = i.endpoint_id
-         JOIN environments env ON env.id = e.environment_id
-         LEFT JOIN alerts a ON a.software_install_id = i.id AND a.detail = r
-                           AND a.kind = $2 AND a.resolved_at IS NULL
-         WHERE i.status = $1
-           AND EXISTS (SELECT 1 FROM update_policy_runs p WHERE p.software_install_id = i.id)
-           AND (a.id IS NOT NULL
-                OR (i.finished_at > $3
-                    AND NOT EXISTS (SELECT 1 FROM alerts h
-                                    WHERE h.software_install_id = i.id
-                                      AND h.detail = r AND h.kind = $2)))
-         ORDER BY i.id, r",
+        "SELECT * FROM (
+             SELECT i.endpoint_id, e.environment_id, env.name AS environment_name, e.hostname,
+                    r AS winget_id, i.id AS install_id, i.finished_at, a.id AS alert_id,
+                    e.alerts_enabled AND e.revoked_at IS NULL AS active,
+                    coalesce(b.at > i.finished_at, false) AS back
+             FROM software_installs i
+             CROSS JOIN LATERAL unnest(i.removed_ids) r
+             JOIN endpoints e ON e.id = i.endpoint_id
+             JOIN environments env ON env.id = e.environment_id
+             LEFT JOIN alerts a ON a.software_install_id = i.id AND a.detail = r
+                               AND a.kind = $2 AND a.resolved_at IS NULL
+             LEFT JOIN (SELECT j.endpoint_id, x AS id, max(j.finished_at) AS at
+                        FROM software_installs j CROSS JOIN LATERAL unnest(j.reinstalled_ids) x
+                        WHERE j.status = $1 AND j.finished_at > $3 - interval '1 day'
+                        GROUP BY 1, 2) b ON b.endpoint_id = i.endpoint_id AND b.id = r
+             WHERE i.status = $1
+               AND EXISTS (SELECT 1 FROM update_policy_runs p WHERE p.software_install_id = i.id)
+               AND (a.id IS NOT NULL
+                    OR (i.finished_at > $3
+                        AND NOT EXISTS (SELECT 1 FROM alerts h
+                                        WHERE h.software_install_id = i.id
+                                          AND h.detail = r AND h.kind = $2)))
+         ) q
+         WHERE (alert_id IS NOT NULL AND (NOT active OR back))
+            OR (alert_id IS NULL AND active AND NOT back)
+         ORDER BY install_id, winget_id",
     )
     .bind(FINISHED)
     .bind(APPLICATION_REMOVED)
@@ -515,6 +524,60 @@ mod tests {
             .unwrap();
         report(&pool, ep, id, 0, &[("A.A".into(), 2)]).await;
         assert_eq!(read().await, before);
+    }
+
+    #[sqlx::test]
+    async fn many_installs_of_one_endpoint_keep_at_most_the_cap_of_open_alerts(pool: PgPool) {
+        let ep = setup(&pool).await;
+        // Six installs, each removing 20 ids of its own (a hostile Agent's list).
+        for n in 0..6 {
+            let ids: Vec<String> = (0..20).map(|i| format!("App.N{n}x{i}")).collect();
+            removed_all(&pool, ep, &ids, 0).await;
+        }
+        let stored: i64 =
+            sqlx::query_scalar("SELECT sum(cardinality(removed_ids)) FROM software_installs")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(stored, 50);
+        assert_eq!(check(&pool).await, 50);
+        assert_eq!(alerts(&pool).await.len(), 50);
+    }
+
+    #[sqlx::test]
+    async fn an_old_alert_still_resolves_after_many_other_installs(pool: PgPool) {
+        let ep = setup(&pool).await;
+        install(&pool, ep, true, "policy", 3, ("A.A", 7)).await;
+        check(&pool).await;
+        for n in 0..5 {
+            let ids = names(&[&format!("Other.N{n}")]);
+            removed_all(&pool, ep, &ids, 0).await;
+        }
+        check(&pool).await;
+        install(&pool, ep, true, "policy", 0, ("A.A", 3)).await;
+        check(&pool).await;
+        let open: Vec<_> = alerts(&pool)
+            .await
+            .into_iter()
+            .filter(|a| a.2)
+            .map(|a| a.0)
+            .collect();
+        assert!(!open.contains(&"A.A".to_string()), "{open:?}");
+        assert_eq!(open.len(), 5);
+    }
+
+    #[sqlx::test]
+    async fn a_finish_time_too_old_for_postgres_is_stored(pool: PgPool) {
+        let ep = setup(&pool).await;
+        let ids = names(&["A.A"]);
+        let id = begin(&pool, ep, (true, "policy"), (&ids, &[]), 1).await;
+        report(&pool, ep, id, 3_000_000, &[("A.A".into(), 5)]).await;
+        let status: i16 = sqlx::query_scalar("SELECT status FROM software_installs WHERE id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(status, 2);
     }
 
     async fn check(pool: &PgPool) -> u64 {

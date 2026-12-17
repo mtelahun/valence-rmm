@@ -20,5 +20,6 @@ ALTER TABLE software_installs
 DROP INDEX alerts_one_open_per_endpoint_kind;
 CREATE UNIQUE INDEX alerts_one_open_per_endpoint_kind ON alerts (endpoint_id, kind)
     WHERE resolved_at IS NULL AND kind NOT IN (7, 8);
+CREATE INDEX alerts_application_install ON alerts (software_install_id, detail) WHERE kind = 8;
 CREATE UNIQUE INDEX alerts_one_open_per_endpoint_application ON alerts (endpoint_id, detail)
     WHERE resolved_at IS NULL AND kind = 8;
