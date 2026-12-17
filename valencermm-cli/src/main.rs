@@ -303,6 +303,7 @@ enum AlertKindArg {
     HighMemory,
     DiskAlmostFull,
     ServiceDown,
+    ApplicationRemoved,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -322,6 +323,7 @@ impl From<AlertKindArg> for AlertKind {
             AlertKindArg::HighMemory => AlertKind::HighMemory,
             AlertKindArg::DiskAlmostFull => AlertKind::DiskAlmostFull,
             AlertKindArg::ServiceDown => AlertKind::ServiceDown,
+            AlertKindArg::ApplicationRemoved => AlertKind::ApplicationRemoved,
         }
     }
 }
@@ -514,6 +516,10 @@ enum PolicyCmd {
         /// Install the Software updates before the Updates (default: keep the stored value).
         #[arg(long, value_parser = ["on", "off"])]
         software_updates: Option<String>,
+        /// Days a Software update may stay pending before an Endpoint is Behind, 1 to 3650, or
+        /// off (default: keep the stored value).
+        #[arg(long, value_parser = parse_software_behind_days)]
+        software_behind_days: Option<u32>,
     },
 }
 
@@ -542,6 +548,17 @@ fn parse_start(s: &str) -> Result<String, String> {
         .filter(|_| s.len() == 5)
         .map(|_| s.to_owned())
         .ok_or_else(|| format!("invalid start {s:?}; use HH:MM"))
+}
+
+/// 1 to 3650 days, or `off` (0 on the wire).
+fn parse_software_behind_days(s: &str) -> Result<u32, String> {
+    if s == "off" {
+        return Ok(0);
+    }
+    s.parse::<u32>()
+        .ok()
+        .filter(|d| (1..=3650).contains(d))
+        .ok_or_else(|| format!("invalid value {s:?}; use 1 to 3650 or off"))
 }
 
 /// "Tue 02:00" for a window key.
@@ -618,6 +635,7 @@ fn render_policy(p: &UpdatePolicy, st: Option<&UpdatePolicyStatus>, json: bool) 
             "behind_windows": p.behind_windows,
             "stale_days": p.stale_days,
             "software_updates": p.software_updates,
+            "software_behind_days": p.software_behind_days,
         });
         if let Some(st) = st {
             v["next_window"] = next_window_line(st).into();
@@ -638,6 +656,13 @@ fn render_policy(p: &UpdatePolicy, st: Option<&UpdatePolicyStatus>, json: bool) 
         ("behind_windows", p.behind_windows.to_string()),
         ("stale_days", p.stale_days.to_string()),
         ("software_updates", p.software_updates.to_string()),
+        (
+            "software_behind_days",
+            match p.software_behind_days {
+                0 => "off".into(),
+                d => d.to_string(),
+            },
+        ),
     ];
     if let Some(st) = st {
         let next = match (p.enabled, next_window_line(st)) {
@@ -1243,6 +1268,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                         behind_windows,
                         stale_days,
                         software_updates,
+                        software_behind_days,
                     } => {
                         let environment_id = environment_id(&mut api, &environment).await?;
                         // Thresholds left out keep their current values.
@@ -1281,6 +1307,8 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                                 stale_days: stale_days.unwrap_or(current.stale_days),
                                 software_updates: software_updates
                                     .map_or(current.software_updates, |s| s == "on"),
+                                software_behind_days: software_behind_days
+                                    .unwrap_or(current.software_behind_days),
                             }),
                         });
                         let p = api.client.set_update_policy(req).await.map_err(status)?;
@@ -3178,6 +3206,7 @@ fn compliance_reasons(c: &Compliance) -> String {
             Ok(BehindReason::PendingSecurityTooLong) => Some("pending security too long"),
             Ok(BehindReason::ScheduledPatching) => Some("scheduled patching"),
             Ok(BehindReason::ListStale) => Some("list stale"),
+            Ok(BehindReason::SoftwareTooLong) => Some("software too long"),
             _ => None,
         })
         .collect::<Vec<_>>()
@@ -3718,12 +3747,39 @@ mod tests {
         assert_eq!(v["days"], "mon,wed");
         assert_eq!(v["start"], "02:00");
         assert_eq!(v["software_updates"], false);
-        assert!(render_policy(&p, None, false).contains("enabled           true"));
+        assert!(render_policy(&p, None, false).contains("enabled               true"));
         let p = UpdatePolicy {
             software_updates: true,
             ..p
         };
-        assert!(render_policy(&p, None, false).contains("software_updates  true"));
+        assert!(render_policy(&p, None, false).contains("software_updates      true"));
+        // 0 is off.
+        assert_eq!(v["software_behind_days"], 0);
+        assert!(render_policy(&p, None, false).contains("software_behind_days  off"));
+        let p = UpdatePolicy {
+            software_behind_days: 5,
+            ..p
+        };
+        assert!(render_policy(&p, None, false).contains("software_behind_days  5"));
+    }
+
+    #[test]
+    fn software_behind_days_is_1_to_3650_or_off() {
+        assert_eq!(parse_software_behind_days("off"), Ok(0));
+        assert_eq!(parse_software_behind_days("1"), Ok(1));
+        assert_eq!(parse_software_behind_days("3650"), Ok(3650));
+        for bad in ["0", "3651", "-1", "", "on"] {
+            assert!(parse_software_behind_days(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn compliance_reason_text() {
+        let c = Compliance {
+            reasons: vec![BehindReason::SoftwareTooLong as i32],
+            ..Default::default()
+        };
+        assert_eq!(compliance_reasons(&c), "software too long");
     }
 
     #[test]

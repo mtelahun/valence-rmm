@@ -91,4 +91,9 @@ export function policyDays(text: string): number | undefined {
   return /^\d+$/.test(text.trim()) && n >= 1 && n <= 3650 ? n : undefined;
 }
 
+// The Software update threshold: empty is off (0), else whole days from 1 to 3650; undefined when the text isn't one.
+export function softwareBehindDays(text: string): number | undefined {
+  return text.trim() === "" ? 0 : policyDays(text);
+}
+
 export const POLICY_DAYS_ERROR = "Each threshold must be a whole number from 1 to 3650.";

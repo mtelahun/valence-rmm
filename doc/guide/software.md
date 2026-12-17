@@ -23,7 +23,7 @@ The search matches any part of the name, in any case. Admins search every Enviro
 
 On Windows Endpoints the Agent asks winget (the Windows Package Manager) which installed applications have a newer version in the winget source, and reports the list: winget id, name, installed and available version. It checks every hour and sends the list when it changes. **Check now** on the Updates tab, or `valencermm updates check`, also re-checks it ([Patching](patching.md)).
 
-Only machine-wide applications from the winget source are listed. To install or upgrade them, see below. Linux and macOS Endpoints have no Software updates.
+Only machine-wide applications from the winget source are listed. Applications pending longer than `software_behind_days` make the Endpoint Behind ([Compliance](patching.md#compliance)), and an application removed by an automatic install opens an [Alert](monitoring-and-alerts.md). To install or upgrade them, see below. Linux and macOS Endpoints have no Software updates.
 
 **Web UI:** the Endpoint's **Software** tab, above **Installed software**. It shows nothing until the Agent has reported. If the Endpoint has no winget, it says "winget not available on this Endpoint". **Check now** there re-checks the list.
 

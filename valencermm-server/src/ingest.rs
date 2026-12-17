@@ -156,7 +156,8 @@ pub async fn installed_software(
     tx.commit().await
 }
 
-/// Replaces the Endpoint's Software updates with a known list, or clears them when winget is not
+/// Updates the Endpoint's Software updates to a known list (keeping the first-seen time of ids
+/// still listed), or clears them when winget is not
 /// available, and records the state and when the Agent collected it.
 pub async fn software_updates(
     pool: &PgPool,
@@ -178,14 +179,23 @@ pub async fn software_updates(
     let available: Vec<&str> = items.iter().map(|i| i.available.as_str()).collect();
     let sources: Vec<&str> = items.iter().map(|i| i.source.as_str()).collect();
     let mut tx = pool.begin().await?;
-    sqlx::query("DELETE FROM software_updates WHERE endpoint_id = $1")
-        .bind(endpoint_id)
-        .execute(&mut *tx)
-        .await?;
+    // Ids not listed go; a listed id keeps its first_seen_at, so a returning id starts again.
+    // NOT IN over the unnested list stays fast under a generic plan; the ids are never null.
+    sqlx::query(
+        "DELETE FROM software_updates
+         WHERE endpoint_id = $1 AND winget_id NOT IN (SELECT unnest($2::text[]))",
+    )
+    .bind(endpoint_id)
+    .bind(&ids)
+    .execute(&mut *tx)
+    .await?;
     sqlx::query(
         "INSERT INTO software_updates (endpoint_id, winget_id, name, installed, available, source)
-         SELECT $1, * FROM UNNEST($2::text[], $3::text[], $4::text[], $5::text[], $6::text[])
-         ON CONFLICT DO NOTHING",
+         SELECT DISTINCT ON (id) $1, * FROM UNNEST($2::text[], $3::text[], $4::text[], $5::text[], $6::text[])
+             AS u (id, name, installed, available, source)
+         ON CONFLICT (endpoint_id, winget_id) DO UPDATE SET
+             name = EXCLUDED.name, installed = EXCLUDED.installed,
+             available = EXCLUDED.available, source = EXCLUDED.source",
     )
     .bind(endpoint_id)
     .bind(&ids)
@@ -603,6 +613,53 @@ mod tests {
             updates_state(&pool, ep).await.0,
             Some(SoftwareUpdatesState::NotAvailable as i32)
         );
+    }
+
+    #[sqlx::test]
+    async fn software_updates_keep_first_seen_until_the_id_leaves(pool: PgPool) {
+        let ep = endpoint(&pool).await;
+        let first_seen = |id: &'static str| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_as::<_, (DateTime<Utc>, String)>(
+                    "SELECT first_seen_at, available FROM software_updates
+                     WHERE endpoint_id = $1 AND winget_id = $2",
+                )
+                .bind(ep)
+                .bind(id)
+                .fetch_optional(&pool)
+                .await
+                .unwrap()
+            }
+        };
+        let known = |ids: &[&str]| updates(SoftwareUpdatesState::Known, ids);
+        software_updates(&pool, ep, &known(&["A.A", "B.B"]))
+            .await
+            .unwrap();
+        sqlx::query("UPDATE software_updates SET first_seen_at = now() - interval '10 days'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (old, _) = first_seen("A.A").await.unwrap();
+        // A newer available version of a listed id keeps the time; the id left out is deleted.
+        let mut newer = known(&["A.A"]);
+        newer.items[0].available = "3".into();
+        software_updates(&pool, ep, &newer).await.unwrap();
+        assert_eq!(first_seen("A.A").await.unwrap(), (old, "3".to_string()));
+        assert!(first_seen("B.B").await.is_none());
+        // A returning id starts again.
+        software_updates(&pool, ep, &known(&["A.A", "B.B"]))
+            .await
+            .unwrap();
+        assert!(first_seen("B.B").await.unwrap().0 > old);
+        assert_eq!(first_seen("A.A").await.unwrap().0, old);
+        // Not available clears every row; the id then starts again.
+        software_updates(&pool, ep, &updates(SoftwareUpdatesState::NotAvailable, &[]))
+            .await
+            .unwrap();
+        assert!(first_seen("A.A").await.is_none());
+        software_updates(&pool, ep, &known(&["A.A"])).await.unwrap();
+        assert!(first_seen("A.A").await.unwrap().0 > old);
     }
 
     #[sqlx::test]

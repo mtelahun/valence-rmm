@@ -19,6 +19,8 @@ const KIND_LABELS: Record<number, string> = {
   [NotificationKind.DISK_BACK_TO_NORMAL]: "Disk back to normal",
   [NotificationKind.SERVICE_DOWN]: "Service down",
   [NotificationKind.SERVICE_BACK_UP]: "Service back up",
+  [NotificationKind.APPLICATION_REMOVED]: "Application removed",
+  [NotificationKind.APPLICATION_BACK]: "Application back",
 };
 
 function duration(d: Duration): string {

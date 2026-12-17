@@ -173,6 +173,8 @@ function Compliance({ endpoint }: { endpoint: Endpoint }) {
                   {r === BehindReason.SCHEDULED_PATCHING &&
                     'The last scheduled run failed, or several scheduled windows in a row were missed'}
                   {r === BehindReason.LIST_STALE && `The Update list is more than ${c.staleDays} days old`}
+                  {r === BehindReason.SOFTWARE_TOO_LONG &&
+                    `A Software update has been pending for more than ${c.softwareBehindDays} days`}
                 </li>
               ))}
             </ul>
