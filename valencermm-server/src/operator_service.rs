@@ -1,6 +1,6 @@
 //! The Operator port's gRPC service (used by the CLI directly and the web UI via grpc-web).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -1670,11 +1670,11 @@ impl OperatorService for OperatorApi {
             .map_err(internal)?;
         if req.group_by_application {
             // winget id -> (name, Endpoints, newest available)
-            let mut groups: BTreeMap<String, (String, HashSet<Uuid>, String)> = BTreeMap::new();
+            let mut groups: BTreeMap<String, (String, BTreeSet<Uuid>, String)> = BTreeMap::new();
             for (_, endpoint, _, id, name, _, available, _) in rows {
                 let g = groups
                     .entry(id)
-                    .or_insert((name, HashSet::new(), available.clone()));
+                    .or_insert((name, BTreeSet::new(), available.clone()));
                 g.1.insert(endpoint);
                 if agent_updates::compare_versions(&available, &g.2).is_gt() {
                     g.2 = available;
@@ -1688,6 +1688,11 @@ impl OperatorService for OperatorApi {
                         name,
                         endpoint_count: endpoints.len() as u32,
                         newest_available,
+                        endpoint_ids: if req.with_endpoint_ids {
+                            endpoints.iter().map(Uuid::to_string).collect()
+                        } else {
+                            Vec::new()
+                        },
                     },
                 )
                 .collect();
@@ -2316,37 +2321,95 @@ impl OperatorService for OperatorApi {
             software_installs::checked_ids(ids.clone())
                 .map_err(|e| Status::invalid_argument(e.to_string()))?;
         }
-        let endpoints: Vec<(Uuid,)> = sqlx::query_as(
+        let endpoints: Vec<Uuid> = sqlx::query_scalar(
             "SELECT id FROM endpoints WHERE environment_id = $1 ORDER BY hostname, id",
         )
         .bind(environment_id)
         .fetch_all(&self.pool)
         .await
         .map_err(internal)?;
-        let mut resp = InstallSoftwareOnEnvironmentResponse::default();
-        for (endpoint_id,) in endpoints {
-            let new = NewSoftwareInstall {
-                endpoint_id,
-                operator_username: operator.username.clone(),
-                ids: ids.clone(),
-                all: req.all,
-                action: if uninstall {
-                    SoftwareInstallAction::Uninstall
-                } else {
-                    SoftwareInstallAction::Install
-                },
-            };
-            match software_installs::request(&self.pool, &self.sessions, new).await {
-                Ok(id) => resp.installs.push(self.software_install(id).await?),
-                // Deleted while the loop ran.
-                Err(software_installs::RequestError::NotFound) => {}
-                Err(e @ software_installs::RequestError::Invalid(_)) => {
-                    return Err(Status::invalid_argument(e.to_string()))
-                }
-                Err(software_installs::RequestError::Db(e)) => return Err(internal(e)),
+        let action = if uninstall {
+            SoftwareInstallAction::Uninstall
+        } else {
+            SoftwareInstallAction::Install
+        };
+        let installs = self
+            .install_on_each(&operator, endpoints, &ids, req.all, action)
+            .await?;
+        Ok(Response::new(InstallSoftwareOnEnvironmentResponse {
+            installs,
+        }))
+    }
+
+    async fn upgrade_software(
+        &self,
+        req: Request<UpgradeSoftwareRequest>,
+    ) -> Result<Response<UpgradeSoftwareResponse>, Status> {
+        use upgrade_software_request::Selection;
+        let operator = authenticate(&self.pool, &req).await?;
+        let req = req.into_inner();
+        // Checked once so a bad request starts nothing on any Endpoint.
+        let ids = software_installs::checked_ids(vec![req.winget_id])
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let (listed, environment_id): (Option<Vec<Uuid>>, Option<Uuid>) = match req.selection {
+            Some(Selection::Endpoints(l)) if !l.ids.is_empty() => {
+                let listed = l.ids.iter().map(|id| parse_id(id, "endpoints"));
+                (Some(listed.collect::<Result<_, _>>()?), None)
             }
-        }
-        Ok(Response::new(resp))
+            Some(Selection::EnvironmentId(id)) => {
+                let id = parse_id(&id, "environment_id")?;
+                self.require_environment(&operator, id).await?;
+                (None, Some(id))
+            }
+            Some(Selection::Everywhere(true)) => (None, None),
+            _ => {
+                return Err(Status::invalid_argument(
+                    "give at least one Endpoint, an Environment, or everywhere",
+                ))
+            }
+        };
+        // Listed Endpoints are taken as they are; otherwise those that have the Software update.
+        let endpoints: Vec<Uuid> = sqlx::query_scalar(&format!(
+            "SELECT e.id FROM endpoints e
+             WHERE ($1 OR {})
+               AND ($3::uuid IS NULL OR e.environment_id = $3)
+               AND CASE WHEN $4::uuid[] IS NULL
+                   THEN EXISTS (SELECT 1 FROM software_updates u
+                                WHERE u.endpoint_id = e.id AND u.winget_id = $5)
+                   ELSE e.id = ANY($4) END
+             ORDER BY e.hostname, e.id",
+            accessible(2)
+        ))
+        .bind(operator.is_admin)
+        .bind(operator.id)
+        .bind(environment_id)
+        .bind(&listed)
+        .bind(&ids[0])
+        .fetch_all(&self.pool)
+        .await
+        .map_err(internal)?;
+        let installs = self
+            .install_on_each(
+                &operator,
+                endpoints,
+                &ids,
+                false,
+                SoftwareInstallAction::Install,
+            )
+            .await?;
+        // Out of reach, unknown or deleted meanwhile: the same answer, and only the id.
+        let mut answered: HashSet<String> =
+            installs.iter().map(|i| i.endpoint_id.clone()).collect();
+        let refused_endpoint_ids = listed
+            .unwrap_or_default()
+            .iter()
+            .map(Uuid::to_string)
+            .filter(|id| answered.insert(id.clone()))
+            .collect();
+        Ok(Response::new(UpgradeSoftwareResponse {
+            installs,
+            refused_endpoint_ids,
+        }))
     }
 
     async fn get_software_install(
@@ -4308,14 +4371,49 @@ impl OperatorApi {
     }
 
     async fn software_install(&self, id: Uuid) -> Result<SoftwareInstallRecord, Status> {
-        let row: software_installs::Row =
-            sqlx::query_as(&format!("{} WHERE id = $1", software_installs::SELECT))
-                .bind(id)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(internal)?
-                .ok_or_else(|| Status::not_found("no such Software install"))?;
-        Ok(row.into_record())
+        Ok(self.software_install_row(id).await?.into_record())
+    }
+
+    async fn software_install_row(&self, id: Uuid) -> Result<software_installs::Row, Status> {
+        sqlx::query_as(&format!("{} WHERE id = $1", software_installs::SELECT))
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(internal)?
+            .ok_or_else(|| Status::not_found("no such Software install"))
+    }
+
+    /// One Software install per Endpoint, in order; the caller has checked access and the ids. An
+    /// Endpoint deleted while the loop runs gets no record.
+    async fn install_on_each(
+        &self,
+        operator: &Operator,
+        endpoints: Vec<Uuid>,
+        ids: &[String],
+        all: bool,
+        action: SoftwareInstallAction,
+    ) -> Result<Vec<SoftwareInstallRecord>, Status> {
+        let mut installs = Vec::new();
+        for endpoint_id in endpoints {
+            let new = NewSoftwareInstall {
+                endpoint_id,
+                operator_username: operator.username.clone(),
+                ids: ids.to_vec(),
+                all,
+                action,
+            };
+            match software_installs::request(&self.pool, &self.sessions, new).await {
+                Ok(id) => {
+                    installs.push(self.software_install_row(id).await?.into_requested_record())
+                }
+                Err(software_installs::RequestError::NotFound) => {}
+                Err(e @ software_installs::RequestError::Invalid(_)) => {
+                    return Err(Status::invalid_argument(e.to_string()))
+                }
+                Err(software_installs::RequestError::Db(e)) => return Err(internal(e)),
+            }
+        }
+        Ok(installs)
     }
 
     async fn update_install(&self, id: Uuid) -> Result<UpdateInstallRecord, Status> {
@@ -6390,6 +6488,325 @@ mod tests {
         assert_eq!(software_install_audits(&pool).await, 0);
     }
 
+    fn upgrade(selection: upgrade_software_request::Selection) -> UpgradeSoftwareRequest {
+        UpgradeSoftwareRequest {
+            winget_id: "Git.Git".into(),
+            selection: Some(selection),
+        }
+    }
+
+    fn upgrade_list(ids: &[Uuid]) -> UpgradeSoftwareRequest {
+        upgrade(upgrade_software_request::Selection::Endpoints(
+            EndpointIds {
+                ids: ids.iter().map(Uuid::to_string).collect(),
+            },
+        ))
+    }
+
+    fn install_outcomes(installs: &[SoftwareInstallRecord]) -> Vec<(&str, SoftwareInstallStatus)> {
+        installs
+            .iter()
+            .map(|i| (i.endpoint_hostname.as_str(), i.status()))
+            .collect()
+    }
+
+    /// `env_and_endpoints` in `lab`, plus an Environment `prod` with one Endpoint, and Operator
+    /// bob, a member of `lab` only. Returns (lab Endpoints, prod Endpoint, bob's token).
+    async fn upgrade_setup(
+        client: &mut OperatorServiceClient<Channel>,
+        pool: &PgPool,
+        admin: &str,
+        hostnames: &[&str],
+    ) -> (Vec<Uuid>, Uuid, String) {
+        let eps = env_and_endpoints(pool, hostnames).await;
+        let (prod, far) = (Uuid::now_v7(), Uuid::now_v7());
+        sqlx::query("INSERT INTO environments (id, name) VALUES ($1, 'prod')")
+            .bind(prod)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO endpoints (id, environment_id, hostname) VALUES ($1, $2, 'far')")
+            .bind(far)
+            .bind(prod)
+            .execute(pool)
+            .await
+            .unwrap();
+        add_user(client, admin, "bob").await;
+        client
+            .add_environment_member(authed(
+                EnvironmentMemberRequest {
+                    environment_id: env_of(pool, eps[0]).await.to_string(),
+                    username: "bob".into(),
+                },
+                admin,
+            ))
+            .await
+            .unwrap();
+        let bob = login(client, "bob", PASSWORD).await.unwrap();
+        (eps, far, bob)
+    }
+
+    #[sqlx::test]
+    async fn upgrade_software_reports_each_listed_endpoint_and_refuses_the_rest(pool: PgPool) {
+        use SoftwareInstallStatus as S;
+        let (mut client, pool, sessions) = start_with_sessions(pool).await;
+        let admin = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let hosts = ["a-run", "b-off", "c-lin", "d-busy"];
+        let (eps, far, bob) = upgrade_setup(&mut client, &pool, &admin, &hosts).await;
+        // Out of reach, though an install there would start.
+        for ep in [eps[0], eps[1], eps[3], far] {
+            windows_with_software_updates(&pool, ep, &["Git.Git"]).await;
+        }
+        set_os_family(&pool, eps[2], "linux").await;
+        let (mut rx0, _reg0) = online(&sessions, eps[0]);
+        let (_rx2, _reg2) = online(&sessions, eps[2]);
+        let (_rx3, _reg3) = online(&sessions, eps[3]);
+        let (mut far_rx, _far_reg) = online(&sessions, far);
+        sqlx::query(
+            "INSERT INTO update_installs (id, endpoint_id, endpoint_hostname, operator_username,
+                                          selection, reboot, status)
+             VALUES ($1, $2, 'd-busy', 'x', 1, 1, 2)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(eps[3])
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let unknown = Uuid::now_v7();
+        let listed = [
+            unknown, eps[3], far, eps[2], eps[1], eps[0], eps[0], unknown,
+        ];
+        let r = client
+            .upgrade_software(authed(upgrade_list(&listed), &bob))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            install_outcomes(&r.installs),
+            [
+                ("a-run", S::Running),
+                ("b-off", S::SkippedOffline),
+                ("c-lin", S::NotAvailable),
+                ("d-busy", S::RejectedBusy),
+            ]
+        );
+        assert_eq!(
+            r.refused_endpoint_ids,
+            [unknown.to_string(), far.to_string()]
+        );
+        match rx0.try_recv().unwrap().unwrap().message {
+            Some(server_message::Message::SoftwareInstall(m)) => {
+                assert_eq!(m.ids, ["Git.Git"]);
+                assert_eq!(m.action, SoftwareInstallAction::Install as i32);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(rx0.try_recv().is_err(), "one install per Endpoint");
+
+        // Audited for the started one only; nothing at all for the refused ones.
+        let audited: Vec<(Uuid, String)> = sqlx::query_as(
+            "SELECT target_id, actor FROM audit_log WHERE action = 'install_software'",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(audited, [(eps[0], "bob".to_string())]);
+        assert_eq!(software_install_count(&pool).await, 4);
+        let refused_rows: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM software_installs WHERE endpoint_id = ANY($1)",
+        )
+        .bind([far, unknown])
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(refused_rows, 0);
+        assert!(far_rx.try_recv().is_err());
+    }
+
+    #[sqlx::test]
+    async fn upgrade_software_on_a_list_ignores_whether_the_update_is_still_listed(pool: PgPool) {
+        use valencermm_proto::common::v1::{
+            SoftwareInstallOutcome, SoftwareInstallResult, SoftwareInstallResultKind as K,
+        };
+        let (mut client, pool, sessions) = start_with_sessions(pool).await;
+        let token = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let eps = env_and_endpoints(&pool, &["a"]).await;
+        windows_with_software_updates(&pool, eps[0], &[]).await;
+        let (mut rx, _reg) = online(&sessions, eps[0]);
+        let r = client
+            .upgrade_software(authed(upgrade_list(&eps), &token))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            install_outcomes(&r.installs),
+            [("a", SoftwareInstallStatus::Running)]
+        );
+        assert!(matches!(
+            rx.try_recv().unwrap().unwrap().message,
+            Some(server_message::Message::SoftwareInstall(_))
+        ));
+        let outcome = SoftwareInstallOutcome {
+            id: r.installs[0].id.clone(),
+            results: vec![SoftwareInstallResult {
+                winget_id: "Git.Git".into(),
+                kind: K::AlreadyUpToDate as i32,
+                ..Default::default()
+            }],
+            finished_at: Some(ts(Utc::now())),
+            ..Default::default()
+        };
+        software_installs::record_outcome(&pool, eps[0], &outcome)
+            .await
+            .unwrap();
+        let stored = client
+            .get_software_install(authed(
+                GetSoftwareInstallRequest {
+                    id: r.installs[0].id.clone(),
+                },
+                &token,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(stored.status(), SoftwareInstallStatus::Finished);
+        assert_eq!(stored.results[0].kind(), K::AlreadyUpToDate);
+    }
+
+    #[sqlx::test]
+    async fn upgrade_software_of_a_held_id_is_finished_at_once(pool: PgPool) {
+        use valencermm_proto::common::v1::SoftwareInstallResultKind as K;
+        let (mut client, pool, sessions) = start_with_sessions(pool).await;
+        let token = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let eps = env_and_endpoints(&pool, &["a"]).await;
+        windows_with_software_updates(&pool, eps[0], &["Git.Git"]).await;
+        let (mut rx, _reg) = online(&sessions, eps[0]);
+        let env = env_of(&pool, eps[0]).await;
+        add_hold(
+            &mut client,
+            &token,
+            Some(env),
+            None,
+            HoldOs::Winget,
+            "Git.Git",
+            "n",
+            None,
+        )
+        .await
+        .unwrap();
+        let r = client
+            .upgrade_software(authed(upgrade_list(&eps), &token))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            install_outcomes(&r.installs),
+            [("a", SoftwareInstallStatus::Finished)]
+        );
+        assert_eq!(r.installs[0].results[0].kind(), K::Held);
+        assert!(rx.try_recv().is_err());
+        let detail: serde_json::Value =
+            sqlx::query_scalar("SELECT detail FROM audit_log WHERE action = 'install_software'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(detail["held_ids"], json!(["Git.Git"]));
+        assert_eq!(detail["software_install_id"], r.installs[0].id);
+    }
+
+    #[sqlx::test]
+    async fn upgrade_software_selects_by_environment_or_everywhere_in_reach(pool: PgPool) {
+        use upgrade_software_request::Selection;
+        let (mut client, pool, _sessions) = start_with_sessions(pool).await;
+        let admin = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let hosts = ["z-has", "b-none", "c-case", "a-has"];
+        let (eps, far, bob) = upgrade_setup(&mut client, &pool, &admin, &hosts).await;
+        windows_with_software_updates(&pool, eps[0], &["Git.Git", "A.A"]).await;
+        windows_with_software_updates(&pool, eps[1], &["A.A"]).await;
+        windows_with_software_updates(&pool, eps[2], &["git.git"]).await;
+        windows_with_software_updates(&pool, eps[3], &["Git.Git"]).await;
+        windows_with_software_updates(&pool, far, &["Git.Git"]).await;
+        let lab = env_of(&pool, eps[0]).await.to_string();
+        let prod = env_of(&pool, far).await.to_string();
+
+        let in_lab = vec!["a-has", "z-has"];
+        for (token, selection, want) in [
+            (&admin, Selection::EnvironmentId(lab.clone()), &in_lab),
+            (&bob, Selection::EnvironmentId(lab), &in_lab),
+            (
+                &admin,
+                Selection::Everywhere(true),
+                &vec!["a-has", "far", "z-has"],
+            ),
+            (&bob, Selection::Everywhere(true), &in_lab),
+        ] {
+            let r = client
+                .upgrade_software(authed(upgrade(selection), token))
+                .await
+                .unwrap()
+                .into_inner();
+            let got: Vec<&str> = r
+                .installs
+                .iter()
+                .map(|i| i.endpoint_hostname.as_str())
+                .collect();
+            assert_eq!(&got, want);
+            assert!(r.refused_endpoint_ids.is_empty());
+        }
+
+        // Nothing selected is not an error.
+        let none = UpgradeSoftwareRequest {
+            winget_id: "No.Such".into(),
+            ..upgrade(Selection::Everywhere(true))
+        };
+        let r = client.upgrade_software(authed(none, &admin)).await.unwrap();
+        assert_eq!(r.into_inner(), UpgradeSoftwareResponse::default());
+
+        let before = software_install_count(&pool).await;
+        let e = client
+            .upgrade_software(authed(upgrade(Selection::EnvironmentId(prod)), &bob))
+            .await;
+        assert_eq!(code(e), tonic::Code::PermissionDenied);
+        assert_eq!(software_install_count(&pool).await, before);
+    }
+
+    #[sqlx::test]
+    async fn upgrade_software_checks_the_whole_request_first(pool: PgPool) {
+        use upgrade_software_request::Selection;
+        let (mut client, pool, _sessions) = start_with_sessions(pool).await;
+        let token = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let eps = env_and_endpoints(&pool, &["a"]).await;
+        windows_with_software_updates(&pool, eps[0], &["Git.Git"]).await;
+        let with_id = |winget_id: &str| UpgradeSoftwareRequest {
+            winget_id: winget_id.into(),
+            ..upgrade_list(&eps)
+        };
+        let mut malformed = upgrade_list(&eps);
+        if let Some(Selection::Endpoints(l)) = &mut malformed.selection {
+            l.ids.push("nope".into());
+        }
+        let unset = UpgradeSoftwareRequest {
+            selection: None,
+            ..upgrade_list(&eps)
+        };
+        for req in [
+            with_id(""),
+            with_id("-x"),
+            with_id("a b"),
+            with_id(&"a".repeat(129)),
+            unset,
+            upgrade(Selection::Everywhere(false)),
+            upgrade_list(&[]),
+            malformed,
+            upgrade(Selection::EnvironmentId("nope".into())),
+        ] {
+            let e = client.upgrade_software(authed(req.clone(), &token)).await;
+            assert_eq!(code(e), tonic::Code::InvalidArgument, "{req:?}");
+        }
+        assert_eq!(software_install_count(&pool).await, 0);
+    }
+
     fn uninstall_on_env(env: Uuid, ids: &[&str]) -> InstallSoftwareOnEnvironmentRequest {
         InstallSoftwareOnEnvironmentRequest {
             action: SoftwareInstallAction::Uninstall as i32,
@@ -7911,6 +8328,7 @@ mod tests {
                         group_by_application: group,
                         page_size: size,
                         page_token: page.into(),
+                        with_endpoint_ids: false,
                     },
                     token,
                 );
@@ -8002,6 +8420,34 @@ mod tests {
             ]
         );
         assert_eq!(r.endpoints_without_list, 3);
+        assert!(r.groups.iter().all(|g| g.endpoint_ids.is_empty()));
+        // With the flag, each group also lists its Endpoints, only those in reach.
+        for (token, environments) in [(&admin, vec![lab, prod]), (&eve, vec![lab])] {
+            let req = SearchSoftwareUpdatesRequest {
+                group_by_application: true,
+                with_endpoint_ids: true,
+                ..Default::default()
+            };
+            let r = client
+                .search_software_updates(authed(req, token))
+                .await
+                .unwrap()
+                .into_inner();
+            assert!(!r.groups.is_empty());
+            for g in r.groups {
+                let want: Vec<String> = sqlx::query_scalar(
+                    "SELECT e.id::text FROM software_updates u JOIN endpoints e ON e.id = u.endpoint_id
+                     WHERE u.winget_id = $1 AND e.environment_id = ANY($2) ORDER BY e.id",
+                )
+                .bind(&g.winget_id)
+                .bind(&environments)
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+                assert_eq!(g.endpoint_ids, want, "{}", g.winget_id);
+                assert_eq!(g.endpoint_count as usize, want.len());
+            }
+        }
     }
 
     #[sqlx::test]
@@ -8513,6 +8959,20 @@ mod tests {
                                 all: false,
                                 action: 0,
                             },
+                            token,
+                        ))
+                        .await
+                        .map(drop),
+                ),
+            ),
+            (
+                "upgrade_software",
+                denied(
+                    client
+                        .upgrade_software(authed(
+                            upgrade(upgrade_software_request::Selection::EnvironmentId(
+                                env.to_string(),
+                            )),
                             token,
                         ))
                         .await

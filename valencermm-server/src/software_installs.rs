@@ -680,12 +680,28 @@ pub struct Row {
     cancelled_by: Option<String>,
     cancelled_at: Option<chrono::DateTime<Utc>>,
     action: i16,
+    held_ids: Vec<String>,
 }
 
 pub const SELECT: &str = "SELECT id, endpoint_id, endpoint_hostname, operator_username, status,
-        created_at, finished_at, ids, results, cancelled_by, cancelled_at, action FROM software_installs";
+        created_at, finished_at, ids, results, cancelled_by, cancelled_at, action,
+        held_ids FROM software_installs";
 
 impl Row {
+    /// The record as it was just after its request: one the Agent already ended (or lost) is
+    /// Running with no results. Only an install whose every id is held is Finished by the Server;
+    /// `held_ids` tells, since an Agent can report a HELD result too.
+    pub fn into_requested_record(mut self) -> SoftwareInstallRecord {
+        let ended = self.status == SoftwareInstallStatus::Finished as i16
+            || self.status == SoftwareInstallStatus::Lost as i16;
+        if ended && self.held_ids != self.ids {
+            self.status = SoftwareInstallStatus::Running as i16;
+            self.finished_at = None;
+            self.results = serde_json::Value::Null;
+        }
+        self.into_record()
+    }
+
     pub fn into_record(self) -> SoftwareInstallRecord {
         let field = |r: &serde_json::Value, k: &str| r.get(k).cloned().unwrap_or_default();
         let results = self
@@ -864,6 +880,53 @@ mod tests {
     }
 
     type Rx = tokio::sync::mpsc::Receiver<Result<ServerMessage, tonic::Status>>;
+
+    #[sqlx::test]
+    async fn a_requested_record_never_carries_an_agents_answer(pool: PgPool) {
+        use SoftwareInstallResultKind as K;
+        use SoftwareInstallStatus as S;
+        let requested = |id: Uuid| {
+            let pool = pool.clone();
+            async move {
+                let row: Row = sqlx::query_as(&format!("{SELECT} WHERE id = $1"))
+                    .bind(id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+                row.into_requested_record()
+            }
+        };
+        let ep = endpoint(&pool).await;
+        // An Agent may claim its result is HELD: still not the Server's doing.
+        for kind in [K::Upgraded, K::Held] {
+            let id = install(&pool, ep, S::Running, None).await;
+            record_outcome(&pool, ep, &outcome(id, kind)).await.unwrap();
+            let r = requested(id).await;
+            assert_eq!(r.status(), S::Running);
+            assert!(r.results.is_empty() && r.finished_at.is_none());
+            assert_eq!(status(&pool, id).await, S::Finished as i16);
+        }
+        let id = install(&pool, ep, S::Lost, None).await;
+        assert_eq!(requested(id).await.status(), S::Running);
+        assert_eq!(status(&pool, id).await, S::Lost as i16);
+        let id = install(&pool, ep, S::SkippedOffline, None).await;
+        assert_eq!(requested(id).await.status(), S::SkippedOffline);
+
+        let new = NewSoftwareInstall {
+            endpoint_id: ep,
+            operator_username: "alice".into(),
+            ids: vec!["git".into()],
+            all: false,
+            action: SoftwareInstallAction::Install,
+        };
+        let (id, held) = (Uuid::now_v7(), ["git".to_string()]);
+        insert(&pool, id, &new, "a", &held, &held, S::Finished, None, None)
+            .await
+            .unwrap();
+        let r = requested(id).await;
+        assert_eq!(r.status(), S::Finished);
+        assert_eq!(r.results[0].kind(), K::Held);
+    }
 
     async fn cancel_audits(pool: &PgPool) -> Vec<String> {
         sqlx::query_scalar("SELECT actor FROM audit_log WHERE action = $1")

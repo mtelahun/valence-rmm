@@ -13,6 +13,10 @@
 - Install or upgrade winget applications on one Windows Endpoint:
   `valencermm software install <endpoint> (<id>... | --all) [--wait]` and
   `valencermm software installs <endpoint>`. Never reboots.
+- Upgrade one application on every Endpoint with a Software update for it: **Upgrade on these
+  Endpoints** in a Software updates search grouped by application, or
+  `valencermm software install --upgrade <winget-id> (--environment <env> | --everywhere)`.
+  Install across an Environment now shows **held** for an Endpoint where a Hold covers every id.
 - An Operator guide (`doc/guide/`), a security document (`doc/security.md`), a
   documentation index (`doc/README.md`) and `SECURITY.md` for reporting vulnerabilities.
 - `compose.yaml` runs the Server with its own Postgres 17 container

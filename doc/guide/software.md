@@ -41,6 +41,8 @@ Find which Endpoints have an update for an application, from the lists the Agent
 
 **Web UI:** **Software** in the top bar, then **Software updates** (the other choice is **Installed software**). Type part of a winget id or name, in any case, or leave it empty for every application. Optionally pick an Environment. Tick **Group by application** for one row per application with the number of Endpoints and the newest available version, newest first; otherwise there is one row per Endpoint and application. **Load more** shows further rows.
 
+With **Group by application**, each row has an **Upgrade on these Endpoints** button. It asks first, for example "Upgrade Git.Git on 37 Endpoints?", then starts one Software install of that id on exactly the Endpoints the search found, without searching again, and lists each Endpoint with its outcome. **Back to results** returns to the search. The outcomes are explained in [Upgrade an application everywhere it is behind](#upgrade-an-application-everywhere-it-is-behind).
+
 **CLI:**
 
 ```sh
@@ -160,4 +162,22 @@ valencermm software install --environment prod --all
 
 With `--environment` (a name or id) every argument is an id, so give ids or `--all`, not both. The same id rules and the 50-id limit apply, and are checked once before any Endpoint is touched: a bad id starts nothing. There is no `--wait`; follow a started install with `valencermm software installs <endpoint>`.
 
-Each Endpoint has its own outcome: **started**, **skipped (offline)**, **not available**, **rejected (busy)**, or, with `--all`, **nothing to install**. The command prints a table with the Endpoint, its outcome and, for a started install, the install id. A refusal is not an error: the command exits 0 whenever the Server handled the request. Every started install has its own entry in the Audit log.
+Each Endpoint has its own outcome: **started**, **skipped (offline)**, **not available**, **rejected (busy)**, **held** (a Hold covers every id, so nothing was sent), or, with `--all`, **nothing to install**. The command prints a table with the Endpoint, its outcome and, for a started install, the install id. A refusal is not an error: the command exits 0 whenever the Server handled the request. Every started install has its own entry in the Audit log.
+
+## Upgrade an application everywhere it is behind
+
+Upgrade one application on every Endpoint that has a Software update for it. In the web UI, use **Upgrade on these Endpoints** in a [grouped search](#search-software-updates-across-endpoints). In the CLI:
+
+```sh
+valencermm software install --upgrade Git.Git --environment prod   # in one Environment
+valencermm software install --upgrade Git.Git --everywhere         # in every Environment you can access
+```
+
+`--upgrade` takes one exact winget id (upper and lower case matter) and either `--environment` or `--everywhere`. It picks the Endpoints whose last reported list has that id, and starts without asking. It cannot be combined with other ids, `--all` or `--wait`. If no Endpoint you can access lists the id, it says so. A Server too old for `--upgrade` refuses and starts nothing.
+
+The outcomes are the same as for [Install across an Environment](#install-across-an-environment), with the same table and exit code, and:
+
+- **held**: a [Hold](patching.md#hold-packages-back) covers the id on that Endpoint. Nothing was sent.
+- **refused (no access or deleted)**: only from the web UI's list. You lost access to the Endpoint after the search, or it was deleted. It is shown by id, and nothing is recorded or sent for it.
+
+"Already up to date" is not an outcome here: if the update has gone since the last report, the install still starts, and its result on the Endpoint's **Software** tab (or in `valencermm software installs <endpoint>`) says already up to date. An application removed since then is installed again.
