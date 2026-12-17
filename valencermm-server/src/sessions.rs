@@ -47,6 +47,10 @@ struct Handle {
     id: u64,
     /// The Agent's Hello `protocol_version`.
     protocol_version: u32,
+    /// Unique to this Session, stored on the installs requested over it. A UUID v7 made under
+    /// the `live` lock, so a later Session's token sorts after an earlier one's: a report ends
+    /// only records with an older token.
+    token: Uuid,
     outbound: Outbound,
     close: Arc<Notify>,
 }
@@ -84,6 +88,7 @@ impl<T> Drop for Slot<'_, T> {
 /// A registered Session: `close` fires when it is replaced or disconnected.
 pub struct Registration {
     pub id: u64,
+    pub token: Uuid,
     pub close: Arc<Notify>,
 }
 
@@ -97,20 +102,24 @@ impl Sessions {
     ) -> Registration {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let close = Arc::new(Notify::new());
-        let old = self.live.lock().unwrap().insert(
+        let mut live = self.live.lock().unwrap();
+        let token = Uuid::now_v7();
+        let old = live.insert(
             endpoint_id,
             Handle {
                 id,
                 protocol_version,
+                token,
                 outbound,
                 close: close.clone(),
             },
         );
+        drop(live);
         if let Some(old) = old {
             // notify_one stores a permit, so the old Session sees it even if not yet waiting.
             old.close.notify_one();
         }
-        Registration { id, close }
+        Registration { id, token, close }
     }
 
     /// The live Session's Agent protocol version, if the Endpoint is Online.
@@ -126,6 +135,13 @@ impl Sessions {
     pub fn sender(&self, endpoint_id: Uuid) -> Option<Outbound> {
         let live = self.live.lock().unwrap();
         live.get(&endpoint_id).map(|h| h.outbound.clone())
+    }
+
+    /// The live Session's outbound channel and token, if the Endpoint is Online.
+    pub fn sender_with_token(&self, endpoint_id: Uuid) -> Option<(Outbound, Uuid)> {
+        let live = self.live.lock().unwrap();
+        live.get(&endpoint_id)
+            .map(|h| (h.outbound.clone(), h.token))
     }
 
     /// Asks the Endpoint for its process list and waits up to `wait` for the reply.

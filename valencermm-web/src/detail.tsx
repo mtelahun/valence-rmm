@@ -208,6 +208,7 @@ function ScheduledPatching({ endpoint }: { endpoint: Endpoint }) {
           {sp.currentWindow && <p>Window open now until {at(sp.currentWindow.end)} ({sp.timezone})</p>}
           {sp.nextWindow && <p>{sp.currentWindow ? "Then" : "Next window"}: {range(sp.nextWindow)}</p>}
           <p class="muted">Last scheduled result: {run ? `${result}, window ${at(run.windowStart)}` : "None yet"}</p>
+          {run?.installStatus === UpdateInstallStatus.LOST && <p class="muted">{LOST_TEXT}</p>}
         </>
       )}
     </section>
@@ -387,6 +388,8 @@ function InstallButton({ id, installed, failed }: { id: string; installed: () =>
   );
 }
 
+const LOST_TEXT = "Lost: the Agent has no record of it; it never ran it, or its outcome is unknown.";
+
 const INSTALL_STATE: Record<number, string> = {
   [UpdateInstallStatus.REQUESTED]: "Requested",
   [UpdateInstallStatus.RUNNING]: "Running",
@@ -395,6 +398,7 @@ const INSTALL_STATE: Record<number, string> = {
   [UpdateInstallStatus.INTERRUPTED]: "Interrupted",
   [UpdateInstallStatus.REJECTED_BUSY]: "Rejected (busy)",
   [UpdateInstallStatus.SKIPPED_OFFLINE]: "Skipped (Offline)",
+  [UpdateInstallStatus.LOST]: "Lost",
 };
 
 const REBOOT_STATE: Record<number, string> = {
@@ -446,46 +450,49 @@ function UpdateInstalls({ id, macos, reloads, failed }: { id: string; macos: boo
       {installs.length === 0 ? (
         <p class="muted">No Update Installs</p>
       ) : (
-        <div class="scroll">
-          <table>
-            <thead>
-              <tr>
-                <th>State</th>
-                <th>Requested</th>
-                <th>Selection</th>
-                <th>Reboot</th>
-                <th>Results</th>
-              </tr>
-            </thead>
-            <tbody>
-              {installs.map((i) => (
-                <tr key={i.id}>
-                  <td>{INSTALL_STATE[i.status] ?? "Unknown"}</td>
-                  <td>{when(i.createdAt)}</td>
-                  <td>{i.selection === UpdateSelection.SECURITY ? "Security" : "All"}</td>
-                  <td>{rebootCell(i)}</td>
-                  <td>
-                    {i.results.map((r) => (
-                      <div key={r.package}>
-                        {r.package}{" "}
-                        {r.status === UpdateResultStatus.INSTALLED
-                          ? "installed"
-                          : r.status === UpdateResultStatus.FAILED
-                            ? `failed${r.exitCode === undefined ? "" : ` (exit code ${r.exitCode})`}`
-                            : r.status === UpdateResultStatus.HELD
-                              ? "held"
-                              : r.status === UpdateResultStatus.BLOCKED_BY_HOLD
-                                ? "blocked by hold"
-                                : "not pending"}
-                      </div>
-                    ))}
-                    {i.held.length > 0 && <div class="muted">Held: {i.held.join(", ")}</div>}
-                  </td>
+        <>
+          <div class="scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>State</th>
+                  <th>Requested</th>
+                  <th>Selection</th>
+                  <th>Reboot</th>
+                  <th>Results</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+              </thead>
+              <tbody>
+                {installs.map((i) => (
+                  <tr key={i.id}>
+                    <td>{INSTALL_STATE[i.status] ?? "Unknown"}</td>
+                    <td>{when(i.createdAt)}</td>
+                    <td>{i.selection === UpdateSelection.SECURITY ? "Security" : "All"}</td>
+                    <td>{rebootCell(i)}</td>
+                    <td>
+                      {i.results.map((r) => (
+                        <div key={r.package}>
+                          {r.package}{" "}
+                          {r.status === UpdateResultStatus.INSTALLED
+                            ? "installed"
+                            : r.status === UpdateResultStatus.FAILED
+                              ? `failed${r.exitCode === undefined ? "" : ` (exit code ${r.exitCode})`}`
+                              : r.status === UpdateResultStatus.HELD
+                                ? "held"
+                                : r.status === UpdateResultStatus.BLOCKED_BY_HOLD
+                                  ? "blocked by hold"
+                                  : "not pending"}
+                        </div>
+                      ))}
+                      {i.held.length > 0 && <div class="muted">Held: {i.held.join(", ")}</div>}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          {installs.some((i) => i.status === UpdateInstallStatus.LOST) && <p class="muted">{LOST_TEXT}</p>}
+        </>
       )}
     </>
   );
@@ -971,6 +978,7 @@ const SOFTWARE_INSTALL_STATE: Record<number, string> = {
   [SoftwareInstallStatus.NOT_AVAILABLE]: "Not available",
   [SoftwareInstallStatus.REJECTED_BUSY]: "Rejected (busy)",
   [SoftwareInstallStatus.NOTHING_TO_INSTALL]: "Nothing to install",
+  [SoftwareInstallStatus.LOST]: "Lost",
 };
 
 const RESULT_KIND: Record<number, string> = {
@@ -1062,50 +1070,53 @@ function SoftwareInstalls({ id, reloads, installed, failed }: { id: string; relo
       {installs.length === 0 ? (
         <p class="muted">No Software installs</p>
       ) : (
-        <div class="scroll">
-          <table>
-            <thead>
-              <tr>
-                <th>Requested by</th>
-                <th>Requested at</th>
-                <th>Action</th>
-                <th>State</th>
-                <th>Results</th>
-              </tr>
-            </thead>
-            <tbody>
-              {installs.map((i) => (
-                <tr key={i.id}>
-                  <td>{i.operatorUsername}</td>
-                  <td>{when(i.createdAt)}</td>
-                  <td>{i.action === SoftwareInstallAction.UNINSTALL ? "Uninstall" : "Install"}</td>
-                  <td>
-                    {SOFTWARE_INSTALL_STATE[i.status] ?? "Unknown"}
-                    {i.cancelledBy !== undefined && (
-                      <div class="muted">
-                        {i.status === SoftwareInstallStatus.RUNNING ? "cancel requested" : "cancelled"} by {i.cancelledBy} at {when(i.cancelledAt)}
-                      </div>
-                    )}
-                    {i.status === SoftwareInstallStatus.RUNNING && i.cancelledBy === undefined && (
-                      <div>
-                        <button onClick={() => void cancel(i.id, i.action === SoftwareInstallAction.UNINSTALL)} disabled={busy}>Cancel</button>
-                      </div>
-                    )}
-                  </td>
-                  <td>
-                    {i.results.length > 0
-                      ? i.results.map((r) => (
-                          <div key={r.wingetId}>
-                            {r.wingetId} {outcome(r)}
-                          </div>
-                        ))
-                      : i.ids.map((w) => <div key={w}>{w}</div>)}
-                  </td>
+        <>
+          <div class="scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>Requested by</th>
+                  <th>Requested at</th>
+                  <th>Action</th>
+                  <th>State</th>
+                  <th>Results</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+              </thead>
+              <tbody>
+                {installs.map((i) => (
+                  <tr key={i.id}>
+                    <td>{i.operatorUsername}</td>
+                    <td>{when(i.createdAt)}</td>
+                    <td>{i.action === SoftwareInstallAction.UNINSTALL ? "Uninstall" : "Install"}</td>
+                    <td>
+                      {SOFTWARE_INSTALL_STATE[i.status] ?? "Unknown"}
+                      {i.cancelledBy !== undefined && (
+                        <div class="muted">
+                          {i.status === SoftwareInstallStatus.RUNNING ? "cancel requested" : i.status === SoftwareInstallStatus.LOST ? "cancel was requested" : "cancelled"} by {i.cancelledBy} at {when(i.cancelledAt)}
+                        </div>
+                      )}
+                      {i.status === SoftwareInstallStatus.RUNNING && i.cancelledBy === undefined && (
+                        <div>
+                          <button onClick={() => void cancel(i.id, i.action === SoftwareInstallAction.UNINSTALL)} disabled={busy}>Cancel</button>
+                        </div>
+                      )}
+                    </td>
+                    <td>
+                      {i.results.length > 0
+                        ? i.results.map((r) => (
+                            <div key={r.wingetId}>
+                              {r.wingetId} {outcome(r)}
+                            </div>
+                          ))
+                        : i.ids.map((w) => <div key={w}>{w}</div>)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          {installs.some((i) => i.status === SoftwareInstallStatus.LOST) && <p class="muted">{LOST_TEXT}</p>}
+        </>
       )}
     </>
   );

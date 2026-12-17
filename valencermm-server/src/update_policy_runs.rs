@@ -382,15 +382,17 @@ async fn cancel_after_close(
     Ok(())
 }
 
-/// The six rollup counts of a window's runs, in column order; binds $2 to $4 are the run states
-/// and $5 to $7 the install statuses. Shared by the rollup writer and the in-progress read.
+/// The six rollup counts of a window's runs, in column order; binds $2 to $4 are the run states,
+/// $5 and $6 the Succeeded and Failed statuses and $7 those counted as interrupted (Interrupted,
+/// Lost). Shared by the rollup writer and the in-progress read.
 const COUNTS: &str = "(count(*) FILTER (WHERE r.state = $2 AND i.status = $5))::int,
                 (count(*) FILTER (WHERE r.state = $2 AND i.status = $6))::int,
-                (count(*) FILTER (WHERE r.state = $2 AND i.status = $7))::int,
+                (count(*) FILTER (WHERE r.state = $2 AND i.status = ANY($7)))::int,
                 (count(*) FILTER (WHERE r.state = $3))::int,
                 (count(*) FILTER (WHERE r.state = $4))::int,
                 (count(*) FILTER (WHERE r.state = $2
-                                    AND coalesce(i.status, 0) NOT IN ($5, $6, $7)))::int";
+                                    AND coalesce(i.status, 0) NOT IN ($5, $6)
+                                    AND NOT coalesce(i.status, 0) = ANY($7)))::int";
 
 type RollupRow = (NaiveDate, NaiveTime, i32, i32, i32, i32, i32, i32);
 
@@ -491,7 +493,10 @@ pub async fn status(
     .bind(MISSED_BUSY)
     .bind(UpdateInstallStatus::Succeeded as i16)
     .bind(UpdateInstallStatus::Failed as i16)
-    .bind(UpdateInstallStatus::Interrupted as i16)
+    .bind([
+        UpdateInstallStatus::Interrupted as i16,
+        UpdateInstallStatus::Lost as i16,
+    ])
     .fetch_optional(pool)
     .await?;
     Ok(UpdatePolicyStatus {
@@ -526,7 +531,10 @@ async fn close_rollups(pool: &PgPool, now: DateTime<Utc>) -> sqlx::Result<()> {
     .bind(MISSED_BUSY)
     .bind(UpdateInstallStatus::Succeeded as i16)
     .bind(UpdateInstallStatus::Failed as i16)
-    .bind(UpdateInstallStatus::Interrupted as i16)
+    .bind([
+        UpdateInstallStatus::Interrupted as i16,
+        UpdateInstallStatus::Lost as i16,
+    ])
     .bind(PENDING)
     .execute(pool)
     .await?;
@@ -999,7 +1007,8 @@ mod tests {
     async fn rollup_counts_each_outcome(pool: PgPool) {
         let env = env_with_policy(&pool).await;
         let sessions = Sessions::default();
-        // (run state, install status): succeeded, failed, interrupted, missed, missed (busy), running.
+        // (run state, install status): succeeded, failed, interrupted, missed, missed (busy),
+        // running, lost (8, counted as interrupted).
         let cases = [
             (STARTED, Some(3)),
             (STARTED, Some(4)),
@@ -1007,6 +1016,7 @@ mod tests {
             (MISSED, None),
             (MISSED_BUSY, None),
             (STARTED, Some(2)),
+            (STARTED, Some(8)),
         ];
         let mut eps = Vec::new();
         for _ in cases {
@@ -1043,7 +1053,7 @@ mod tests {
         tick(&pool, &sessions, "2026-06-03T05:00:00Z").await;
         assert_eq!(
             rollups(&pool).await,
-            vec![(date("2026-06-03"), time("02:00"), 1, 1, 1, 1, 1, 1)]
+            vec![(date("2026-06-03"), time("02:00"), 1, 1, 2, 1, 1, 1)]
         );
     }
 
@@ -1110,7 +1120,11 @@ mod tests {
         Result<valencermm_proto::agent::v1::ServerMessage, tonic::Status>,
     >;
 
-    fn online_v(sessions: &Sessions, ep: Uuid, version: u32) -> (Rx, impl Sized) {
+    fn online_v(
+        sessions: &Sessions,
+        ep: Uuid,
+        version: u32,
+    ) -> (Rx, crate::sessions::Registration) {
         let (tx, rx) = tokio::sync::mpsc::channel(8);
         (rx, sessions.register(ep, tx, version))
     }
@@ -1224,6 +1238,53 @@ mod tests {
         assert_eq!(runs(&pool, ep).await[0].0, STARTED);
         assert_eq!(update_installs_of(&pool, ep).await, 1);
         assert_eq!(sw(&pool, ep).await.len(), 1);
+    }
+
+    #[sqlx::test]
+    async fn a_lost_software_install_lets_the_run_go_on_to_the_update_install(pool: PgPool) {
+        let env = env_with_policy(&pool).await;
+        software_on(&pool, env, true).await;
+        let ep = windows_ep(&pool, env).await;
+        let sessions = Sessions::default();
+        let (_rx, reg) = online_v(&sessions, ep, 5);
+        tick(&pool, &sessions, OPEN).await;
+        let install = sw(&pool, ep).await[0].0;
+        // Requested over this Session: a report on it does not end it.
+        software_installs::end_unlisted(&pool, ep, reg.token, &[])
+            .await
+            .unwrap();
+        assert_eq!(sw(&pool, ep).await[0].2, RUNNING);
+        // A later Session's report does.
+        software_installs::end_unlisted(&pool, ep, Uuid::now_v7(), &[])
+            .await
+            .unwrap();
+        assert_eq!(sw(&pool, ep).await[0].2, SoftwareInstallStatus::Lost as i16);
+        tick(&pool, &sessions, "2026-06-03T02:31:00Z").await;
+        assert_eq!(runs(&pool, ep).await[0].0, STARTED);
+        assert_eq!(update_installs_of(&pool, ep).await, 1);
+        assert_eq!(sw(&pool, ep).await[0].0, install);
+    }
+
+    #[sqlx::test]
+    async fn a_lost_update_install_does_not_make_the_window_busy(pool: PgPool) {
+        let env = env_with_policy(&pool).await;
+        let ep = endpoint_in(&pool, env, "linux", "UTC").await;
+        let sessions = Sessions::default();
+        let _on = online(&sessions, ep);
+        sqlx::query("INSERT INTO update_installs (id, endpoint_id, endpoint_hostname, operator_username, selection, reboot, status) VALUES ($1, $2, 'h', 'alice', 1, 1, $3)")
+            .bind(Uuid::now_v7())
+            .bind(ep)
+            .bind(UpdateInstallStatus::Lost as i16)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(!update_installs::busy_with_update_install(&pool, ep)
+            .await
+            .unwrap());
+        tick(&pool, &sessions, OPEN).await;
+        // The window starts its install rather than missing (busy).
+        assert_eq!(update_installs_of(&pool, ep).await, 2);
+        assert_eq!(runs(&pool, ep).await[0].0, STARTED);
     }
 
     #[sqlx::test]

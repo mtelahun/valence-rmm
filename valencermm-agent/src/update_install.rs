@@ -4,6 +4,7 @@
 //! never back through systemd-run. The id and unit name are kept in the state directory: a
 //! restarted Agent reattaches, and the outcome is resent until the Server acknowledges it.
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -188,6 +189,8 @@ pub struct Installer<H> {
     host: H,
     /// Signalled when an outcome is recorded and should be sent.
     pub ready: Notify,
+    /// Requests accepted but not yet recorded on disk.
+    accepted: std::sync::Mutex<HashSet<String>>,
 }
 
 impl<H: Host> Installer<H> {
@@ -196,7 +199,27 @@ impl<H: Host> Installer<H> {
             dir: dir.to_path_buf(),
             host,
             ready: Notify::new(),
+            accepted: Default::default(),
         })
+    }
+
+    /// Notes a request the Session loop took, before its task is spawned, so a report sent right
+    /// after cannot miss it.
+    pub fn accept(&self, id: &str) {
+        self.accepted.lock().unwrap().insert(id.to_owned());
+    }
+
+    /// The ids this Agent knows: accepted, running, or finished and not yet acknowledged. An
+    /// unreadable or unparsable record is an error, not "none": a report must never omit an
+    /// install that may still be running.
+    pub fn ids(&self) -> anyhow::Result<Vec<String>> {
+        let mut ids: Vec<String> = self.accepted.lock().unwrap().iter().cloned().collect();
+        ids.extend(
+            try_load(&self.dir)?
+                .filter(|r| !r.reboot_acked)
+                .map(|r| r.id),
+        );
+        Ok(ids)
     }
 
     /// Handles a request from the Server. "Started" and a busy refusal go to `tx` (the current
@@ -207,7 +230,10 @@ impl<H: Host> Installer<H> {
         tx: mpsc::Sender<AgentMessage>,
     ) {
         let id = req.id.clone();
-        match self.begin(req).await {
+        let begun = self.begin(req).await;
+        // Recorded on disk now, or answered at once.
+        self.accepted.lock().unwrap().remove(&id);
+        match begun {
             Begin::Busy(outcome) => {
                 let _ = tx
                     .send(message(agent_message::Message::UpdateInstallOutcome(
@@ -683,9 +709,23 @@ pub(crate) fn valid_id(id: &str) -> bool {
 }
 
 pub fn load(dir: &Path) -> Option<Record> {
-    let record: Record = serde_json::from_slice(&std::fs::read(dir.join(STATE)).ok()?).ok()?;
+    try_load(dir).ok().flatten()
+}
+
+/// Like `load`, but only a missing record is `None`: any other failure to read it is an error.
+fn try_load(dir: &Path) -> anyhow::Result<Option<Record>> {
+    let bytes = match std::fs::read(dir.join(STATE)) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let record: Record = serde_json::from_slice(&bytes)?;
     // The state directory may be writable by others: the id names files and a task.
-    valid_id(&record.id).then_some(record)
+    anyhow::ensure!(
+        valid_id(&record.id),
+        "the Update Install record has an invalid id"
+    );
+    Ok(Some(record))
 }
 
 /// Atomic, so a crash never leaves the record half-written.
@@ -1345,6 +1385,44 @@ mod tests {
         assert_eq!(record.install(), names(&["curl"]));
         record.manager = Manager::Apt;
         assert_eq!(record.install(), names(&["openssl", "curl"]));
+    }
+
+    #[test]
+    fn the_report_lists_a_recorded_unacknowledged_or_accepted_install() {
+        let mut record = Record {
+            id: ID.into(),
+            unit: format!("valencermm-update-{ID}"),
+            security: false,
+            manager: Manager::Apt,
+            pending: Vec::new(),
+            started_at: 0,
+            exit_code: None,
+            outcome: None,
+            reboot_policy: 0,
+            reboot_boot_time: None,
+            reboot_acked: false,
+            reboot_acked_at: None,
+            held: Vec::new(),
+            blocked: Vec::new(),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let installer = Installer::new(dir.path(), Fake::new(&[], &[]));
+        assert!(installer.ids().unwrap().is_empty());
+        save(dir.path(), &record).unwrap();
+        assert_eq!(installer.ids().unwrap(), vec![ID.to_owned()]);
+        installer.accept("other");
+        assert_eq!(installer.ids().unwrap().len(), 2);
+        // Acknowledged (waiting for the reboot): the Server has its outcome.
+        record.reboot_acked = true;
+        save(dir.path(), &record).unwrap();
+        assert_eq!(installer.ids().unwrap(), vec!["other".to_owned()]);
+        // An unparsable record, or one that cannot be read (here a directory in its place), is
+        // an error, not "no installs".
+        std::fs::write(dir.path().join(STATE), b"{").unwrap();
+        assert!(installer.ids().is_err());
+        std::fs::remove_file(dir.path().join(STATE)).unwrap();
+        std::fs::create_dir(dir.path().join(STATE)).unwrap();
+        assert!(installer.ids().is_err());
     }
 
     #[tokio::test]

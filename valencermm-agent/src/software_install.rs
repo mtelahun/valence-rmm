@@ -405,6 +405,8 @@ pub struct SoftwareInstaller {
     pub ready: Notify,
     /// Outcomes whose Installed software was already sent.
     reported: Mutex<HashSet<String>>,
+    /// Requests accepted but not yet on disk.
+    accepted: Mutex<HashSet<String>>,
 }
 
 impl SoftwareInstaller {
@@ -413,7 +415,34 @@ impl SoftwareInstaller {
             dir: dir.to_path_buf(),
             ready: Notify::new(),
             reported: Mutex::new(HashSet::new()),
+            accepted: Mutex::new(HashSet::new()),
         })
+    }
+
+    /// Notes a request the Session loop took, before its task is spawned, so a report sent right
+    /// after cannot miss it.
+    pub fn accept(&self, id: &str) {
+        self.accepted.lock().unwrap().insert(id.to_owned());
+    }
+
+    /// The ids this Agent knows: accepted, running, or finished and not yet acknowledged. An
+    /// unreadable state folder is an error, not "none": a report must never omit an install
+    /// that may still be running.
+    pub fn ids(&self) -> std::io::Result<Vec<String>> {
+        let mut ids: Vec<String> = self.accepted.lock().unwrap().iter().cloned().collect();
+        let entries = match std::fs::read_dir(&self.dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ids),
+            Err(e) => return Err(e),
+        };
+        for entry in entries {
+            let name = entry?.file_name();
+            let id = name.to_str().and_then(|n| n.strip_prefix(DIR_PREFIX));
+            if let Some(id) = id.filter(|id| valid_install_id(id)) {
+                ids.push(id.to_owned());
+            }
+        }
+        Ok(ids)
     }
 
     fn task_dir(&self, id: &str) -> PathBuf {
@@ -440,6 +469,7 @@ impl SoftwareInstaller {
     ) {
         let dir = self.task_dir(&req.id);
         if !valid_install_id(&req.id) || dir.exists() {
+            self.accepted.lock().unwrap().remove(&req.id);
             return; // Not one of ours, or already running.
         }
         let request = Request {
@@ -450,6 +480,7 @@ impl SoftwareInstaller {
         let valid = !request.ids.is_empty() && request.ids.iter().all(|i| valid_id(i));
         let written = std::fs::create_dir_all(&dir)
             .and_then(|()| std::fs::write(dir.join("request.json"), serde_json::to_vec(&request)?));
+        self.accepted.lock().unwrap().remove(&req.id);
         let started = valid && written.is_ok() && cfg!(windows) && self.start(&req.id).await;
         if !started {
             let _ = std::fs::create_dir_all(&dir);
@@ -586,6 +617,47 @@ mod tests {
     use super::*;
 
     const ID: &str = "0198c6d4-7a52-7a52-8a52-0123456789ab";
+
+    #[tokio::test]
+    async fn the_report_lists_disk_unacknowledged_and_accepted_installs_only() {
+        const ACCEPTED: &str = "0198c6d4-7a52-7a52-8a52-0123456789ac";
+        const ACKED: &str = "0198c6d4-7a52-7a52-8a52-0123456789ad";
+        let dir = tempfile::tempdir().unwrap();
+        let installer = SoftwareInstaller::new(dir.path());
+        std::fs::create_dir(installer.task_dir(ID)).unwrap();
+        // Finished, with its outcome not yet acknowledged.
+        let done = installer.task_dir(ACKED);
+        std::fs::create_dir(&done).unwrap();
+        let outcome = SoftwareInstallOutcome {
+            id: ACKED.into(),
+            ..Default::default()
+        };
+        write_outcome(&done, &outcome).unwrap();
+        installer.accept(ACCEPTED);
+        let listed = |installer: &SoftwareInstaller| -> HashSet<String> {
+            installer.ids().unwrap().into_iter().collect()
+        };
+        assert_eq!(
+            listed(&installer),
+            HashSet::from([ID.to_owned(), ACCEPTED.to_owned(), ACKED.to_owned()])
+        );
+        installer.acknowledge(ACKED).await;
+        assert_eq!(
+            listed(&installer),
+            HashSet::from([ID.to_owned(), ACCEPTED.to_owned()])
+        );
+    }
+
+    #[test]
+    fn an_unreadable_state_folder_is_an_error_not_no_installs() {
+        let dir = tempfile::tempdir().unwrap();
+        let installer = SoftwareInstaller::new(&dir.path().join("missing"));
+        assert!(installer.ids().unwrap().is_empty());
+        // A regular file where the folder should be.
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(SoftwareInstaller::new(&file).ids().is_err());
+    }
 
     #[test]
     fn exit_codes_map_to_results() {

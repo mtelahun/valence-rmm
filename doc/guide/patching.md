@@ -36,6 +36,8 @@ valencermm updates installs web-01
 
 `--wait` waits for the end and exits 0 only if the install succeeded. If an Endpoint does not come back within 30 minutes of a reboot, a *not back after reboot* Alert opens.
 
+Each time an Agent connects it reports the installs it knows. An Update Install that is Requested or Running, that the Agent does not list and that was requested over an earlier connection, ends as **Lost** (`lost` on the command line): the Agent has no record of it, so it never ran it or its outcome is unknown. It is never shown as succeeded, it frees the Endpoint, and a real outcome the Agent sends later replaces it. In a scheduled window it counts as *interrupted*, and the window then runs normally rather than as *missed (busy)*. An Agent older than protocol 7 sends no report: update it to a version that reports, and an install stuck as Requested or Running ends the next time it connects.
+
 ## Schedule installs with an Update policy
 
 Each Environment can have one Update policy: on which days, from what time and for how long Updates may install. During each window the Server starts one Update Install on every Online Endpoint of the Environment, retrying busy ones every 15 minutes. Times are in each Endpoint's own timezone; the policy's timezone is used for Endpoints that report none.

@@ -407,6 +407,53 @@ async fn recorded_update_install_outcome_is_resent_until_acknowledged(pool: PgPo
     agent.abort();
 }
 
+/// An install the Server holds as unfinished, that the Agent's report does not list, is Lost.
+#[sqlx::test(migrations = "../valencermm-server/migrations")]
+async fn the_report_ends_installs_the_agent_does_not_know(pool: PgPool) {
+    let server = start(pool, Settings::default()).await;
+    let (dir, ep) = server.pair().await;
+    let (update, software) = (Uuid::now_v7(), Uuid::now_v7());
+    sqlx::query(
+        "INSERT INTO update_installs (id, endpoint_id, endpoint_hostname, operator_username,
+                                      selection, reboot, status)
+         VALUES ($1, $2, '', 'alice', 1, 1, 1)",
+    )
+    .bind(update)
+    .bind(ep)
+    .execute(&server.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO software_installs (id, endpoint_id, endpoint_hostname, operator_username,
+                                        status)
+         VALUES ($1, $2, '', 'alice', 1)",
+    )
+    .bind(software)
+    .bind(ep)
+    .execute(&server.pool)
+    .await
+    .unwrap();
+
+    let path = dir.path().to_path_buf();
+    let agent = tokio::spawn(async move { session::run(&path).await });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let lost: i64 = sqlx::query_scalar(
+            "SELECT (SELECT count(*) FROM update_installs WHERE status = 8)
+                  + (SELECT count(*) FROM software_installs WHERE status = 7)",
+        )
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+        if lost == 2 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "installs never ended Lost");
+        sleep(Duration::from_millis(20)).await;
+    }
+    agent.abort();
+}
+
 /// Puts a stand-in Agent binary for `version` and this target in the Server's releases folder:
 /// a script that answers `--version` like the real one.
 #[cfg(unix)]

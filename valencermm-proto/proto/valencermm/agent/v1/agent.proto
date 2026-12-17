@@ -67,6 +67,8 @@ message AgentMessage {
     SoftwareInstallStarted software_install_started = 15;
     // Resent until the Server acknowledges it with SoftwareInstallAck.
     valencermm.common.v1.SoftwareInstallOutcome software_install_outcome = 16;
+    // Sent once per Session, right after Hello (protocol 7).
+    InstallReport install_report = 17;
   }
 }
 
@@ -78,6 +80,13 @@ message Hello {
   // The Rust target triple the Agent was built for (e.g. x86_64-unknown-linux-gnu); picks the
   // binary for an Agent update. Empty from Agents older than protocol 3.
   string target = 4;
+}
+
+// The installs the Agent knows: running, accepted but not yet on disk, and finished with the
+// outcome not yet acknowledged. The Server ends the other unfinished installs requested over an
+// earlier Session.
+message InstallReport {
+  repeated string ids = 1;
 }
 
 message Heartbeat {}

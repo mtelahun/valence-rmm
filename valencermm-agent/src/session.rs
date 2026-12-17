@@ -12,7 +12,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Identity};
 use valencermm_proto::agent::v1::agent_service_client::AgentServiceClient;
 use valencermm_proto::agent::v1::{
-    agent_message, server_message, AgentMessage, Heartbeat, Hello, ProcessList,
+    agent_message, server_message, AgentMessage, Heartbeat, Hello, InstallReport, ProcessList,
     RenewCertificateRequest,
 };
 
@@ -29,7 +29,8 @@ use crate::update_install::{self, Installer};
 /// 4: reports the Environment's watched services in Samples.
 /// 5: can cancel a Software install.
 /// 6: can uninstall applications with winget.
-pub const PROTOCOL_VERSION: u32 = 6;
+/// 7: reports its installs once per Session.
+pub const PROTOCOL_VERSION: u32 = 7;
 /// Renew the certificate when it expires within this window.
 pub const RENEW_WITHIN: Duration = Duration::from_secs(30 * 86_400);
 const RENEW_CHECK_EVERY: Duration = Duration::from_secs(86_400);
@@ -130,6 +131,19 @@ pub async fn session_once(
             .unwrap_or(Duration::from_secs(default))
     };
     let heartbeat_every = interval_or(ack.heartbeat_interval, 30);
+    // First, before telemetry or any outcome resend: the Server ends the installs not listed.
+    // An unreadable state means no report this Session, so nothing is ended.
+    match (installer.ids(), software_installer.ids()) {
+        (Ok(mut ids), Ok(software)) => {
+            ids.extend(software);
+            tx.send(message(agent_message::Message::InstallReport(
+                InstallReport { ids },
+            )))
+            .await?;
+        }
+        (Err(e), _) => eprintln!("no install report this Session: {e:#}"),
+        (_, Err(e)) => eprintln!("no install report this Session: {e:#}"),
+    }
     // Telemetry runs beside the Session loop (a slow update check must not delay heartbeats)
     // and stops when the Session ends.
     let _samples = AbortOnDrop(tokio::spawn(telemetry::send_samples(
@@ -197,11 +211,13 @@ pub async fn session_once(
                     }
                     // Runs apart from the Session; the outcome is recorded and resent.
                     Some(server_message::Message::UpdateInstall(req)) => {
+                        installer.accept(&req.id);
                         tokio::spawn(installer.clone().request(req, tx.clone()));
                     }
                     Some(server_message::Message::UpdateInstallAck(ack)) => installer.acknowledge(&ack.id, ack.reboot_deferred, &tx).await,
                     // Runs apart from the Session too; the outcome is recorded and resent.
                     Some(server_message::Message::SoftwareInstall(req)) => {
+                        software_installer.accept(&req.id);
                         tokio::spawn(software_installer.clone().request(req, tx.clone()));
                     }
                     Some(server_message::Message::SoftwareInstallAck(ack)) => software_installer.acknowledge(&ack.id).await,
