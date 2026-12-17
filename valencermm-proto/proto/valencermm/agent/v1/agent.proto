@@ -183,7 +183,8 @@ message DownloadAgentChunk {
 }
 
 // An Operator cancelled the Software install: the Agent starts no further application. The one
-// running finishes. Ignored for an unknown id or an install that has an outcome.
+// running finishes. Ignored for an unknown id or an install that has an outcome. The Server may
+// send it more than once for an install; a repeat changes nothing.
 message SoftwareInstallCancel {
   string id = 1;
 }

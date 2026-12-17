@@ -18,6 +18,12 @@
 - `compose.yaml` runs the Server with its own Postgres 17 container
   (`docker compose up -d --build`); `doc/deploy.md` covers setup, backups and upgrades.
 
+### Fixed
+
+- A Software install cancel that was accepted but never reached the Endpoint, because its
+  connection had just dropped, is sent again when its Agent reconnects, while the install is
+  still Running.
+
 ## 0.4.2 - 2026-12-11
 
 ### Web UI

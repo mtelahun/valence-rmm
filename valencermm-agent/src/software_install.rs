@@ -822,6 +822,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_second_cancel_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let installer = SoftwareInstaller::new(dir.path());
+        let task = installer.task_dir(ID);
+        std::fs::create_dir_all(&task).unwrap();
+        run_ids(&task, &request3(), |_, id| {
+            installer.cancel(ID);
+            installer.cancel(ID);
+            async move { unrun(&id, Kind::Installed) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            kinds(&task),
+            [
+                ("A.A".into(), Kind::Installed as i32),
+                ("B.B".into(), Kind::Cancelled as i32),
+                ("C.C".into(), Kind::Cancelled as i32)
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn a_marker_before_the_task_starts_cancels_every_id_and_survives_a_restart() {
         let dir = tempfile::tempdir().unwrap();
         let task = SoftwareInstaller::new(dir.path()).task_dir(ID);

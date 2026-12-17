@@ -1490,6 +1490,47 @@ mod tests {
     }
 
     #[sqlx::test]
+    async fn a_lost_window_close_cancel_is_sent_again_on_a_new_session(pool: PgPool) {
+        use valencermm_proto::agent::v1::{server_message::Message, SoftwareInstallCancel};
+        let env = env_with_policy(&pool).await;
+        software_on(&pool, env, true).await;
+        let ep = windows_ep(&pool, env).await;
+        let sessions = Sessions::default();
+        // Never delivered: this Session is dead but still Online.
+        let (_undelivered, _dead) = online_v(&sessions, ep, 5);
+        tick(&pool, &sessions, OPEN).await;
+        tick(&pool, &sessions, "2026-06-03T05:00:00Z").await;
+        let cancelled = || async {
+            let c: (Uuid, Option<String>, Option<DateTime<Utc>>) =
+                sqlx::query_as("SELECT id, cancelled_by, cancelled_at FROM software_installs")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            c
+        };
+        let before = cancelled().await;
+        assert_eq!(before.1.as_deref(), Some("policy"));
+
+        let (mut rx, _live) = online_v(&sessions, ep, 5);
+        software_installs::resend_cancel(&pool, &sessions, ep)
+            .await
+            .unwrap();
+        assert_eq!(
+            rx.try_recv().unwrap().unwrap().message,
+            Some(Message::SoftwareInstallCancel(SoftwareInstallCancel {
+                id: before.0.to_string()
+            }))
+        );
+        tick(&pool, &sessions, "2026-06-03T05:01:00Z").await;
+        assert!(rx.try_recv().is_err(), "one cancel");
+        assert_eq!(cancelled().await, before);
+        assert_eq!(
+            audits(&pool, "cancel_software_install").await,
+            vec!["policy"]
+        );
+    }
+
+    #[sqlx::test]
     async fn offline_at_close_cancels_when_back_online_unless_it_ended(pool: PgPool) {
         let env = env_with_policy(&pool).await;
         software_on(&pool, env, true).await;
