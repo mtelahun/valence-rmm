@@ -153,6 +153,13 @@ service OperatorService {
   // same access to the Environment as RunCommandBatch.
   rpc InstallSoftwareOnEnvironment(InstallSoftwareOnEnvironmentRequest)
       returns (InstallSoftwareOnEnvironmentResponse);
+  // Runs one Software install of one winget id per selected Endpoint: listed ones, or every one
+  // in reach (of an Environment, or everywhere) that has the id as a Software update. Each
+  // returned record's status is that Endpoint's outcome, as for InstallSoftwareOnEnvironment.
+  // The request is checked before any Endpoint is touched: INVALID_ARGUMENT for a bad winget id,
+  // no selection, an empty list or a malformed Endpoint id. An Environment needs the same access
+  // as InstallSoftwareOnEnvironment; a listed Endpoint out of reach is refused on its own.
+  rpc UpgradeSoftware(UpgradeSoftwareRequest) returns (UpgradeSoftwareResponse);
   // Cancels a Running Software install: applications not started end cancelled, the running one
   // finishes. Needs the same right as InstallSoftware. Cancelling a cancel-requested install
   // returns it unchanged. FAILED_PRECONDITION (with a message) when the install is not Running,
@@ -851,6 +858,8 @@ message SearchSoftwareUpdatesRequest {
   uint32 page_size = 4;
   // Opaque; empty for the first page.
   string page_token = 5;
+  // With `group_by_application`, also fill each group's `endpoint_ids`.
+  bool with_endpoint_ids = 6;
 }
 
 message SoftwareUpdateMatch {
@@ -872,6 +881,8 @@ message SoftwareUpdateGroup {
   uint32 endpoint_count = 3;
   // The newest available version among them.
   string newest_available = 4;
+  // Those Endpoints, ordered by id. Empty unless the request set `with_endpoint_ids`.
+  repeated string endpoint_ids = 5;
 }
 
 message SearchSoftwareUpdatesResponse {
@@ -1145,8 +1156,36 @@ message InstallSoftwareOnEnvironmentRequest {
 }
 
 message InstallSoftwareOnEnvironmentResponse {
-  // One per Endpoint, ordered by hostname then id.
+  // One per Endpoint, ordered by hostname then id. Never carries an Agent's results: an install
+  // the Agent already answered is returned as Running. Finished means every id was held.
   repeated SoftwareInstallRecord installs = 1;
+}
+
+message EndpointIds {
+  repeated string ids = 1;
+}
+
+message UpgradeSoftwareRequest {
+  // 1 to 128 characters of A-Z a-z 0-9 . _ + -. Matched exactly, including case.
+  string winget_id = 1;
+  // Required.
+  oneof selection {
+    // Exactly these, whether or not they still list the Software update. At least one; duplicates
+    // collapsed.
+    EndpointIds endpoints = 2;
+    // The Endpoints of this Environment that list the Software update.
+    string environment_id = 3;
+    // The Endpoints that list it in every Environment the caller can access; must be true.
+    bool everywhere = 4;
+  }
+}
+
+message UpgradeSoftwareResponse {
+  // As in InstallSoftwareOnEnvironmentResponse. Empty when no Endpoint was selected.
+  repeated SoftwareInstallRecord installs = 1;
+  // The listed Endpoints the caller cannot access or that do not exist (not told apart): nothing
+  // was recorded, audited or sent for them.
+  repeated string refused_endpoint_ids = 2;
 }
 
 enum SoftwareInstallStatus {
