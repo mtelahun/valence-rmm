@@ -1416,12 +1416,13 @@ mod tests {
         record.reboot_acked = true;
         save(dir.path(), &record).unwrap();
         assert_eq!(installer.ids().unwrap(), vec!["other".to_owned()]);
-        // An unparsable record, or a state folder that is a regular file, is an error.
+        // An unparsable record, or one that cannot be read (here a directory in its place), is
+        // an error, not "no installs".
         std::fs::write(dir.path().join(STATE), b"{").unwrap();
         assert!(installer.ids().is_err());
-        let file = dir.path().join("file");
-        std::fs::write(&file, b"x").unwrap();
-        assert!(Installer::new(&file, Fake::new(&[], &[])).ids().is_err());
+        std::fs::remove_file(dir.path().join(STATE)).unwrap();
+        std::fs::create_dir(dir.path().join(STATE)).unwrap();
+        assert!(installer.ids().is_err());
     }
 
     #[tokio::test]
