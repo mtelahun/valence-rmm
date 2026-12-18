@@ -467,7 +467,8 @@ impl SoftwareInstaller {
         if !valid_install_id(id) || dir.join("outcome.bin").exists() {
             return;
         }
-        // Checked under the lock `request` takes after creating the folder, so no cancel is lost.
+        // Held while the marker is written, too: `request` takes this lock after creating the
+        // folder and before starting the task, so no cancel falls in between.
         let mut accepted = self.accepted.lock().unwrap();
         if !dir.is_dir() {
             if let Some(cancelled) = accepted.get_mut(id) {
@@ -475,7 +476,6 @@ impl SoftwareInstaller {
             }
             return;
         }
-        drop(accepted);
         write_cancel_marker(&dir);
     }
 
