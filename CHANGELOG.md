@@ -33,6 +33,8 @@
 - One Agent that stays connected but stops reading no longer delays scheduled work for other
   Endpoints. Installs, cancels and Agent updates for it are handled as if the Endpoint were
   Offline.
+- A Software install cancel that reaches the Agent before the install has started is no longer
+  dropped: it is applied as the install starts, so no application runs.
 
 ## 0.4.2 - 2026-12-11
 

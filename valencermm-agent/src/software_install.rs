@@ -7,7 +7,7 @@
 //! OS. Everything is compiled everywhere, but only Windows runs it.
 #![allow(dead_code)]
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
@@ -175,6 +175,11 @@ fn complete(
 /// The file an Operator's cancel is written to, in the install's task directory.
 fn cancel_marker(dir: &Path) -> PathBuf {
     dir.join("cancel")
+}
+
+/// A failed write is ignored.
+fn write_cancel_marker(dir: &Path) {
+    let _ = std::fs::File::create(cancel_marker(dir)).and_then(|f| f.sync_all());
 }
 
 fn now() -> Option<prost_types::Timestamp> {
@@ -405,8 +410,8 @@ pub struct SoftwareInstaller {
     pub ready: Notify,
     /// Outcomes whose Installed software was already sent.
     reported: Mutex<HashSet<String>>,
-    /// Requests accepted but not yet on disk.
-    accepted: Mutex<HashSet<String>>,
+    /// Requests accepted but not yet on disk, each with whether a cancel arrived for it.
+    accepted: Mutex<HashMap<String, bool>>,
 }
 
 impl SoftwareInstaller {
@@ -415,21 +420,26 @@ impl SoftwareInstaller {
             dir: dir.to_path_buf(),
             ready: Notify::new(),
             reported: Mutex::new(HashSet::new()),
-            accepted: Mutex::new(HashSet::new()),
+            accepted: Mutex::new(HashMap::new()),
         })
     }
 
     /// Notes a request the Session loop took, before its task is spawned, so a report sent right
     /// after cannot miss it.
     pub fn accept(&self, id: &str) {
-        self.accepted.lock().unwrap().insert(id.to_owned());
+        // A repeated request must not clear a cancel already held for it.
+        self.accepted
+            .lock()
+            .unwrap()
+            .entry(id.to_owned())
+            .or_insert(false);
     }
 
     /// The ids this Agent knows: accepted, running, or finished and not yet acknowledged. An
     /// unreadable state folder is an error, not "none": a report must never omit an install
     /// that may still be running.
     pub fn ids(&self) -> std::io::Result<Vec<String>> {
-        let mut ids: Vec<String> = self.accepted.lock().unwrap().iter().cloned().collect();
+        let mut ids: Vec<String> = self.accepted.lock().unwrap().keys().cloned().collect();
         let entries = match std::fs::read_dir(&self.dir) {
             Ok(entries) => entries,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ids),
@@ -450,13 +460,23 @@ impl SoftwareInstaller {
     }
 
     /// Handles an Operator's cancel: writes the marker the task checks before each application.
+    /// For an accepted install not yet on disk, it is held until `request` writes the folder.
     /// Ignored for an unknown install or one that has an outcome. Nothing is killed.
     pub fn cancel(&self, id: &str) {
         let dir = self.task_dir(id);
-        if !valid_install_id(id) || !dir.is_dir() || dir.join("outcome.bin").exists() {
+        if !valid_install_id(id) || dir.join("outcome.bin").exists() {
             return;
         }
-        let _ = std::fs::File::create(cancel_marker(&dir)).and_then(|f| f.sync_all());
+        // Checked under the lock `request` takes after creating the folder, so no cancel is lost.
+        let mut accepted = self.accepted.lock().unwrap();
+        if !dir.is_dir() {
+            if let Some(cancelled) = accepted.get_mut(id) {
+                *cancelled = true;
+            }
+            return;
+        }
+        drop(accepted);
+        write_cancel_marker(&dir);
     }
 
     /// Handles a request from the Server: starts the task and tells `tx` (the current Session),
@@ -480,7 +500,10 @@ impl SoftwareInstaller {
         let valid = !request.ids.is_empty() && request.ids.iter().all(|i| valid_id(i));
         let written = std::fs::create_dir_all(&dir)
             .and_then(|()| std::fs::write(dir.join("request.json"), serde_json::to_vec(&request)?));
-        self.accepted.lock().unwrap().remove(&req.id);
+        let cancelled = self.accepted.lock().unwrap().remove(&req.id) == Some(true);
+        if cancelled && valid && written.is_ok() {
+            write_cancel_marker(&dir);
+        }
         let started = valid && written.is_ok() && cfg!(windows) && self.start(&req.id).await;
         if !started {
             let _ = std::fs::create_dir_all(&dir);
@@ -956,11 +979,104 @@ mod tests {
         let installer = SoftwareInstaller::new(dir.path());
         installer.cancel(ID);
         assert!(!installer.task_dir(ID).exists());
+        assert!(installer.accepted.lock().unwrap().is_empty());
         let task = installer.task_dir(ID);
         std::fs::create_dir_all(&task).unwrap();
         std::fs::write(task.join("outcome.bin"), b"").unwrap();
         installer.cancel(ID);
         assert!(!cancel_marker(&task).exists());
+    }
+
+    fn install_request(ids: &[&str]) -> SoftwareInstallRequest {
+        SoftwareInstallRequest {
+            id: ID.into(),
+            ids: ids.iter().map(|&i| i.into()).collect(),
+            action: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancel_before_the_folder_exists_cancels_every_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let installer = SoftwareInstaller::new(dir.path());
+        let (tx, _rx) = mpsc::channel(4);
+        installer.accept(ID);
+        installer.cancel(ID);
+        assert!(!installer.task_dir(ID).exists());
+        installer
+            .clone()
+            .request(install_request(&["A.A", "B.B", "C.C"]), tx)
+            .await;
+        let task = installer.task_dir(ID);
+        assert!(cancel_marker(&task).exists());
+        let unsent = installer.unsent();
+        assert_eq!(unsent.len(), 1);
+        assert!(unsent[0]
+            .results
+            .iter()
+            .all(|r| r.kind == Kind::Cancelled as i32));
+        // The task, had it started, runs no application.
+        run_ids(&task, &request3(), |_, _| async {
+            panic!("an application ran")
+        })
+        .await
+        .unwrap();
+        let lines = read_lines(&task);
+        assert_eq!(lines.len(), 3);
+        assert!(lines.iter().all(|r| r.kind == Kind::Cancelled as i32));
+    }
+
+    #[tokio::test]
+    async fn a_held_cancel_is_dropped_with_an_invalid_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let installer = SoftwareInstaller::new(dir.path());
+        let (tx, _rx) = mpsc::channel(4);
+        installer.accept(ID);
+        installer.cancel(ID);
+        installer
+            .clone()
+            .request(install_request(&["a;b"]), tx)
+            .await;
+        assert!(!cancel_marker(&installer.task_dir(ID)).exists());
+        let unsent = installer.unsent();
+        assert_eq!(unsent.len(), 1);
+        assert!(unsent[0]
+            .results
+            .iter()
+            .all(|r| r.kind == Kind::Failed as i32));
+        assert!(installer.accepted.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_held_cancel_is_dropped_when_the_install_is_already_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let installer = SoftwareInstaller::new(dir.path());
+        let (tx, _rx) = mpsc::channel(4);
+        installer.accept(ID);
+        installer.cancel(ID);
+        installer.cancel(ID);
+        assert_eq!(
+            *installer.accepted.lock().unwrap(),
+            HashMap::from([(ID.to_owned(), true)])
+        );
+        installer.accept(ID);
+        assert!(
+            installer.accepted.lock().unwrap()[ID],
+            "a repeat keeps the cancel"
+        );
+        let task = installer.task_dir(ID);
+        std::fs::create_dir_all(&task).unwrap();
+        installer
+            .clone()
+            .request(install_request(&["A.A"]), tx)
+            .await;
+        assert!(installer.accepted.lock().unwrap().is_empty());
+        assert!(!cancel_marker(&task).exists());
+        installer.accept(ID);
+        assert_eq!(
+            *installer.accepted.lock().unwrap(),
+            HashMap::from([(ID.to_owned(), false)])
+        );
     }
 
     #[tokio::test]
