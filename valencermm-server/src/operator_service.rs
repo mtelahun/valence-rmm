@@ -11973,6 +11973,77 @@ mod tests {
         assert_eq!((key.local_date, key.start_time), (expected, "02:00".into()));
     }
 
+    // An all-days UTC policy starting an hour from now; runs are on the first window's date.
+    async fn next_window_after_runs(pool: PgPool, ran: &[bool]) -> (String, String, String) {
+        let (mut client, pool, _sessions) = start_with_sessions(pool).await;
+        let token = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let names: Vec<String> = (0..ran.len()).map(|i| format!("h{i}")).collect();
+        let eps =
+            env_and_endpoints(&pool, &names.iter().map(String::as_str).collect::<Vec<_>>()).await;
+        let now = Utc::now();
+        let at = (now + chrono::Duration::hours(1))
+            .format("%H:%M")
+            .to_string();
+        set_policy(&pool, eps[0], true, "{1,2,3,4,5,6,7}", &at, "UTC").await;
+        let policy = UpdatePolicy {
+            enabled: true,
+            days: (1..=7).collect(),
+            start_time: at.clone(),
+            timezone: "UTC".into(),
+            length_hours: 2,
+            ..Default::default()
+        };
+        let w = update_window::next_window(&policy, None, now).unwrap();
+        for (ep, ran) in eps.iter().zip(ran) {
+            set_timezone(&pool, *ep, "linux", "UTC").await;
+            if *ran {
+                sqlx::query(
+                    "INSERT INTO update_policy_runs
+                         (endpoint_id, window_start, window_end, state, selection, reboot,
+                          rollup_local_date, rollup_start_time, software_updates, run_date)
+                     VALUES ($1, now(), now() + interval '2 hours', 1, 2, 1,
+                             $2::date, '00:00', false, $2::date)",
+                )
+                .bind(ep)
+                .bind(w.start.date_naive())
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+        }
+        let key = policy_status(&mut client, &pool, &token, eps[0])
+            .await
+            .next_window
+            .unwrap();
+        assert_eq!(key.start_time, at);
+        (
+            key.local_date,
+            w.start.format("%Y-%m-%d").to_string(),
+            (w.start + chrono::Duration::days(1))
+                .format("%Y-%m-%d")
+                .to_string(),
+        )
+    }
+
+    #[sqlx::test]
+    async fn policy_status_next_window_skips_the_date_every_endpoint_already_ran_on(pool: PgPool) {
+        let (shown, first, later) = next_window_after_runs(pool, &[true, true]).await;
+        assert_eq!(shown, later);
+        assert_ne!(shown, first);
+    }
+
+    #[sqlx::test]
+    async fn policy_status_next_window_stays_when_one_endpoint_has_not_run(pool: PgPool) {
+        let (shown, first, _) = next_window_after_runs(pool, &[true, false]).await;
+        assert_eq!(shown, first);
+    }
+
+    #[sqlx::test]
+    async fn policy_status_next_window_is_the_first_window_without_runs(pool: PgPool) {
+        let (shown, first, _) = next_window_after_runs(pool, &[false]).await;
+        assert_eq!(shown, first);
+    }
+
     #[sqlx::test]
     async fn policy_status_off_has_no_next_window_but_keeps_rollups(pool: PgPool) {
         let (mut client, pool, _sessions) = start_with_sessions(pool).await;
