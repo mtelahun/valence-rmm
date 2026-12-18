@@ -33,13 +33,18 @@ pub struct NewCommand {
 
 /// Records the Command and its audit entry, then sends it to the Endpoint's live Session.
 /// Commands are never queued:
-/// an Offline Endpoint gets `LiveError::Offline` and nothing is stored.
+/// an Offline Endpoint, or one whose channel is full because its Agent is not reading,
+/// gets `LiveError::Offline` and nothing is stored.
 pub async fn dispatch(
     pool: &PgPool,
     sessions: &Sessions,
     cmd: NewCommand,
 ) -> Result<Uuid, DispatchError> {
     let outbound = sessions.sender(cmd.endpoint_id).ok_or(LiveError::Offline)?;
+    // Full or closed: refused before anything is written. An early return drops the permit.
+    let Ok(permit) = outbound.try_reserve() else {
+        return Err(LiveError::Offline.into());
+    };
     let id = Uuid::now_v7();
     // Stored before sending so a fast result always finds its row.
     let mut tx = pool.begin().await?;
@@ -94,20 +99,7 @@ pub async fn dispatch(
             timeout_seconds: cmd.timeout_seconds,
         })),
     };
-    if outbound.send(Ok(message)).await.is_err() {
-        // The Session closed between lookup and send: it never reached the Agent.
-        let mut tx = pool.begin().await?;
-        sqlx::query("DELETE FROM commands WHERE id = $1")
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("DELETE FROM audit_log WHERE detail->>'command_id' = $1")
-            .bind(id.to_string())
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
-        return Err(LiveError::Offline.into());
-    }
+    permit.send(Ok(message));
     Ok(id)
 }
 
