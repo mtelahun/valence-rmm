@@ -1159,6 +1159,9 @@ message InstallSoftwareOnEnvironmentResponse {
   // One per Endpoint, ordered by hostname then id. Never carries an Agent's results: an install
   // the Agent already answered is returned as Running. Finished means every id was held.
   repeated SoftwareInstallRecord installs = 1;
+  // The Endpoints not sent because the caller lost access to their Environment mid-run: nothing
+  // was recorded, audited or sent for them.
+  repeated string access_lost_endpoint_ids = 2;
 }
 
 message EndpointIds {
@@ -1186,6 +1189,8 @@ message UpgradeSoftwareResponse {
   // The listed Endpoints the caller cannot access or that do not exist (not told apart): nothing
   // was recorded, audited or sent for them.
   repeated string refused_endpoint_ids = 2;
+  // As in InstallSoftwareOnEnvironmentResponse.
+  repeated string access_lost_endpoint_ids = 3;
 }
 
 enum SoftwareInstallStatus {

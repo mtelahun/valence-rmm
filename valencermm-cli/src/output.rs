@@ -1111,6 +1111,7 @@ mod tests {
                 install("e", S::Finished),
             ],
             refused_endpoint_ids: vec!["0198".into()],
+            ..Default::default()
         };
         let want = [
             ["a", "started", "id-a"],

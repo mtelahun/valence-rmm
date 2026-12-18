@@ -285,13 +285,22 @@ const SOFTWARE_OUTCOMES = new Map([
 ]);
 
 const REFUSED = "refused (no access or deleted)";
+const ACCESS_LOST = "access to the Environment was lost";
 
 /**
  * One announced line: how many Endpoints were sent the request and how many were skipped, by reason.
  * Rendered empty until there are `installs`, and kept mounted: screen readers announce text
  * set in an existing live region, not a region inserted with its text.
  */
-export function SoftwareSummary({ installs, refused = [] }: { installs?: SoftwareInstallRecord[]; refused?: string[] }) {
+export function SoftwareSummary({
+  installs,
+  refused = [],
+  accessLost = [],
+}: {
+  installs?: SoftwareInstallRecord[];
+  refused?: string[];
+  accessLost?: string[];
+}) {
   if (!installs) return <p role="status" />;
   const sent = installs.filter((i) => i.status === SoftwareInstallStatus.RUNNING || i.status === SoftwareInstallStatus.FINISHED).length;
   const reasons = new Map<string, number>();
@@ -302,20 +311,29 @@ export function SoftwareSummary({ installs, refused = [] }: { installs?: Softwar
     }
   }
   if (refused.length) reasons.set(REFUSED, refused.length);
-  const skipped = installs.length + refused.length - sent;
+  if (accessLost.length) reasons.set(ACCESS_LOST, accessLost.length);
+  const skipped = installs.length + refused.length + accessLost.length - sent;
   const text =
-    installs.length + refused.length === 0
+    installs.length + refused.length + accessLost.length === 0
       ? "No Endpoints."
       : `Sent to ${sent === 1 ? "1 Endpoint" : `${sent} Endpoints`}.` +
         (skipped ? ` Skipped ${skipped}: ${[...reasons].map(([label, n]) => `${n} ${label}`).join(", ")}.` : "");
   return <p role="status">{text}</p>;
 }
 
-/** Each Endpoint's outcome of one request; `refused` Endpoints are known only by id. */
-export function SoftwareOutcomes({ installs, refused = [] }: { installs: SoftwareInstallRecord[]; refused?: string[] }) {
+/** Each Endpoint's outcome of one request; `refused` and `accessLost` Endpoints are known only by id. */
+export function SoftwareOutcomes({
+  installs,
+  refused = [],
+  accessLost = [],
+}: {
+  installs: SoftwareInstallRecord[];
+  refused?: string[];
+  accessLost?: string[];
+}) {
   return (
     <>
-      <h4>Endpoints ({installs.length + refused.length})</h4>
+      <h4>Endpoints ({installs.length + refused.length + accessLost.length})</h4>
       {installs.map((i) => {
         const hostname = i.endpointHostname || <span class="muted">(not reported yet)</span>;
         return (
@@ -328,6 +346,11 @@ export function SoftwareOutcomes({ installs, refused = [] }: { installs: Softwar
       {refused.map((id) => (
         <p key={id}>
           {id} · <strong>{REFUSED}</strong>
+        </p>
+      ))}
+      {accessLost.map((id) => (
+        <p key={id}>
+          {id} · <strong>{ACCESS_LOST}</strong>
         </p>
       ))}
     </>
@@ -402,10 +425,10 @@ export function InstallSoftwareOnEnvironment({ environment, failed }: { environm
       <h3 ref={headingRef} tabIndex={-1}>
         {uninstall ? "Uninstall" : "Install"} software
       </h3>
-      <SoftwareSummary installs={result?.installs} />
+      <SoftwareSummary installs={result?.installs} accessLost={result?.accessLostEndpointIds} />
       {result ? (
         <div class="stack" key="result">
-          <SoftwareOutcomes installs={result.installs} />
+          <SoftwareOutcomes installs={result.installs} accessLost={result.accessLostEndpointIds} />
           {result.installs.length === 0 && <p class="muted">This Environment has no Endpoints.</p>}
           <div>
             <button

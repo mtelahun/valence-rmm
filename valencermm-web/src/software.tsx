@@ -319,10 +319,10 @@ function UpgradeGroup({
           Upgrade {group.wingetId}
         </h3>
       )}
-      <SoftwareSummary installs={result?.installs} refused={result?.refusedEndpointIds} />
+      <SoftwareSummary installs={result?.installs} refused={result?.refusedEndpointIds} accessLost={result?.accessLostEndpointIds} />
       {result ? (
         <div class="stack" key="result">
-          <SoftwareOutcomes installs={result.installs} refused={result.refusedEndpointIds} />
+          <SoftwareOutcomes installs={result.installs} refused={result.refusedEndpointIds} accessLost={result.accessLostEndpointIds} />
           <div>
             <button type="button" onClick={onClose}>
               Back to results
