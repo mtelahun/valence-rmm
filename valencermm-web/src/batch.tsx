@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { Interpreter, SoftwareInstallAction } from "./gen/valencermm/common/v1/common_pb";
 import { CommandStatus, SoftwareInstallStatus, type CommandRecord, type Endpoint, type Environment, type InstallSoftwareOnEnvironmentResponse, type RunCommandBatchResponse, type SoftwareInstallRecord } from "./gen/valencermm/operator/v1/operator_pb";
 import { all, api, message, needsLogin } from "./api";
@@ -346,7 +346,7 @@ export function InstallSoftwareOnEnvironment({ environment, failed }: { environm
   const mounted = useRef(false);
 
   // Keep focus on the view the Operator is in; the element it was on is gone after each switch.
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!mounted.current) {
       mounted.current = true;
       return;
@@ -394,7 +394,7 @@ export function InstallSoftwareOnEnvironment({ environment, failed }: { environm
 
   if (result) {
     return (
-      <section>
+      <section key="result">
         <h3 ref={headingRef} tabIndex={-1}>
           {uninstall ? "Uninstall" : "Install"} software
         </h3>
@@ -420,7 +420,7 @@ export function InstallSoftwareOnEnvironment({ environment, failed }: { environm
   }
 
   return (
-    <section>
+    <section key="setup">
       <h3>{uninstall ? "Uninstall" : "Install"} software</h3>
       {error && (
         <p class="error" role="alert" ref={alertRef} tabIndex={-1}>

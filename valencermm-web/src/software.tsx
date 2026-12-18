@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import type {
   Environment,
   InstalledSoftwareMatch,
@@ -289,7 +289,7 @@ function UpgradeGroup({
   const confirmRef = useRef<HTMLButtonElement>(null);
 
   // On mount and when the results replace the confirm view, the focused element is gone.
-  useEffect(() => {
+  useLayoutEffect(() => {
     (result ? headingRef : confirmRef).current?.focus();
   }, [result]);
 
@@ -314,7 +314,7 @@ function UpgradeGroup({
 
   if (result) {
     return (
-      <div class="stack">
+      <div class="stack" key="result">
         <h3 ref={headingRef} tabIndex={-1}>
           Upgrade {group.wingetId}
         </h3>
@@ -329,7 +329,7 @@ function UpgradeGroup({
     );
   }
   return (
-    <div class="stack">
+    <div class="stack" key="confirm">
       {error && (
         <p class="error" role="alert">
           {error}
