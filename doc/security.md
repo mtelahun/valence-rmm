@@ -83,6 +83,7 @@ Everything is in Postgres, except the Agent CA in the state directory.
 | Update window results and scheduled runs | 1 year |
 | Audit log | 1 year |
 | Notifications | 30 days |
+| The not-taking-messages mark (one flag per Endpoint, set when the Server ends a Session because the Agent stopped taking messages) | until the Endpoint's next Session has lasted an hour, or it is Revoked or deleted |
 | Endpoints, installed software, Software updates (the latest list only), pending Updates, Update Installs, Software installs, Alerts, Holds, Pairing Token hashes | until deleted |
 | Operators, password hashes, webhook URLs and secrets | until deleted |
 
