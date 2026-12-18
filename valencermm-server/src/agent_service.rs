@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use sqlx::PgPool;
 use tokio::sync::mpsc;
-use tokio::time::{timeout, Instant};
+use tokio::time::{sleep_until, timeout, Instant};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::codegen::BoxStream;
 use tonic::{Request, Response, Status, Streaming};
@@ -222,16 +222,34 @@ async fn run_session(
     if let Ok(r) = timeout(settings.offline_after, resend).await {
         log_err(r);
     }
+    // Only an Agent message moves the silence deadline; the tick only checks the channel.
+    let mut silence_deadline = Instant::now() + settings.offline_after;
+    let mut check = tokio::time::interval(settings.offline_after / 2);
+    // When this Session's own channel was first seen full and not since seen with room.
+    let mut full_since: Option<Instant> = None;
     loop {
         let msg = tokio::select! {
             _ = registration.close.notified() => break,
-            msg = timeout(settings.offline_after, inbound.message()) => msg,
+            _ = sleep_until(silence_deadline) => break,
+            _ = check.tick() => {
+                let full = registration.outbound.upgrade().is_some_and(|o| o.capacity() == 0);
+                if !full {
+                    full_since = None;
+                } else if full_since.get_or_insert_with(Instant::now).elapsed() > settings.offline_after {
+                    // Not taking messages: end it like a silent Session.
+                    sessions.mark_not_taking(endpoint_id);
+                    break;
+                }
+                continue;
+            }
+            msg = inbound.message() => msg,
         };
         let msg = match msg {
-            Ok(Ok(Some(msg))) => msg,
-            // Silent too long, stream error, or clean disconnect.
+            Ok(Some(msg)) => msg,
+            // Stream error or clean disconnect.
             _ => break,
         };
+        silence_deadline = Instant::now() + settings.offline_after;
         if last_seen_written.elapsed() >= settings.last_seen_write_interval {
             last_seen_written = Instant::now();
             log_err(ingest::touch_last_seen(&pool, endpoint_id).await);
@@ -271,7 +289,8 @@ async fn run_session(
                     Ok(()) => match update_installs::ack(&pool, outcome.id).await {
                         Ok(ack) => {
                             if let Some(outbound) = sessions.sender(endpoint_id) {
-                                let _ = outbound.send(Ok(ack)).await;
+                                // Never waits: a dropped ack is sent again on the resend.
+                                let _ = outbound.try_send(Ok(ack));
                             }
                         }
                         Err(e) => log_err(Err(e)),
@@ -287,7 +306,7 @@ async fn run_session(
                 match software_installs::record_outcome(&pool, endpoint_id, &outcome).await {
                     Ok(()) => {
                         if let Some(outbound) = sessions.sender(endpoint_id) {
-                            let _ = outbound.send(Ok(software_installs::ack(outcome.id))).await;
+                            let _ = outbound.try_send(Ok(software_installs::ack(outcome.id)));
                         }
                     }
                     Err(e) => log_err(Err(e)),
@@ -1576,5 +1595,225 @@ mod tests {
             let (tx, mut stream) = open_acked(&h, &identity, 7).await;
             expect_nothing_sent(&tx, &mut stream).await;
         }
+    }
+
+    // --- An Agent that stops reading ---
+
+    use valencermm_proto::agent::v1::HelloAck;
+
+    fn quick(offline_after_ms: u64) -> Settings {
+        Settings {
+            offline_after: Duration::from_millis(offline_after_ms),
+            ..Settings::default()
+        }
+    }
+
+    /// Fills the Session's channel with messages too big for the transport to drain into its
+    /// window, until it stays full across a pause.
+    async fn stably_full(h: &Harness, ep: Uuid) {
+        let big = ServerMessage {
+            message: Some(server_message::Message::HelloAck(HelloAck {
+                watched_services: vec!["x".repeat(16_000)],
+                ..Default::default()
+            })),
+        };
+        let outbound = h.sessions.sender(ep).unwrap();
+        loop {
+            while outbound.try_send(Ok(big.clone())).is_ok() {}
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if outbound.try_send(Ok(big.clone())).is_err() {
+                return;
+            }
+        }
+    }
+
+    /// Reads the Agent's stream until the channel has room again.
+    async fn read_until_room(h: &Harness, ep: Uuid, stream: &mut Streaming<ServerMessage>) {
+        while !h.sessions.has_room(ep) {
+            let m = timeout(WAIT, stream.message()).await.unwrap().unwrap();
+            let m = m.unwrap();
+            assert!(!matches!(
+                m.message,
+                Some(server_message::Message::UpdateInstallAck(_))
+            ));
+        }
+    }
+
+    async fn heartbeats(tx: &mpsc::Sender<AgentMessage>, d: Duration) {
+        let end = Instant::now() + d;
+        while Instant::now() < end {
+            tx.send(msg(agent_message::Message::Heartbeat(Heartbeat {})))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// A Running Update Install on a Linux Endpoint's open Session: (Endpoint, install id, ...).
+    async fn stuck_install(
+        h: &Harness,
+    ) -> (
+        Uuid,
+        Uuid,
+        mpsc::Sender<AgentMessage>,
+        Streaming<ServerMessage>,
+        Identity,
+    ) {
+        let (ep, identity) = paired_endpoint(h).await;
+        let (tx, resp) = open(h, identity.clone(), hello(1)).await;
+        let mut stream = resp.unwrap();
+        stream.message().await.unwrap(); // HelloAck
+        let linux = Inventory {
+            os: Some(OsInfo {
+                family: "linux".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        tx.send(msg(agent_message::Message::Inventory(linux)))
+            .await
+            .unwrap();
+        flush(h, &tx).await;
+        let new = NewUpdateInstall {
+            endpoint_id: ep,
+            operator_username: "alice".into(),
+            selection: UpdateSelection::All,
+            reboot: RebootPolicy::Never,
+        };
+        let (id, _) = request(&h.pool, &h.sessions, new).await.unwrap();
+        stream.message().await.unwrap(); // UpdateInstallRequest
+        tx.send(msg(agent_message::Message::UpdateInstallStarted(
+            UpdateInstallStarted { id: id.to_string() },
+        )))
+        .await
+        .unwrap();
+        flush(h, &tx).await;
+        (ep, id, tx, stream, identity)
+    }
+
+    fn finished(id: Uuid) -> AgentMessage {
+        outcome(
+            &id.to_string(),
+            UpdateInstallOutcomeKind::Finished,
+            UpdateResultStatus::Installed,
+        )
+    }
+
+    #[sqlx::test]
+    async fn silent_agent_with_a_full_channel_goes_offline_after_an_outcome(pool: PgPool) {
+        let h = start_with(pool, quick(2000)).await;
+        let (ep, id, tx, _stream, _) = stuck_install(&h).await;
+        stably_full(&h, ep).await;
+        tx.send(finished(id)).await.unwrap();
+        eventually(async || install_status(&h, id).await == UpdateInstallStatus::Succeeded as i16)
+            .await;
+        eventually(async || !h.sessions.is_online(ep)).await;
+    }
+
+    #[sqlx::test]
+    async fn heartbeating_agent_with_a_full_channel_goes_offline(pool: PgPool) {
+        let h = start_with(pool, quick(400)).await;
+        let (ep, tx, _stream) = online(&h).await;
+        stably_full(&h, ep).await;
+        let end = Instant::now() + WAIT;
+        while h.sessions.is_online(ep) {
+            assert!(Instant::now() < end, "still online");
+            heartbeats(&tx, Duration::from_millis(100)).await;
+        }
+    }
+
+    #[sqlx::test]
+    async fn a_brief_full_channel_keeps_the_session_and_restarts_the_timer(pool: PgPool) {
+        let offline_after = 1500;
+        let h = start_with(pool, quick(offline_after)).await;
+        let (ep, tx, mut stream) = online(&h).await;
+        let first = Instant::now();
+        stably_full(&h, ep).await;
+        heartbeats(&tx, Duration::from_millis(100)).await;
+        read_until_room(&h, ep, &mut stream).await;
+        // Room is seen at a check, then the Session keeps going well past the first full period.
+        heartbeats(&tx, Duration::from_millis(offline_after / 2 + 200)).await;
+        while first.elapsed() < Duration::from_millis(3 * offline_after) {
+            heartbeats(&tx, Duration::from_millis(100)).await;
+            assert!(h.sessions.is_online(ep));
+        }
+        stably_full(&h, ep).await;
+        let second = Instant::now();
+        while second.elapsed() < Duration::from_millis(offline_after * 3 / 4) {
+            heartbeats(&tx, Duration::from_millis(100)).await;
+        }
+        assert!(h.sessions.is_online(ep), "timer must have restarted");
+        let end = Instant::now() + WAIT;
+        while h.sessions.is_online(ep) {
+            assert!(Instant::now() < end, "still online");
+            heartbeats(&tx, Duration::from_millis(100)).await;
+        }
+    }
+
+    #[sqlx::test]
+    async fn a_dropped_acknowledgement_is_sent_again_on_the_resend(pool: PgPool) {
+        let h = start_with(pool, quick(5_000)).await;
+        let (ep, id, tx, mut stream, _) = stuck_install(&h).await;
+        stably_full(&h, ep).await;
+        tx.send(finished(id)).await.unwrap();
+        eventually(async || install_status(&h, id).await == UpdateInstallStatus::Succeeded as i16)
+            .await;
+        read_until_room(&h, ep, &mut stream).await;
+        tx.send(finished(id)).await.unwrap();
+        let acked = loop {
+            let m = timeout(WAIT, stream.message())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            if let Some(server_message::Message::UpdateInstallAck(ack)) = m.message {
+                break ack.id;
+            }
+        };
+        assert_eq!(acked, id.to_string());
+        let n: i64 = sqlx::query_scalar("SELECT count(*) FROM update_installs WHERE id = $1")
+            .bind(id)
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(
+            install_status(&h, id).await,
+            UpdateInstallStatus::Succeeded as i16
+        );
+    }
+
+    #[sqlx::test]
+    async fn revoke_with_a_full_channel_ends_the_session_loop(pool: PgPool) {
+        let h = start(pool).await;
+        let (ep, id, tx, mut stream, _) = stuck_install(&h).await;
+        stably_full(&h, ep).await;
+        tx.send(finished(id)).await.unwrap();
+        eventually(async || install_status(&h, id).await == UpdateInstallStatus::Succeeded as i16)
+            .await;
+        let weak = h.sessions.sender(ep).unwrap().downgrade();
+        sqlx::query("UPDATE endpoints SET revoked_at = now() WHERE id = $1")
+            .bind(ep)
+            .execute(&h.pool)
+            .await
+            .unwrap();
+        h.sessions.disconnect(ep);
+        eventually(async || weak.upgrade().is_none()).await;
+        while let Ok(Some(_)) = timeout(WAIT, stream.message()).await.expect("stream ends") {}
+    }
+
+    #[sqlx::test]
+    async fn replacement_with_a_full_channel_ends_the_old_loop(pool: PgPool) {
+        let h = start(pool).await;
+        let (ep, id, tx, _stream, identity) = stuck_install(&h).await;
+        stably_full(&h, ep).await;
+        tx.send(finished(id)).await.unwrap();
+        eventually(async || install_status(&h, id).await == UpdateInstallStatus::Succeeded as i16)
+            .await;
+        let weak = h.sessions.sender(ep).unwrap().downgrade();
+        let (_tx2, resp2) = open(&h, identity, hello(1)).await;
+        let _stream2 = resp2.unwrap();
+        eventually(async || weak.upgrade().is_none()).await;
+        assert!(h.sessions.is_online(ep));
     }
 }

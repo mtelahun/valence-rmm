@@ -24,6 +24,9 @@
 
 ### Fixed
 
+- An Endpoint whose Agent stays connected but stops reading now goes Offline, and its offline
+  Alert does not open and resolve repeatedly: after the Server ends such a connection, the Alert
+  resolves only once the Endpoint has stayed connected for an hour.
 - A Software install cancel that was accepted but never reached the Endpoint, because its
   connection had just dropped, is sent again when its Agent reconnects, while the install is
   still Running.

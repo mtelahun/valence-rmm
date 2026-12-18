@@ -247,12 +247,13 @@ pub async fn check_offline_alerts<'a>(
     let mut digests = Digests::new();
     for c in candidates {
         let online = sessions.is_online(c.id);
+        let settled = sessions.is_settled(c.id, now);
         let threshold = chrono::Duration::minutes(c.threshold_minutes.into());
         let mut tx = pool.begin().await?;
         // (kind, last_seen_at, offline_seconds) of the Notification to send, if any.
         let mut pending = None;
         let notify = match (c.alert_id, c.last_seen_at) {
-            (Some(alert), _) if !c.alerts_enabled || c.revoked || online => {
+            (Some(alert), _) if !c.alerts_enabled || c.revoked || settled => {
                 sqlx::query("UPDATE alerts SET resolved_at = $2 WHERE id = $1")
                     .bind(alert)
                     .bind(now)
@@ -265,7 +266,7 @@ pub async fn check_offline_alerts<'a>(
             }
             // Resolved by hand: stay quiet until the Endpoint is seen Online.
             (None, _) if c.hand_resolved => {
-                if online {
+                if settled {
                     sqlx::query(
                         "UPDATE alerts SET resolved_by_hand = false WHERE endpoint_id = $1 AND kind = 1",
                     )
@@ -2330,5 +2331,119 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count(&pool, "SELECT count(*) FROM webhook_outbox").await, 0);
+    }
+
+    fn minutes(n: i64) -> chrono::Duration {
+        chrono::Duration::minutes(n)
+    }
+
+    #[sqlx::test]
+    async fn a_stuck_agent_cannot_flap_the_offline_alert(pool: PgPool) {
+        let (env, _, _) = alert_env(&pool).await;
+        let now = Utc::now();
+        let started = now - chrono::Duration::hours(2);
+        let sessions = Sessions::default();
+        let ep = seen_endpoint(&pool, env, now, 60).await;
+        let check = |at: DateTime<Utc>| {
+            let (pool, sessions) = (&pool, &sessions);
+            async move {
+                check_offline_alerts(pool, sessions, started, at, None)
+                    .await
+                    .unwrap()
+            }
+        };
+        let alerts = || count(&pool, "SELECT count(*) FROM alerts WHERE kind = 1");
+        let notes = || count(&pool, "SELECT count(*) FROM notifications");
+        let (tx, _rx) = tokio::sync::mpsc::channel(2);
+
+        sessions.mark_not_taking(ep);
+        check(now).await;
+        assert_eq!((alerts().await, notes().await), (1, 2));
+
+        let reg = sessions.register(ep, tx.clone(), 2);
+        check(Utc::now() + minutes(3)).await;
+        assert_eq!((alerts().await, notes().await), (1, 2), "held open");
+        assert_eq!(
+            count(
+                &pool,
+                "SELECT count(*) FROM alerts WHERE resolved_at IS NULL"
+            )
+            .await,
+            1
+        );
+
+        sessions.remove(ep, reg.id);
+        check(now + minutes(30)).await;
+        assert_eq!((alerts().await, notes().await), (1, 2), "no second Alert");
+
+        sessions.register(ep, tx, 2);
+        check(Utc::now() + minutes(61)).await;
+        assert_eq!((alerts().await, notes().await), (1, 4));
+        assert_eq!(
+            count(
+                &pool,
+                "SELECT count(*) FROM alerts WHERE resolved_at IS NULL"
+            )
+            .await,
+            0
+        );
+    }
+
+    #[sqlx::test]
+    async fn an_ordinary_reconnect_resolves_the_alert_at_the_first_check(pool: PgPool) {
+        let (env, _, _) = alert_env(&pool).await;
+        let now = Utc::now();
+        let started = now - chrono::Duration::hours(2);
+        let sessions = Sessions::default();
+        let ep = seen_endpoint(&pool, env, now, 60).await;
+        check_offline_alerts(&pool, &sessions, started, now, None)
+            .await
+            .unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::channel(2);
+        sessions.register(ep, tx, 2);
+        check_offline_alerts(&pool, &sessions, started, Utc::now(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            count(
+                &pool,
+                "SELECT count(*) FROM alerts WHERE resolved_at IS NULL"
+            )
+            .await,
+            0
+        );
+    }
+
+    #[sqlx::test]
+    async fn a_hand_resolved_alert_waits_for_the_hour_after_a_stuck_end(pool: PgPool) {
+        let (env, _, _) = alert_env(&pool).await;
+        let now = Utc::now();
+        let started = now - chrono::Duration::hours(2);
+        let sessions = Sessions::default();
+        let ep = seen_endpoint(&pool, env, now, 60).await;
+        check_offline_alerts(&pool, &sessions, started, now, None)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE alerts SET resolved_at = now(), resolved_by_hand = true")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sessions.mark_not_taking(ep);
+        let (tx, _rx) = tokio::sync::mpsc::channel(2);
+        sessions.register(ep, tx, 2);
+        check_offline_alerts(&pool, &sessions, started, Utc::now() + minutes(3), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            count(&pool, "SELECT count(*) FROM alerts WHERE resolved_by_hand").await,
+            1
+        );
+        check_offline_alerts(&pool, &sessions, started, Utc::now() + minutes(61), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            count(&pool, "SELECT count(*) FROM alerts WHERE resolved_by_hand").await,
+            0
+        );
     }
 }
