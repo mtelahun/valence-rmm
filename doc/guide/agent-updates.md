@@ -22,6 +22,8 @@ valencermm agent update 0.4.2 --environment "Home"
 valencermm agent updates     # history, newest first
 ```
 
+If you lose access to the Environment during an Environment update, sending stops: the Endpoints not yet sent are listed as skipped with the reason "access to the Environment was lost" (in the CLI's `skipped` table, and as `skipped` in JSON), and the updates already sent are kept.
+
 ## What happens
 
 1. The Agent downloads the binary for its platform from the Server, over its own mutual-TLS connection.
