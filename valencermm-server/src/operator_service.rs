@@ -40,6 +40,8 @@ use crate::webhooks::{self, Format};
 pub const DEFAULT_PAIRING_TOKEN_TTL: chrono::Duration = chrono::Duration::days(7);
 const DEFAULT_PAGE_SIZE: u32 = 100;
 const MAX_PAGE_SIZE: u32 = 1000;
+/// Why a batch stopped sending; also the label the web UI shows.
+const ACCESS_LOST: &str = "access to the Environment was lost";
 /// Limits from Grilling: Command execution limits.
 const MAX_SCRIPT_BYTES: usize = 64 * 1024;
 const DEFAULT_COMMAND_TIMEOUT_SECS: u32 = 300;
@@ -1922,6 +1924,7 @@ impl OperatorService for OperatorApi {
             batch_id: batch_id.to_string(),
             ..Default::default()
         };
+        let mut access_lost = false;
         for (endpoint_id, hostname, revoked) in endpoints {
             let skip = |reason: &str| SkippedBatchEndpoint {
                 endpoint_id: endpoint_id.to_string(),
@@ -1930,6 +1933,12 @@ impl OperatorService for OperatorApi {
             };
             if revoked {
                 resp.skipped.push(skip("the Endpoint is Revoked"));
+                continue;
+            }
+            // Once lost, no more checks and no more sends.
+            if access_lost || !self.has_access_now(operator.id, environment_id).await? {
+                access_lost = true;
+                resp.skipped.push(skip(ACCESS_LOST));
                 continue;
             }
             let cmd = NewCommand {
@@ -2321,8 +2330,8 @@ impl OperatorService for OperatorApi {
             software_installs::checked_ids(ids.clone())
                 .map_err(|e| Status::invalid_argument(e.to_string()))?;
         }
-        let endpoints: Vec<Uuid> = sqlx::query_scalar(
-            "SELECT id FROM endpoints WHERE environment_id = $1 ORDER BY hostname, id",
+        let endpoints: Vec<(Uuid, Uuid)> = sqlx::query_as(
+            "SELECT id, environment_id FROM endpoints WHERE environment_id = $1 ORDER BY hostname, id",
         )
         .bind(environment_id)
         .fetch_all(&self.pool)
@@ -2333,11 +2342,12 @@ impl OperatorService for OperatorApi {
         } else {
             SoftwareInstallAction::Install
         };
-        let installs = self
+        let (installs, access_lost_endpoint_ids) = self
             .install_on_each(&operator, endpoints, &ids, req.all, action)
             .await?;
         Ok(Response::new(InstallSoftwareOnEnvironmentResponse {
             installs,
+            access_lost_endpoint_ids,
         }))
     }
 
@@ -2369,8 +2379,8 @@ impl OperatorService for OperatorApi {
             }
         };
         // Listed Endpoints are taken as they are; otherwise those that have the Software update.
-        let endpoints: Vec<Uuid> = sqlx::query_scalar(&format!(
-            "SELECT e.id FROM endpoints e
+        let endpoints: Vec<(Uuid, Uuid)> = sqlx::query_as(&format!(
+            "SELECT e.id, e.environment_id FROM endpoints e
              WHERE ($1 OR {})
                AND ($3::uuid IS NULL OR e.environment_id = $3)
                AND CASE WHEN $4::uuid[] IS NULL
@@ -2388,7 +2398,7 @@ impl OperatorService for OperatorApi {
         .fetch_all(&self.pool)
         .await
         .map_err(internal)?;
-        let installs = self
+        let (installs, access_lost_endpoint_ids) = self
             .install_on_each(
                 &operator,
                 endpoints,
@@ -2398,8 +2408,11 @@ impl OperatorService for OperatorApi {
             )
             .await?;
         // Out of reach, unknown or deleted meanwhile: the same answer, and only the id.
-        let mut answered: HashSet<String> =
-            installs.iter().map(|i| i.endpoint_id.clone()).collect();
+        let mut answered: HashSet<String> = installs
+            .iter()
+            .map(|i| i.endpoint_id.clone())
+            .chain(access_lost_endpoint_ids.iter().cloned())
+            .collect();
         let refused_endpoint_ids = listed
             .unwrap_or_default()
             .iter()
@@ -2409,6 +2422,7 @@ impl OperatorService for OperatorApi {
         Ok(Response::new(UpgradeSoftwareResponse {
             installs,
             refused_endpoint_ids,
+            access_lost_endpoint_ids,
         }))
     }
 
@@ -4196,6 +4210,26 @@ impl OperatorApi {
         }
     }
 
+    /// Whether the Operator may still act in the Environment, read now rather than from the
+    /// request-start copy: still present, not Disabled, and an Admin or a member. One statement.
+    async fn has_access_now(
+        &self,
+        operator_id: Uuid,
+        environment_id: Uuid,
+    ) -> Result<bool, Status> {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM operators o
+                            WHERE o.id = $1 AND o.disabled_at IS NULL
+                              AND (o.is_admin OR EXISTS (SELECT 1 FROM environment_members m
+                                   WHERE m.environment_id = $2 AND m.operator_id = o.id)))",
+        )
+        .bind(operator_id)
+        .bind(environment_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(internal)
+    }
+
     /// Access to an Endpoint is access to its Environment. A deleted Endpoint (whose Commands
     /// remain) has none, so only Admins pass.
     async fn require_endpoint(&self, operator: &Operator, id: Uuid) -> Result<(), Status> {
@@ -4383,18 +4417,25 @@ impl OperatorApi {
             .ok_or_else(|| Status::not_found("no such Software install"))
     }
 
-    /// One Software install per Endpoint, in order; the caller has checked access and the ids. An
-    /// Endpoint deleted while the loop runs gets no record.
+    /// One Software install per (Endpoint, Environment), in order; the caller has checked the ids
+    /// and access at the start. Access is read again before each Endpoint; from the first loss on,
+    /// nothing is sent and the rest are returned as the second value. An Endpoint deleted while
+    /// the loop runs gets no record.
     async fn install_on_each(
         &self,
         operator: &Operator,
-        endpoints: Vec<Uuid>,
+        endpoints: Vec<(Uuid, Uuid)>,
         ids: &[String],
         all: bool,
         action: SoftwareInstallAction,
-    ) -> Result<Vec<SoftwareInstallRecord>, Status> {
+    ) -> Result<(Vec<SoftwareInstallRecord>, Vec<String>), Status> {
         let mut installs = Vec::new();
-        for endpoint_id in endpoints {
+        let mut endpoints = endpoints.into_iter();
+        while let Some((endpoint_id, environment_id)) = endpoints.next() {
+            if !self.has_access_now(operator.id, environment_id).await? {
+                let lost = std::iter::once(endpoint_id).chain(endpoints.map(|(e, _)| e));
+                return Ok((installs, lost.map(|e| e.to_string()).collect()));
+            }
             let new = NewSoftwareInstall {
                 endpoint_id,
                 operator_username: operator.username.clone(),
@@ -4413,7 +4454,7 @@ impl OperatorApi {
                 Err(software_installs::RequestError::Db(e)) => return Err(internal(e)),
             }
         }
-        Ok(installs)
+        Ok((installs, Vec::new()))
     }
 
     async fn update_install(&self, id: Uuid) -> Result<UpdateInstallRecord, Status> {
@@ -6717,6 +6758,154 @@ mod tests {
         .unwrap();
         assert_eq!(refused_rows, 0);
         assert!(far_rx.try_recv().is_err());
+    }
+
+    /// After the first insert into `table`, runs `statement` (which takes access away), so access
+    /// is lost exactly once the first Endpoint has been sent.
+    async fn lose_access_after_first_insert(pool: &PgPool, table: &str, statement: &str) {
+        sqlx::raw_sql(&format!(
+            "CREATE FUNCTION lose_access() RETURNS trigger LANGUAGE plpgsql AS
+             $$ BEGIN {statement}; RETURN NULL; END $$;
+             CREATE TRIGGER lose_access AFTER INSERT ON {table}
+             FOR EACH ROW EXECUTE FUNCTION lose_access();"
+        ))
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    const LOSE_BOB: &str = "DELETE FROM environment_members WHERE operator_id =
+        (SELECT id FROM operators WHERE username = 'bob')";
+
+    async fn audit_targets(pool: &PgPool) -> Vec<Uuid> {
+        sqlx::query_scalar("SELECT target_id FROM audit_log WHERE action IN ('install_software', 'run_command') ORDER BY id")
+            .fetch_all(pool)
+            .await
+            .unwrap()
+    }
+
+    #[sqlx::test]
+    async fn upgrade_run_stops_sending_once_access_is_lost(pool: PgPool) {
+        let (mut client, pool, sessions) = start_with_sessions(pool).await;
+        let admin = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let (eps, _far, bob) = upgrade_setup(&mut client, &pool, &admin, &["a", "b", "c"]).await;
+        for ep in &eps {
+            windows_with_software_updates(&pool, *ep, &["Git.Git"]).await;
+        }
+        let mut live: Vec<_> = eps.iter().map(|e| online(&sessions, *e)).collect();
+        lose_access_after_first_insert(&pool, "software_installs", LOSE_BOB).await;
+
+        let env = env_of(&pool, eps[0]).await.to_string();
+        let req = upgrade(upgrade_software_request::Selection::EnvironmentId(env));
+        let r = client
+            .upgrade_software(authed(req, &bob))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(r.installs.len(), 1);
+        assert_eq!(r.installs[0].endpoint_id, eps[0].to_string());
+        assert_eq!(
+            r.access_lost_endpoint_ids,
+            [eps[1].to_string(), eps[2].to_string()]
+        );
+        assert!(r.refused_endpoint_ids.is_empty());
+        assert!(live[0].0.try_recv().is_ok());
+        assert!(live[1].0.try_recv().is_err() && live[2].0.try_recv().is_err());
+        assert_eq!(software_install_count(&pool).await, 1);
+        assert_eq!(audit_targets(&pool).await, [eps[0]]);
+    }
+
+    #[sqlx::test]
+    async fn install_on_environment_stops_sending_once_access_is_lost(pool: PgPool) {
+        let (mut client, pool, sessions) = start_with_sessions(pool).await;
+        let admin = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let (eps, _far, bob) = upgrade_setup(&mut client, &pool, &admin, &["a", "b", "c"]).await;
+        for ep in &eps {
+            windows_with_software_updates(&pool, *ep, &[]).await;
+        }
+        let mut live: Vec<_> = eps.iter().map(|e| online(&sessions, *e)).collect();
+        lose_access_after_first_insert(&pool, "software_installs", LOSE_BOB).await;
+
+        let env = env_of(&pool, eps[0]).await;
+        let r = client
+            .install_software_on_environment(authed(install_on_env(env, &["Git.Git"], false), &bob))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(r.installs.len(), 1);
+        assert_eq!(
+            r.access_lost_endpoint_ids,
+            [eps[1].to_string(), eps[2].to_string()]
+        );
+        assert!(live[0].0.try_recv().is_ok());
+        assert!(live[1].0.try_recv().is_err() && live[2].0.try_recv().is_err());
+        assert_eq!(software_install_count(&pool).await, 1);
+        assert_eq!(audit_targets(&pool).await, [eps[0]]);
+    }
+
+    /// A batch of three online Endpoints where `statement` runs after the first Command is stored.
+    async fn command_batch_losing_access(
+        pool: PgPool,
+        caller: &str,
+        statement: &str,
+    ) -> (RunCommandBatchResponse, Vec<Uuid>, PgPool) {
+        let (mut client, pool, sessions) = start_with_sessions(pool).await;
+        let admin = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let (eps, _far, bob) = upgrade_setup(&mut client, &pool, &admin, &["a", "b", "c"]).await;
+        let _live: Vec<_> = eps.iter().map(|e| online(&sessions, *e)).collect();
+        lose_access_after_first_insert(&pool, "commands", statement).await;
+        let token = if caller == "bob" { bob } else { admin };
+        let env = env_of(&pool, eps[0]).await;
+        let r = client
+            .run_command_batch(authed(batch_req(env, vec![], "true"), &token))
+            .await
+            .unwrap()
+            .into_inner();
+        (r, eps, pool)
+    }
+
+    async fn assert_stopped_after_first(r: &RunCommandBatchResponse, eps: &[Uuid], pool: &PgPool) {
+        assert_eq!(r.commands.len(), 1);
+        assert_eq!(r.commands[0].endpoint_id, eps[0].to_string());
+        let skipped: Vec<_> = r
+            .skipped
+            .iter()
+            .map(|s| (s.endpoint_id.clone(), s.reason.as_str()))
+            .collect();
+        let lost = "access to the Environment was lost";
+        assert_eq!(
+            skipped,
+            [(eps[1].to_string(), lost), (eps[2].to_string(), lost)]
+        );
+        assert_eq!(command_count(pool).await, 1);
+        assert_eq!(audit_targets(pool).await, [eps[0]]);
+    }
+
+    #[sqlx::test]
+    async fn command_batch_stops_sending_once_membership_is_lost(pool: PgPool) {
+        let (r, eps, pool) = command_batch_losing_access(pool, "bob", LOSE_BOB).await;
+        assert_stopped_after_first(&r, &eps, &pool).await;
+    }
+
+    #[sqlx::test]
+    async fn command_batch_stops_when_an_admin_is_demoted(pool: PgPool) {
+        let stmt = "UPDATE operators SET is_admin = false WHERE username = 'admin'";
+        let (r, eps, pool) = command_batch_losing_access(pool, "admin", stmt).await;
+        assert_stopped_after_first(&r, &eps, &pool).await;
+    }
+
+    #[sqlx::test]
+    async fn command_batch_stops_when_the_operator_is_disabled(pool: PgPool) {
+        let stmt = "UPDATE operators SET disabled_at = now() WHERE username = 'bob'";
+        let (r, eps, pool) = command_batch_losing_access(pool, "bob", stmt).await;
+        assert_stopped_after_first(&r, &eps, &pool).await;
+    }
+
+    #[sqlx::test]
+    async fn command_batch_stops_when_the_operator_is_deleted(pool: PgPool) {
+        let stmt = "DELETE FROM operators WHERE username = 'bob'";
+        let (r, eps, pool) = command_batch_losing_access(pool, "bob", stmt).await;
+        assert_stopped_after_first(&r, &eps, &pool).await;
     }
 
     #[sqlx::test]
