@@ -9,7 +9,7 @@ A Command runs with the Agent's own rights: **root** on Linux and macOS, **SYSTE
 - **Interpreters:** `sh`, `bash`, `powershell` (Windows PowerShell on Windows, `pwsh` elsewhere) and `cmd` (Windows only). The default is `powershell` on Windows and `sh` elsewhere.
 - **Timeout:** 300 seconds unless you set one, at most 3600. At the timeout the Agent kills the script and everything it started.
 - **Output:** stdout and stderr are kept, up to 1 MiB each; beyond that the result is marked truncated.
-- **Offline Endpoints:** a Command is never queued. Run it when the Endpoint is Online.
+- **Offline Endpoints:** a Command is never queued. Run it when the Endpoint is Online. Offline also covers an Endpoint that is connected but is not taking messages.
 - **Background processes:** a script can start a process that keeps running, but the Agent reports the result about 5 seconds after the script ends. If that process still holds the script's output open, the result is marked truncated.
 - **Lost results:** if no result arrives within 5 minutes after the Command's timeout (for example, the Endpoint restarted mid-run), the Command shows *outcome unknown*. A result that arrives later still completes it.
 
@@ -30,7 +30,7 @@ valencermm command show <id>
 
 ## Run on a whole Environment
 
-The Command goes to every Online Endpoint of the Environment, or the ones you pick. Offline and Revoked Endpoints are skipped and listed with the reason.
+The Command goes to every Online Endpoint of the Environment, or the ones you pick. Offline and Revoked Endpoints are skipped and listed with the reason. An Endpoint that is connected but is not taking messages is skipped as Offline, and the rest still get the Command.
 
 **Web UI:** the Environment's **Overview** tab, **Run on Environment**: pick the Endpoints, the interpreter, timeout and script, confirm, and the batch view shows each Endpoint's result. The batch view is available only right after the run; each Command stays in its Endpoint's **Command history**.
 
