@@ -1,9 +1,31 @@
 # Changelog
 
-## Unreleased
+## 0.4.5 - 2026-12-18
+
+### Upgrading
+
+- Upgrade the Server before the CLI. An older CLI's `env policy set` turns the new Software
+  updates setting off.
+- Uninstalls need Agents at this version: the Server refuses an uninstall to an older Agent.
 
 ### Added
 
+- Per-Endpoint CPU, memory and disk Alert thresholds, which override the Environment's: the
+  Endpoint's Alerts tab, or `valencermm endpoint alerts <endpoint> [--cpu N] [--clear cpu]`.
+- Install and upgrade winget applications from the Endpoint's Software tab, and on every
+  Endpoint of an Environment: the Environment overview, or
+  `valencermm software install --environment <env>`.
+- Uninstall winget applications on one Endpoint or an Environment: the Software tab and the
+  Environment overview, or `valencermm software uninstall [<endpoint> | --environment <env>]`.
+- Cancel a running Software install: the application already running finishes and the rest end
+  Cancelled (`valencermm software cancel <endpoint> <install-id>`, or the web UI).
+- Search Software updates across Endpoints: a Software updates view on the Software page, or
+  `valencermm software search <text> --updates [--by-application]`.
+- Hold a winget application by its id: `valencermm updates hold add --winget-id <id>`. Installs
+  and upgrades skip it and show it as held.
+- Install Software updates automatically in the Update window: `--software-updates on` on
+  `env policy set`, or the policy form (off by default). On Windows Endpoints they run before
+  the Update Install, and one still running when the window closes is cancelled.
 - Software updates count toward Compliance: `--software-behind-days <S|off>` on `env policy set` (and a field in the policy form) makes an Endpoint Behind when a non-held Software update has been pending more than S days. A new application removed Alert, with two Notifications, opens when an automatic Software install leaves an application removed.
 - Installs the Agent has no record of end as Lost: the Agent reports its installs on each
   connection (protocol 7), and the Server ends the unlisted Running Software installs and
@@ -35,6 +57,17 @@
   Offline.
 - A Software install cancel that reaches the Agent before the install has started is no longer
   dropped: it is applied as the install starts, so no application runs.
+- Commands, process lists and update checks no longer wait for an Agent that has stopped
+  reading: that Endpoint counts as Offline, and a batch sends to the others.
+- An Update policy opens at most one run per Endpoint per local date, even when the Endpoint's
+  reported timezone changes. A start time changed on a day that already had a run applies from
+  the next day.
+- The Agent no longer starts an Update Install when it cannot read its install record. A damaged
+  record is set aside once nothing can still be running, and the old install ends as Lost.
+- A long run of installs, upgrades, uninstalls, Commands or Agent updates across many Endpoints
+  stops when the Operator loses access during it. The Endpoints not sent are listed in the result.
+- The Install and Upgrade flows keep keyboard focus at the confirm step and on the results, and
+  announce how many Endpoints were sent or skipped to screen readers.
 
 ## 0.4.2 - 2026-12-11
 

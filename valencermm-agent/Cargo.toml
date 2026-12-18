@@ -1,6 +1,6 @@
 [package]
 name = "valencermm-agent"
-version = "0.4.2"
+version = "0.4.5"
 edition = "2021"
 repository = "https://github.com/mtelahun/valence-rmm"
 authors = ["Michael Telahun Makonnen"]
