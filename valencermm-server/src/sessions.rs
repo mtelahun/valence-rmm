@@ -1,11 +1,12 @@
 //! Live Agent Sessions. Online status lives here, in memory: an Endpoint is Online while it has
 //! a registered Session. A newer Session for the same Endpoint replaces and closes the old one.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use tokio::sync::{mpsc, oneshot, Notify};
 use tonic::Status;
 use uuid::Uuid;
@@ -19,11 +20,16 @@ pub type Outbound = mpsc::Sender<Result<ServerMessage, Status>>;
 type ProcessListReply = oneshot::Sender<Vec<ProcessInfo>>;
 type CheckUpdatesReply = oneshot::Sender<bool>;
 
+/// After a Session was ended for not taking messages, its Endpoint's offline Alert resolves (or
+/// re-arms) only once a later Session has lasted this long, so a stuck Agent cannot flap it.
+pub const STUCK_HOLD: chrono::Duration = chrono::Duration::hours(1);
+
 /// Session timing, sent to Agents in HelloAck where relevant.
 #[derive(Clone, Copy, Debug)]
 pub struct Settings {
     pub heartbeat_interval: Duration,
-    /// A Session with no message for this long is closed and its Endpoint goes Offline.
+    /// A Session with no message for this long, or whose channel has been full for this long, is
+    /// closed and its Endpoint goes Offline.
     pub offline_after: Duration,
     pub sample_interval: Duration,
     pub inventory_interval: Duration,
@@ -53,11 +59,14 @@ struct Handle {
     token: Uuid,
     outbound: Outbound,
     close: Arc<Notify>,
+    started: DateTime<Utc>,
 }
 
 #[derive(Default)]
 pub struct Sessions {
     live: Mutex<HashMap<Uuid, Handle>>,
+    /// Endpoints whose last Session the Server ended because it stopped taking messages.
+    not_taking: Mutex<HashSet<Uuid>>,
     next_id: AtomicU64,
     /// Process-list requests awaiting the Agent's reply, keyed by (Endpoint, request id).
     pending_process_lists: Mutex<HashMap<(Uuid, String), ProcessListReply>>,
@@ -90,6 +99,8 @@ pub struct Registration {
     pub id: u64,
     pub token: Uuid,
     pub close: Arc<Notify>,
+    /// Non-owning, so the registry stays the only strong holder of the channel.
+    pub outbound: mpsc::WeakSender<Result<ServerMessage, Status>>,
 }
 
 impl Sessions {
@@ -102,6 +113,7 @@ impl Sessions {
     ) -> Registration {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let close = Arc::new(Notify::new());
+        let weak = outbound.downgrade();
         let mut live = self.live.lock().unwrap();
         let token = Uuid::now_v7();
         let old = live.insert(
@@ -112,6 +124,7 @@ impl Sessions {
                 token,
                 outbound,
                 close: close.clone(),
+                started: Utc::now(),
             },
         );
         drop(live);
@@ -119,7 +132,12 @@ impl Sessions {
             // notify_one stores a permit, so the old Session sees it even if not yet waiting.
             old.close.notify_one();
         }
-        Registration { id, token, close }
+        Registration {
+            id,
+            token,
+            close,
+            outbound: weak,
+        }
     }
 
     /// The live Session's Agent protocol version, if the Endpoint is Online.
@@ -252,8 +270,32 @@ impl Sessions {
             .is_some_and(|o| !o.is_closed() && o.capacity() > 0)
     }
 
+    /// Records that the Server ended the Endpoint's Session because it stopped taking messages.
+    pub fn mark_not_taking(&self, endpoint_id: Uuid) {
+        self.not_taking.lock().unwrap().insert(endpoint_id);
+    }
+
+    /// Whether the Endpoint is Online and past any not-taking-messages hold: unmarked, or its
+    /// live Session started `STUCK_HOLD` before `now` (which also clears the mark).
+    pub fn is_settled(&self, endpoint_id: Uuid, now: DateTime<Utc>) -> bool {
+        let live = self.live.lock().unwrap();
+        let Some(h) = live.get(&endpoint_id) else {
+            return false;
+        };
+        let mut marked = self.not_taking.lock().unwrap();
+        if !marked.contains(&endpoint_id) {
+            return true;
+        }
+        let settled = now - h.started >= STUCK_HOLD;
+        if settled {
+            marked.remove(&endpoint_id);
+        }
+        settled
+    }
+
     /// Closes the Endpoint's Session, e.g. when it is Revoked or deleted.
     pub fn disconnect(&self, endpoint_id: Uuid) {
+        self.not_taking.lock().unwrap().remove(&endpoint_id);
         if let Some(old) = self.live.lock().unwrap().remove(&endpoint_id) {
             old.close.notify_one();
         }
@@ -365,5 +407,27 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), reg.close.notified())
             .await
             .expect("Session should be closed");
+    }
+
+    #[tokio::test]
+    async fn the_not_taking_mark_is_held_once_cleared_by_disconnect_and_waits_an_hour() {
+        let sessions = Sessions::default();
+        let ep = Uuid::now_v7();
+        let (tx, _rx) = mpsc::channel(2);
+        let _reg = sessions.register(ep, tx, 2);
+        let now = Utc::now();
+        assert!(sessions.is_settled(ep, now), "unmarked");
+        for _ in 0..3 {
+            sessions.mark_not_taking(ep);
+        }
+        assert_eq!(sessions.not_taking.lock().unwrap().len(), 1);
+        assert!(!sessions.is_settled(ep, now));
+        assert!(!sessions.is_settled(ep, now + STUCK_HOLD - chrono::Duration::minutes(2)));
+        assert!(sessions.is_settled(ep, now + STUCK_HOLD + chrono::Duration::minutes(1)));
+        assert!(sessions.not_taking.lock().unwrap().is_empty(), "cleared");
+        sessions.mark_not_taking(ep);
+        sessions.disconnect(ep);
+        assert!(sessions.not_taking.lock().unwrap().is_empty());
+        assert!(!sessions.is_settled(ep, now), "offline");
     }
 }

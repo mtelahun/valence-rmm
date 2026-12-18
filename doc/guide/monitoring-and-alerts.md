@@ -28,7 +28,7 @@ Changes apply when the Agent next reconnects. The Endpoint's **Overview** shows 
 
 | Kind | Opens when | Resolves when | Severity |
 |---|---|---|---|
-| offline | the Endpoint has been Offline longer than its threshold (default 15 minutes) | it is Online again | warning |
+| offline | the Endpoint has been Offline longer than its threshold (default 15 minutes) | it is Online again (after the Server ended its connection because it stopped taking messages, only once it has stayed connected for an hour) | warning |
 | behind | the Endpoint is Behind on Updates ([Compliance](patching.md#compliance)), including a Software update pending longer than `--software-behind-days` | it is Compliant again | warning |
 | not back after reboot | an Update Install rebooted it and it did not return within 30 minutes | it returns or is Online again | error |
 | high CPU, high memory | the 15-minute average is at or over the threshold (default 90%, needs at least 10 Samples) | it is 5 points under | warning |
@@ -56,7 +56,7 @@ valencermm endpoint alerts web-01 --clear cpu --clear offline
 
 **Web UI:** the bell in the top bar shows the count of unhandled Alerts and opens **Alerts Overview**. Filter by Environment, kind and severity, and tick **Include snoozed** or **Include resolved** to see those too. Select an Alert to:
 
-- **Resolve** it by hand. An offline Alert resolved this way does not reopen until the Endpoint has been seen Online, and a behind Alert until the Endpoint has stopped being Behind.
+- **Resolve** it by hand. An offline Alert resolved this way does not reopen until the Endpoint has been seen Online (after the Server ended its connection because it stopped taking messages, until it has stayed connected for an hour), and a behind Alert until the Endpoint has stopped being Behind.
 - **Snooze 12 hours**: it leaves the unhandled count but stays open.
 - **Add action**: a one-line note (up to 200 characters) on what you did. The latest shows as **Last action**.
 
