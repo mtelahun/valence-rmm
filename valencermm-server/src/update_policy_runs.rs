@@ -17,7 +17,7 @@ use valencermm_proto::operator::v1::{
 use crate::sessions::Sessions;
 use crate::software_installs::{self, CancelError, NewSoftwareInstall, CANCEL_PROTOCOL_VERSION};
 use crate::update_installs::{self, NewUpdateInstall, RequestError};
-use crate::update_window::{next_window, window_containing};
+use crate::update_window::{next_window_unless, window_containing};
 
 const PENDING: i16 = 1;
 const STARTED: i16 = 2;
@@ -424,16 +424,16 @@ pub async fn status(
     policy: &UpdatePolicy,
     now: DateTime<Utc>,
 ) -> sqlx::Result<UpdatePolicyStatus> {
-    let inventories: Vec<(Option<Vec<u8>>,)> = sqlx::query_as(
-        "SELECT (SELECT inventory FROM inventories WHERE endpoint_id = e.id
+    let inventories: Vec<(Uuid, Option<Vec<u8>>)> = sqlx::query_as(
+        "SELECT e.id, (SELECT inventory FROM inventories WHERE endpoint_id = e.id
                  ORDER BY received_at DESC, id DESC LIMIT 1)
          FROM endpoints e WHERE e.environment_id = $1 AND e.revoked_at IS NULL",
     )
     .bind(environment)
     .fetch_all(pool)
     .await?;
-    let mut zones: Vec<Option<String>> = Vec::new();
-    for (inventory,) in inventories {
+    let mut zones: Vec<(Uuid, Option<String>)> = Vec::new();
+    for (id, inventory) in inventories {
         let inventory = inventory.and_then(|b| Inventory::decode(b.as_slice()).ok());
         if inventory
             .as_ref()
@@ -443,19 +443,33 @@ pub async fn status(
             continue;
         }
         // An unparseable Inventory timezone falls back to the policy's, as the scheduler does.
-        zones.push(
+        zones.push((
+            id,
             inventory
                 .map(|i| i.timezone)
                 .filter(|t| t.parse::<Tz>().is_ok()),
-        );
+        ));
     }
     if zones.is_empty() {
-        zones.push(None);
+        zones.push((Uuid::nil(), None));
     }
+    // Two days back covers every zone's "today"; later windows can only clash with those runs.
+    let run_dates: Vec<(Uuid, NaiveDate)> = sqlx::query_as(
+        "SELECT r.endpoint_id, r.run_date FROM update_policy_runs r
+         JOIN endpoints e ON e.id = r.endpoint_id
+         WHERE e.environment_id = $1 AND r.run_date >= $2",
+    )
+    .bind(environment)
+    .bind(now.date_naive() - Duration::days(2))
+    .fetch_all(pool)
+    .await?;
     let next = zones
         .iter()
-        .filter_map(|tz| {
-            let w = next_window(policy, tz.as_deref(), now)?;
+        .filter_map(|(id, tz)| {
+            // One run per Endpoint per local date: a date with a run never opens another.
+            let w = next_window_unless(policy, tz.as_deref(), now, |d| {
+                run_dates.contains(&(*id, d))
+            })?;
             let zone: Tz = tz.as_deref().unwrap_or(&policy.timezone).parse().ok()?;
             Some((w.start, w.start.with_timezone(&zone).date_naive()))
         })
