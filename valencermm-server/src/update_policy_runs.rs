@@ -108,8 +108,8 @@ pub async fn run_policies(
         changed += sqlx::query(
             "INSERT INTO update_policy_runs
                  (endpoint_id, window_start, window_end, state, selection, reboot,
-                  rollup_local_date, rollup_start_time, software_updates)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT DO NOTHING",
+                  rollup_local_date, rollup_start_time, software_updates, run_date)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $7) ON CONFLICT DO NOTHING",
         )
         .bind(id)
         .bind(w.start)
@@ -1822,5 +1822,353 @@ mod tests {
         );
         assert_eq!(sw(&pool, stuck).await[0].4.as_deref(), Some("policy"));
         assert_eq!(audits_of(&pool, stuck, "cancel_software_install").await, 1);
+    }
+
+    /// Replaces what the Endpoint reports as its timezone (keeping the OS family).
+    async fn report_tz(pool: &PgPool, ep: Uuid, family: &str, tz: &str) {
+        let inv = Inventory {
+            timezone: tz.into(),
+            os: Some(valencermm_proto::common::v1::OsInfo {
+                family: family.into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        sqlx::query(
+            "INSERT INTO inventories (endpoint_id, collected_at, received_at, inventory)
+             VALUES ($1, clock_timestamp(), clock_timestamp(), $2)",
+        )
+        .bind(ep)
+        .bind(inv.encode_to_vec())
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn every_day(pool: &PgPool, env: Uuid, start: &str, hours: i16) {
+        sqlx::query(
+            "UPDATE update_policies SET days = '{1,2,3,4,5,6,7}', start_time = $2::time,
+                                       length_hours = $3 WHERE environment_id = $1",
+        )
+        .bind(env)
+        .bind(start)
+        .bind(hours)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn window_starts(pool: &PgPool, ep: Uuid) -> Vec<DateTime<Utc>> {
+        sqlx::query_scalar(
+            "SELECT window_start FROM update_policy_runs WHERE endpoint_id = $1
+             ORDER BY window_start",
+        )
+        .bind(ep)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    /// Ends every running Software install and Update Install of the Endpoint.
+    async fn finish_all(pool: &PgPool, ep: Uuid) {
+        for (id, _, _, _, _) in sw(pool, ep).await {
+            software_installs::record_outcome(
+                pool,
+                ep,
+                &SoftwareInstallOutcome {
+                    id: id.to_string(),
+                    results: vec![SoftwareInstallResult {
+                        winget_id: "A.A".into(),
+                        kind: SoftwareInstallResultKind::Upgraded as i32,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        }
+        for (id, _, _) in installs(pool, ep).await {
+            let outcome = UpdateInstallOutcome {
+                id: id.to_string(),
+                kind: UpdateInstallOutcomeKind::Finished as i32,
+                ..Default::default()
+            };
+            update_installs::record_outcome(pool, ep, &outcome)
+                .await
+                .unwrap();
+        }
+    }
+
+    /// An Agent that reports a new timezone before every pass for three UTC days still gets at
+    /// most one run per local date, each with one Update Install and one Software install.
+    #[sqlx::test]
+    async fn timezone_churn_opens_one_run_per_local_date(pool: PgPool) {
+        let env = env_with_policy(&pool).await;
+        software_on(&pool, env, true).await;
+        every_day(&pool, env, "02:00", 8).await;
+        let ep = windows_ep(&pool, env).await;
+        let sessions = Sessions::default();
+        let (mut rx, _on) = online_v(&sessions, ep, 5);
+        let zones = [
+            "Pacific/Honolulu",
+            "America/New_York",
+            "UTC",
+            "Europe/Berlin",
+            "Asia/Kolkata",
+            "Asia/Tokyo",
+            "Pacific/Auckland",
+        ];
+        let mut now = utc("2026-06-03T00:00:00Z");
+        let mut i = 0;
+        while now < utc("2026-06-06T00:00:00Z") {
+            report_tz(&pool, ep, "windows", zones[i % zones.len()]).await;
+            i += 1;
+            run_policies(&pool, &sessions, utc("2026-06-01T00:00:00Z"), now)
+                .await
+                .unwrap();
+            while rx.try_recv().is_ok() {}
+            finish_all(&pool, ep).await;
+            now += Duration::minutes(15);
+        }
+        let keys: Vec<(NaiveDate,)> = sqlx::query_as(
+            "SELECT DISTINCT rollup_local_date FROM update_policy_runs WHERE endpoint_id = $1",
+        )
+        .bind(ep)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let all = runs(&pool, ep).await;
+        assert_eq!(keys.len(), all.len(), "no two runs share a local date");
+        assert!((2..=3 + 2).contains(&all.len()), "{} runs", all.len());
+        let started = all.iter().filter(|r| r.0 == STARTED).count();
+        assert!(started >= 2);
+        assert_eq!(update_installs_of(&pool, ep).await as usize, started);
+        assert_eq!(sw(&pool, ep).await.len(), started);
+    }
+
+    #[sqlx::test]
+    async fn going_back_to_an_earlier_timezone_does_not_reopen_a_date(pool: PgPool) {
+        let (_env, ep) = endpoint(&pool).await;
+        let sessions = Sessions::default();
+        let _on = online(&sessions, ep);
+        tick(&pool, &sessions, OPEN).await;
+        // 02:00 on 2026-06-03 in Honolulu is 12:00Z, a later instant on the same local date.
+        report_tz(&pool, ep, "linux", "Pacific/Honolulu").await;
+        tick(&pool, &sessions, "2026-06-03T12:30:00Z").await;
+        report_tz(&pool, ep, "linux", "UTC").await;
+        tick(&pool, &sessions, "2026-06-03T12:40:00Z").await;
+        assert_eq!(runs(&pool, ep).await.len(), 1);
+        assert_eq!(installs(&pool, ep).await.len(), 1);
+    }
+
+    #[sqlx::test]
+    async fn a_fixed_timezone_opens_one_run_a_day_across_a_clock_change(pool: PgPool) {
+        let env = env_with_policy(&pool).await;
+        every_day(&pool, env, "03:00", 3).await;
+        let ep = endpoint_in(&pool, env, "linux", "Europe/Berlin").await;
+        let sessions = Sessions::default();
+        // Berlin moves from UTC+1 to UTC+2 on 2026-03-29.
+        for now in [
+            "2026-03-28T02:30:00Z",
+            "2026-03-29T01:30:00Z",
+            "2026-03-30T01:30:00Z",
+        ] {
+            for _ in 0..2 {
+                run_policies(&pool, &sessions, utc("2026-01-01T00:00:00Z"), utc(now))
+                    .await
+                    .unwrap();
+            }
+        }
+        assert_eq!(
+            window_starts(&pool, ep).await,
+            vec![
+                utc("2026-03-28T02:00:00Z"),
+                utc("2026-03-29T01:00:00Z"),
+                utc("2026-03-30T01:00:00Z")
+            ]
+        );
+    }
+
+    #[sqlx::test]
+    async fn a_start_time_moved_later_on_a_day_with_a_run_applies_from_the_next_day(pool: PgPool) {
+        let env = env_with_policy(&pool).await;
+        every_day(&pool, env, "02:00", 3).await;
+        let ep = endpoint_in(&pool, env, "linux", "UTC").await;
+        let sessions = Sessions::default();
+        let _on = online(&sessions, ep);
+        tick(&pool, &sessions, OPEN).await;
+        sqlx::query("UPDATE update_policies SET start_time = '06:00' WHERE environment_id = $1")
+            .bind(env)
+            .execute(&pool)
+            .await
+            .unwrap();
+        tick(&pool, &sessions, "2026-06-03T06:30:00Z").await;
+        assert_eq!(runs(&pool, ep).await.len(), 1);
+        assert_eq!(installs(&pool, ep).await.len(), 1);
+        tick(&pool, &sessions, "2026-06-04T06:30:00Z").await;
+        // A start time changed before that day's window opened gives one run at the new time.
+        sqlx::query("UPDATE update_policies SET start_time = '08:00' WHERE environment_id = $1")
+            .bind(env)
+            .execute(&pool)
+            .await
+            .unwrap();
+        tick(&pool, &sessions, "2026-06-05T02:30:00Z").await;
+        tick(&pool, &sessions, "2026-06-05T08:30:00Z").await;
+        assert_eq!(
+            window_starts(&pool, ep).await,
+            vec![
+                utc("2026-06-03T02:00:00Z"),
+                utc("2026-06-04T06:00:00Z"),
+                utc("2026-06-05T08:00:00Z")
+            ]
+        );
+    }
+
+    async fn insert_run(pool: &PgPool, ep: Uuid, start: &str, conflict: &str) -> sqlx::Result<u64> {
+        sqlx::query(&format!(
+            "INSERT INTO update_policy_runs
+                 (endpoint_id, window_start, window_end, state, selection, reboot,
+                  rollup_local_date, rollup_start_time, software_updates, run_date)
+             VALUES ($1, $2::timestamptz, $2::timestamptz + interval '3 hours', 1, 2, 1,
+                     '2026-06-03', '02:00', false, '2026-06-03') {conflict}"
+        ))
+        .bind(ep)
+        .bind(start)
+        .execute(pool)
+        .await
+        .map(|r| r.rows_affected())
+    }
+
+    #[sqlx::test]
+    async fn the_database_allows_one_run_per_endpoint_and_date(pool: PgPool) {
+        let (_env, ep) = endpoint(&pool).await;
+        let on_conflict = "ON CONFLICT DO NOTHING";
+        assert_eq!(
+            insert_run(&pool, ep, "2026-06-03T02:00:00Z", on_conflict)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            insert_run(&pool, ep, "2026-06-03T12:00:00Z", on_conflict)
+                .await
+                .unwrap(),
+            0
+        );
+        let err = insert_run(&pool, ep, "2026-06-03T12:00:00Z", "")
+            .await
+            .unwrap_err();
+        assert!(err.as_database_error().unwrap().is_unique_violation());
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn migration_0047_keeps_duplicates_and_blocks_new_ones(pool: PgPool) {
+        let mut old = sqlx::migrate!();
+        old.migrations = old
+            .migrations
+            .iter()
+            .filter(|m| m.version <= 46)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into();
+        old.run(&pool).await.unwrap();
+        let env = env_with_policy(&pool).await;
+        let (dup, other, open, undated) = (
+            endpoint_in(&pool, env, "linux", "UTC").await,
+            endpoint_in(&pool, env, "linux", "UTC").await,
+            endpoint_in(&pool, env, "linux", "UTC").await,
+            endpoint_in(&pool, env, "linux", "UTC").await,
+        );
+        let stored = Uuid::now_v7();
+        // (endpoint, window start, state, update install, local date), all with start time 02:00.
+        for (ep, start, state, install, local) in [
+            (
+                dup,
+                "2026-06-03T06:00:00Z",
+                PENDING,
+                None,
+                Some("2026-06-03"),
+            ),
+            (
+                dup,
+                "2026-06-03T02:00:00Z",
+                STARTED,
+                Some(stored),
+                Some("2026-06-03"),
+            ),
+            (undated, "2026-06-03T02:00:00Z", PENDING, None, None),
+            (
+                other,
+                "2026-06-03T02:00:00Z",
+                PENDING,
+                None,
+                Some("2026-06-03"),
+            ),
+            (open, "2026-06-10T02:00:00Z", PENDING, None, None),
+        ] {
+            sqlx::query(
+                "INSERT INTO update_policy_runs
+                     (endpoint_id, window_start, window_end, state, selection, reboot,
+                      update_install_id, rollup_local_date, rollup_start_time)
+                 VALUES ($1, $2::timestamptz, $2::timestamptz + interval '3 hours', $3, 2, 1, $4,
+                         $5::date, CASE WHEN $5::date IS NULL THEN NULL ELSE '02:00'::time END)",
+            )
+            .bind(ep)
+            .bind(start)
+            .bind(state)
+            .bind(install)
+            .bind(local)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let snapshot = || async {
+            sqlx::query_scalar::<_, String>(
+                "SELECT (to_jsonb(r) - 'run_date')::text FROM update_policy_runs r
+                 ORDER BY endpoint_id, window_start",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+        };
+        let before = snapshot().await;
+        sqlx::raw_sql(include_str!(
+            "../migrations/0047_update_policy_run_per_date.sql"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(snapshot().await, before);
+        let dated: Vec<(Uuid, DateTime<Utc>)> = sqlx::query_as(
+            "SELECT endpoint_id, window_start FROM update_policy_runs WHERE run_date IS NOT NULL",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(dated.iter().filter(|d| d.0 == dup).count(), 1);
+        assert!(dated.contains(&(dup, utc("2026-06-03T02:00:00Z"))));
+        assert!(!dated.iter().any(|d| d.0 == undated));
+        assert_eq!(
+            insert_run(&pool, dup, "2026-06-03T12:00:00Z", "ON CONFLICT DO NOTHING")
+                .await
+                .unwrap(),
+            0
+        );
+        // The duplicates still close into one rollup that counts both; a pending row from before
+        // the migration with an open window is still retried.
+        let sessions = Sessions::default();
+        let _on = online(&sessions, open);
+        tick(&pool, &sessions, "2026-06-10T02:30:00Z").await;
+        let (rollups, counted): (i64, i64) = sqlx::query_as(
+            "SELECT count(*), coalesce(sum(succeeded + failed + interrupted + missed
+                    + missed_busy + in_progress), 0)::bigint
+             FROM update_window_rollups WHERE local_date = '2026-06-03'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!((rollups, counted), (1, 3));
+        assert_eq!(installs(&pool, open).await.len(), 1);
     }
 }
