@@ -145,6 +145,7 @@ async fn main() -> anyhow::Result<()> {
                 agent_releases_dir.unwrap_or_else(|| state_dir.join("agent-releases")),
             );
             let sessions = Arc::new(sessions::Sessions::default());
+            jobs::load_not_taking(&pool, &sessions).await?;
             tokio::spawn(jobs::run(
                 pool.clone(),
                 retention,
