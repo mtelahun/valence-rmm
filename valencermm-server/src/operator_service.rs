@@ -2552,6 +2552,7 @@ impl OperatorService for OperatorApi {
         }
         // For one Endpoint a skip is an error; across an Environment it is listed.
         let single = req.endpoint_id.is_some();
+        let mut environment = None;
         let endpoints: Vec<(Uuid, String)> = match (req.endpoint_id, req.environment_id) {
             (Some(id), None) => {
                 let id = parse_id(&id, "endpoint_id")?;
@@ -2561,6 +2562,7 @@ impl OperatorService for OperatorApi {
             (None, Some(id)) => {
                 let id = parse_id(&id, "environment_id")?;
                 self.require_environment(&operator, id).await?;
+                environment = Some(id);
                 sqlx::query_as(
                     "SELECT id, hostname FROM endpoints WHERE environment_id = $1
                      ORDER BY hostname, id",
@@ -2577,8 +2579,20 @@ impl OperatorService for OperatorApi {
             }
         };
         let mut resp = UpdateAgentResponse::default();
+        let mut access_lost = false;
         for (endpoint_id, hostname) in endpoints {
             use agent_updates::RequestError as E;
+            if let Some(environment_id) = environment {
+                if access_lost || !self.has_access_now(operator.id, environment_id).await? {
+                    access_lost = true;
+                    resp.skipped.push(SkippedAgentUpdate {
+                        endpoint_id: endpoint_id.to_string(),
+                        endpoint_hostname: hostname,
+                        reason: ACCESS_LOST.into(),
+                    });
+                    continue;
+                }
+            }
             match agent_updates::request(
                 &self.pool,
                 &self.sessions,
@@ -4680,6 +4694,23 @@ mod tests {
         webhook_tls: Arc<rustls::ClientConfig>,
         webhook_allow_private: bool,
     ) -> (OperatorServiceClient<Channel>, PgPool, Arc<Sessions>) {
+        start_full(
+            pool,
+            public_url,
+            webhook_tls,
+            webhook_allow_private,
+            "/nonexistent",
+        )
+        .await
+    }
+
+    async fn start_full(
+        pool: PgPool,
+        public_url: Option<&str>,
+        webhook_tls: Arc<rustls::ClientConfig>,
+        webhook_allow_private: bool,
+        releases: impl Into<std::path::PathBuf>,
+    ) -> (OperatorServiceClient<Channel>, PgPool, Arc<Sessions>) {
         let sessions = Arc::new(Sessions::default());
         let key = rcgen::KeyPair::generate().unwrap();
         let cert = rcgen::CertificateParams::new(vec!["localhost".into()])
@@ -4697,7 +4728,7 @@ mod tests {
             webhook_allow_private,
             public_url: public_url.map(str::to_string),
             webhook_tls,
-            releases: agent_updates::Releases::new("/nonexistent"),
+            releases: agent_updates::Releases::new(releases),
             login_limiter: Default::default(),
         };
         tokio::spawn(serve(
@@ -6813,6 +6844,71 @@ mod tests {
         assert!(live[1].0.try_recv().is_err() && live[2].0.try_recv().is_err());
         assert_eq!(software_install_count(&pool).await, 1);
         assert_eq!(audit_targets(&pool).await, [eps[0]]);
+    }
+
+    #[sqlx::test]
+    async fn agent_update_of_an_environment_stops_sending_once_access_is_lost(pool: PgPool) {
+        let releases = tempfile::tempdir().unwrap();
+        let target = "x86_64-unknown-linux-gnu";
+        let dir = releases.path().join("0.4.0").join(target);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("valencermm-agent"), "0.4.0").unwrap();
+        let (mut client, pool, sessions) = start_full(
+            pool,
+            None,
+            webhooks::client_config(),
+            false,
+            releases.path(),
+        )
+        .await;
+        let admin = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let (eps, _far, bob) = upgrade_setup(&mut client, &pool, &admin, &["a", "b", "c"]).await;
+        let mut live = Vec::new();
+        for ep in &eps {
+            agent_updates::hello(&pool, *ep, "0.3.0", target)
+                .await
+                .unwrap();
+            let (tx, rx) = tokio::sync::mpsc::channel(8);
+            let reg = sessions.register(*ep, tx, agent_updates::SELF_UPDATE_PROTOCOL_VERSION);
+            live.push((rx, reg));
+        }
+        lose_access_after_first_insert(&pool, "agent_updates", LOSE_BOB).await;
+
+        let env = env_of(&pool, eps[0]).await.to_string();
+        let r = client
+            .update_agent(authed(
+                UpdateAgentRequest {
+                    version: "0.4.0".into(),
+                    environment_id: Some(env),
+                    ..Default::default()
+                },
+                &bob,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(r.updates.len(), 1);
+        assert_eq!(r.updates[0].endpoint_id, eps[0].to_string());
+        let skipped: Vec<_> = r
+            .skipped
+            .iter()
+            .map(|s| (s.endpoint_hostname.as_str(), s.reason.as_str()))
+            .collect();
+        assert_eq!(skipped, [("b", ACCESS_LOST), ("c", ACCESS_LOST)]);
+        assert!(live[0].0.try_recv().is_ok());
+        assert!(live[1].0.try_recv().is_err() && live[2].0.try_recv().is_err());
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_updates")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 1);
+        let audited: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT target_id FROM audit_log WHERE action = 'update_agent' ORDER BY id",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(audited, [eps[0]]);
     }
 
     #[sqlx::test]
