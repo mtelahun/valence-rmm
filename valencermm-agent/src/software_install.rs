@@ -467,8 +467,11 @@ impl SoftwareInstaller {
         if !valid_install_id(id) || dir.join("outcome.bin").exists() {
             return;
         }
-        // Held while the marker is written, too: `request` takes this lock after creating the
-        // folder and before starting the task, so no cancel falls in between.
+        // Held across the marker write on purpose. Unlocked first, a cancel that sees the folder
+        // could pause before writing while `request` removes the id (flag false) and starts the
+        // task, which then finds no marker and runs its first application. Held, `request`'s
+        // removal waits, so the marker is on disk before `start()`. Only `request` contends for
+        // this lock; `accept`, `ids` and `cancel` all run on the Session loop.
         let mut accepted = self.accepted.lock().unwrap();
         if !dir.is_dir() {
             if let Some(cancelled) = accepted.get_mut(id) {
@@ -1048,7 +1051,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_held_cancel_is_dropped_when_the_install_is_already_running() {
+    async fn a_held_cancel_is_kept_once_and_dropped_when_the_install_is_already_running() {
         let dir = tempfile::tempdir().unwrap();
         let installer = SoftwareInstaller::new(dir.path());
         let (tx, _rx) = mpsc::channel(4);
