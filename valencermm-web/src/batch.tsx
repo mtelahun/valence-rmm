@@ -1,4 +1,4 @@
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import { Interpreter, SoftwareInstallAction } from "./gen/valencermm/common/v1/common_pb";
 import { CommandStatus, SoftwareInstallStatus, type CommandRecord, type Endpoint, type Environment, type InstallSoftwareOnEnvironmentResponse, type RunCommandBatchResponse, type SoftwareInstallRecord } from "./gen/valencermm/operator/v1/operator_pb";
 import { all, api, message, needsLogin } from "./api";
@@ -284,6 +284,28 @@ const SOFTWARE_OUTCOMES = new Map([
   [SoftwareInstallStatus.NOTHING_TO_INSTALL, "nothing to install"],
 ]);
 
+const REFUSED = "refused (no access or deleted)";
+
+/** One announced line: how many Endpoints were sent the request and how many were skipped, by reason. */
+export function SoftwareSummary({ installs, refused = [] }: { installs: SoftwareInstallRecord[]; refused?: string[] }) {
+  const sent = installs.filter((i) => i.status === SoftwareInstallStatus.RUNNING || i.status === SoftwareInstallStatus.FINISHED).length;
+  const reasons = new Map<string, number>();
+  for (const i of installs) {
+    if (i.status !== SoftwareInstallStatus.RUNNING && i.status !== SoftwareInstallStatus.FINISHED) {
+      const label = SOFTWARE_OUTCOMES.get(i.status) ?? "unknown";
+      reasons.set(label, (reasons.get(label) ?? 0) + 1);
+    }
+  }
+  if (refused.length) reasons.set(REFUSED, refused.length);
+  const skipped = installs.length + refused.length - sent;
+  const text =
+    installs.length + refused.length === 0
+      ? "No Endpoints."
+      : `Sent to ${sent === 1 ? "1 Endpoint" : `${sent} Endpoints`}.` +
+        (skipped ? ` Skipped ${skipped}: ${[...reasons].map(([label, n]) => `${n} ${label}`).join(", ")}.` : "");
+  return <p role="status">{text}</p>;
+}
+
 /** Each Endpoint's outcome of one request; `refused` Endpoints are known only by id. */
 export function SoftwareOutcomes({ installs, refused = [] }: { installs: SoftwareInstallRecord[]; refused?: string[] }) {
   return (
@@ -300,7 +322,7 @@ export function SoftwareOutcomes({ installs, refused = [] }: { installs: Softwar
       })}
       {refused.map((id) => (
         <p key={id}>
-          {id} · <strong>refused (no access or deleted)</strong>
+          {id} · <strong>{REFUSED}</strong>
         </p>
       ))}
     </>
@@ -316,6 +338,24 @@ export function InstallSoftwareOnEnvironment({ environment, failed }: { environm
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [result, setResult] = useState<InstallSoftwareOnEnvironmentResponse | undefined>(undefined);
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  const confirmRef = useRef<HTMLButtonElement>(null);
+  const alertRef = useRef<HTMLParagraphElement>(null);
+  const textRef = useRef<HTMLTextAreaElement>(null);
+  const submitRef = useRef<HTMLButtonElement>(null);
+  const mounted = useRef(false);
+
+  // Keep focus on the view the Operator is in; the element it was on is gone after each switch.
+  useEffect(() => {
+    if (!mounted.current) {
+      mounted.current = true;
+      return;
+    }
+    if (result) headingRef.current?.focus();
+    else if (confirming) confirmRef.current?.focus();
+    else if (error) alertRef.current?.focus();
+    else (textRef.current?.disabled ? submitRef : textRef).current?.focus();
+  }, [confirming, result]);
 
   useEffect(() => {
     all(async (pageToken) => {
@@ -331,6 +371,7 @@ export function InstallSoftwareOnEnvironment({ environment, failed }: { environm
   const ids = text.split(/[\s,]+/).filter((i) => i);
 
   const run = async () => {
+    if (busy) return;
     setBusy(true);
     try {
       setResult(
@@ -354,8 +395,11 @@ export function InstallSoftwareOnEnvironment({ environment, failed }: { environm
   if (result) {
     return (
       <section>
-        <h3>{uninstall ? "Uninstall" : "Install"} software</h3>
+        <h3 ref={headingRef} tabIndex={-1}>
+          {uninstall ? "Uninstall" : "Install"} software
+        </h3>
         <div class="stack">
+          <SoftwareSummary installs={result.installs} />
           <SoftwareOutcomes installs={result.installs} />
           {result.installs.length === 0 && <p class="muted">This Environment has no Endpoints.</p>}
           <div>
@@ -379,7 +423,7 @@ export function InstallSoftwareOnEnvironment({ environment, failed }: { environm
     <section>
       <h3>{uninstall ? "Uninstall" : "Install"} software</h3>
       {error && (
-        <p class="error" role="alert">
+        <p class="error" role="alert" ref={alertRef} tabIndex={-1}>
           {error}
         </p>
       )}
@@ -390,7 +434,7 @@ export function InstallSoftwareOnEnvironment({ environment, failed }: { environm
           </p>
           <p class="muted">Offline Endpoints, and Endpoints without winget, are skipped, never queued.</p>
           <div>
-            <button type="button" class="danger" disabled={busy} onClick={() => void run()}>
+            <button type="button" class="danger" ref={confirmRef} aria-disabled={busy} onClick={() => void run()}>
               {busy ? (uninstall ? "Uninstalling…" : "Installing…") : uninstall ? "Uninstall" : "Install"}
             </button>{" "}
             <button
@@ -414,6 +458,7 @@ export function InstallSoftwareOnEnvironment({ environment, failed }: { environm
           }}
         >
           <textarea
+            ref={textRef}
             aria-label="winget ids"
             placeholder="winget ids, one per line or separated by spaces or commas"
             rows={3}
@@ -460,7 +505,7 @@ export function InstallSoftwareOnEnvironment({ environment, failed }: { environm
                 Upgrade all
               </label>
             )}
-            <button type="submit" disabled={count === undefined || count === 0 || (!upgradeAll && ids.length === 0)}>
+            <button type="submit" ref={submitRef} disabled={count === undefined || count === 0 || (!upgradeAll && ids.length === 0)}>
               {uninstall ? "Uninstall…" : "Install…"}
             </button>
           </div>
