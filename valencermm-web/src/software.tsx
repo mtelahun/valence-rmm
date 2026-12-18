@@ -312,41 +312,44 @@ function UpgradeGroup({
     }
   };
 
-  if (result) {
-    return (
-      <div class="stack" key="result">
+  return (
+    <div>
+      {result && (
         <h3 ref={headingRef} tabIndex={-1}>
           Upgrade {group.wingetId}
         </h3>
-        <SoftwareSummary installs={result.installs} refused={result.refusedEndpointIds} />
-        <SoftwareOutcomes installs={result.installs} refused={result.refusedEndpointIds} />
-        <div>
-          <button type="button" onClick={onClose}>
-            Back to results
-          </button>
-        </div>
-      </div>
-    );
-  }
-  return (
-    <div class="stack" key="confirm">
-      {error && (
-        <p class="error" role="alert">
-          {error}
-        </p>
       )}
-      <p>
-        Upgrade {group.wingetId} on {count === 1 ? "1 Endpoint" : `${count} Endpoints`}?
-      </p>
-      <p class="muted">Offline Endpoints, and Endpoints without winget, are skipped, never queued.</p>
-      <div>
-        <button type="button" class="danger" ref={confirmRef} aria-disabled={busy} onClick={() => void run()}>
-          {busy ? "Upgrading…" : "Upgrade"}
-        </button>{" "}
-        <button type="button" disabled={busy} onClick={onClose}>
-          Cancel
-        </button>
-      </div>
+      <SoftwareSummary installs={result?.installs} refused={result?.refusedEndpointIds} />
+      {result ? (
+        <div class="stack" key="result">
+          <SoftwareOutcomes installs={result.installs} refused={result.refusedEndpointIds} />
+          <div>
+            <button type="button" onClick={onClose}>
+              Back to results
+            </button>
+          </div>
+        </div>
+      ) : (
+        <div class="stack" key="confirm">
+          {error && (
+            <p class="error" role="alert">
+              {error}
+            </p>
+          )}
+          <p>
+            Upgrade {group.wingetId} on {count === 1 ? "1 Endpoint" : `${count} Endpoints`}?
+          </p>
+          <p class="muted">Offline Endpoints, and Endpoints without winget, are skipped, never queued.</p>
+          <div>
+            <button type="button" class="danger" ref={confirmRef} aria-disabled={busy} onClick={() => void run()}>
+              {busy ? "Upgrading…" : "Upgrade"}
+            </button>{" "}
+            <button type="button" disabled={busy} onClick={onClose}>
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
