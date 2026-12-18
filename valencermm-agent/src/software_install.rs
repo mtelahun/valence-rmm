@@ -467,19 +467,20 @@ impl SoftwareInstaller {
         if !valid_install_id(id) || dir.join("outcome.bin").exists() {
             return;
         }
-        // Held across the marker write on purpose. Unlocked first, a cancel that sees the folder
-        // could pause before writing while `request` removes the id (flag false) and starts the
-        // task, which then finds no marker and runs its first application. Held, `request`'s
-        // removal waits, so the marker is on disk before `start()`. Only `request` contends for
-        // this lock; `accept`, `ids` and `cancel` all run on the Session loop.
-        let mut accepted = self.accepted.lock().unwrap();
-        if !dir.is_dir() {
+        // The flag is set even when the folder exists: a cancel that sees the folder may lose the
+        // race to `request`, which removes the id and starts the task before this marker is
+        // written. With the flag, `request` writes the marker itself before `start()`, and the
+        // fsync stays outside the lock.
+        let exists = {
+            let mut accepted = self.accepted.lock().unwrap();
             if let Some(cancelled) = accepted.get_mut(id) {
                 *cancelled = true;
             }
-            return;
+            dir.is_dir()
+        };
+        if exists {
+            write_cancel_marker(&dir);
         }
-        write_cancel_marker(&dir);
     }
 
     /// Handles a request from the Server: starts the task and tells `tx` (the current Session),
@@ -1027,6 +1028,19 @@ mod tests {
         let lines = read_lines(&task);
         assert_eq!(lines.len(), 3);
         assert!(lines.iter().all(|r| r.kind == Kind::Cancelled as i32));
+    }
+
+    #[test]
+    fn a_cancel_that_sees_the_folder_still_holds_the_flag_for_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let installer = SoftwareInstaller::new(dir.path());
+        // `request` created the folder but has not yet removed the id and started the task.
+        installer.accept(ID);
+        let task = installer.task_dir(ID);
+        std::fs::create_dir_all(&task).unwrap();
+        installer.cancel(ID);
+        assert!(cancel_marker(&task).exists());
+        assert!(installer.accepted.lock().unwrap()[ID]);
     }
 
     #[tokio::test]
