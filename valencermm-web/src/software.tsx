@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import type {
   Environment,
   InstalledSoftwareMatch,
@@ -9,7 +9,7 @@ import type {
 } from "./gen/valencermm/operator/v1/operator_pb";
 import { timestampDate } from "@bufbuild/protobuf/wkt";
 import { all, api, message, needsLogin } from "./api";
-import { SoftwareOutcomes } from "./batch";
+import { SoftwareOutcomes, SoftwareSummary } from "./batch";
 
 type Query = { name: string; version: string; environment: string };
 
@@ -285,8 +285,16 @@ function UpgradeGroup({
   const [error, setError] = useState("");
   const [result, setResult] = useState<UpgradeSoftwareResponse | undefined>(undefined);
   const count = group.endpointIds.length;
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  const confirmRef = useRef<HTMLButtonElement>(null);
+
+  // On mount and when the results replace the confirm view, the focused element is gone.
+  useLayoutEffect(() => {
+    (result ? headingRef : confirmRef).current?.focus();
+  }, [result]);
 
   const run = async () => {
+    if (busy) return;
     setBusy(true);
     setError("");
     try {
@@ -304,38 +312,44 @@ function UpgradeGroup({
     }
   };
 
-  if (result) {
-    return (
-      <div class="stack">
-        <h3>Upgrade {group.wingetId}</h3>
-        <SoftwareOutcomes installs={result.installs} refused={result.refusedEndpointIds} />
-        <div>
-          <button type="button" onClick={onClose}>
-            Back to results
-          </button>
-        </div>
-      </div>
-    );
-  }
   return (
-    <div class="stack">
-      {error && (
-        <p class="error" role="alert">
-          {error}
-        </p>
+    <div>
+      {result && (
+        <h3 ref={headingRef} tabIndex={-1}>
+          Upgrade {group.wingetId}
+        </h3>
       )}
-      <p>
-        Upgrade {group.wingetId} on {count === 1 ? "1 Endpoint" : `${count} Endpoints`}?
-      </p>
-      <p class="muted">Offline Endpoints, and Endpoints without winget, are skipped, never queued.</p>
-      <div>
-        <button type="button" class="danger" disabled={busy} onClick={() => void run()}>
-          {busy ? "Upgrading…" : "Upgrade"}
-        </button>{" "}
-        <button type="button" disabled={busy} onClick={onClose}>
-          Cancel
-        </button>
-      </div>
+      <SoftwareSummary installs={result?.installs} refused={result?.refusedEndpointIds} />
+      {result ? (
+        <div class="stack" key="result">
+          <SoftwareOutcomes installs={result.installs} refused={result.refusedEndpointIds} />
+          <div>
+            <button type="button" onClick={onClose}>
+              Back to results
+            </button>
+          </div>
+        </div>
+      ) : (
+        <div class="stack" key="confirm">
+          {error && (
+            <p class="error" role="alert">
+              {error}
+            </p>
+          )}
+          <p>
+            Upgrade {group.wingetId} on {count === 1 ? "1 Endpoint" : `${count} Endpoints`}?
+          </p>
+          <p class="muted">Offline Endpoints, and Endpoints without winget, are skipped, never queued.</p>
+          <div>
+            <button type="button" class="danger" ref={confirmRef} aria-disabled={busy} onClick={() => void run()}>
+              {busy ? "Upgrading…" : "Upgrade"}
+            </button>{" "}
+            <button type="button" disabled={busy} onClick={onClose}>
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -353,6 +367,12 @@ function SoftwareUpdates({ onSessionEnded }: { onSessionEnded: () => void }) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const latest = useRef(0);
+  const tableRef = useRef<HTMLDivElement>(null);
+
+  // Closing the upgrade view removes the focused button; land on the table.
+  useEffect(() => {
+    if (!upgrading) tableRef.current?.focus();
+  }, [upgrading]);
 
   const failed = (e: unknown) => {
     if (needsLogin(e)) onSessionEnded();
@@ -447,7 +467,7 @@ function SoftwareUpdates({ onSessionEnded }: { onSessionEnded: () => void }) {
           onSessionEnded={onSessionEnded}
         />
       ) : query.groupByApplication ? (
-        <div class="scroll">
+        <div class="scroll" ref={tableRef} tabIndex={-1} role="region" aria-label="Software updates">
           <table>
             <thead>
               <tr>

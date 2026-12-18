@@ -43,6 +43,8 @@ Find which Endpoints have an update for an application, from the lists the Agent
 
 With **Group by application**, each row has an **Upgrade on these Endpoints** button. It asks first, for example "Upgrade Git.Git on 37 Endpoints?", then starts one Software install of that id on exactly the Endpoints the search found, without searching again, and lists each Endpoint with its outcome. **Back to results** returns to the search. The outcomes are explained in [Upgrade an application everywhere it is behind](#upgrade-an-application-everywhere-it-is-behind).
 
+Keyboard and screen reader use: focus moves to the confirm button when the question appears, then to the results heading after you confirm, and a one-line summary (for example "Sent to 3 Endpoints. Skipped 2: 1 skipped (offline), 1 refused (no access or deleted).") is announced to screen readers. **Back to results** returns focus to the table.
+
 **CLI:**
 
 ```sh
@@ -154,6 +156,8 @@ An Update policy with **Software updates** on (see [Patching](patching.md)) inst
 You can start the same install on every Endpoint of an Environment. You need access to the Environment, as for Run on Environment.
 
 In the web UI, open the Environment's overview and find **Install software**. Enter winget ids (one per line, or separated by spaces or commas), or tick **Upgrade all** to install what each Endpoint's Software updates list shows. Select **Install…**, check the Environment and the number of Endpoints, and confirm. The result lists each Endpoint with its outcome. A started Endpoint's hostname links to its Software tab. **Install another** starts over.
+
+The same applies here: focus moves to the **Install** or **Uninstall** confirm button, then to the results heading after you confirm, and the sent and skipped summary is announced to screen readers. **Cancel** returns focus to the ids field.
 
 ```sh
 valencermm software install --environment prod Git.Git 7zip.7zip
