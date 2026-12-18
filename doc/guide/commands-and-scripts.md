@@ -30,7 +30,7 @@ valencermm command show <id>
 
 ## Run on a whole Environment
 
-The Command goes to every Online Endpoint of the Environment, or the ones you pick. Offline and Revoked Endpoints are skipped and listed with the reason. An Endpoint that is connected but is not taking messages is skipped as Offline, and the rest still get the Command.
+The Command goes to every Online Endpoint of the Environment, or the ones you pick. Offline and Revoked Endpoints are skipped and listed with the reason. An Endpoint that is connected but is not taking messages is skipped as Offline, and the rest still get the Command. If you lose access to the Environment while the batch is running, it stops sending: the Endpoints not yet sent are listed as skipped with the reason "access to the Environment was lost", and the ones already sent keep their Commands.
 
 **Web UI:** the Environment's **Overview** tab, **Run on Environment**: pick the Endpoints, the interpreter, timeout and script, confirm, and the batch view shows each Endpoint's result. The batch view is available only right after the run; each Command stays in its Endpoint's **Command history**.
 

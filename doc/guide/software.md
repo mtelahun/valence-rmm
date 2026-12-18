@@ -43,7 +43,7 @@ Find which Endpoints have an update for an application, from the lists the Agent
 
 With **Group by application**, each row has an **Upgrade on these Endpoints** button. It asks first, for example "Upgrade Git.Git on 37 Endpoints?", then starts one Software install of that id on exactly the Endpoints the search found, without searching again, and lists each Endpoint with its outcome. **Back to results** returns to the search. The outcomes are explained in [Upgrade an application everywhere it is behind](#upgrade-an-application-everywhere-it-is-behind).
 
-Keyboard and screen reader use: focus moves to the confirm button when the question appears, then to the results heading after you confirm, and a one-line summary (for example "Sent to 3 Endpoints. Skipped 2: 1 skipped (offline), 1 refused (no access or deleted).") is announced to screen readers. **Back to results** returns focus to the table.
+Keyboard and screen reader use: focus moves to the confirm button when the question appears, then to the results heading after you confirm, and a one-line summary (for example "Sent to 3 Endpoints. Skipped 2: 1 skipped (offline), 1 access to the Environment was lost.") is announced to screen readers. **Back to results** returns focus to the table.
 
 **CLI:**
 
@@ -182,6 +182,7 @@ valencermm software install --upgrade Git.Git --everywhere         # in every En
 The outcomes are the same as for [Install across an Environment](#install-across-an-environment), with the same table and exit code, and:
 
 - **held**: a [Hold](patching.md#hold-packages-back) covers the id on that Endpoint. Nothing was sent.
+- **access to the Environment was lost**: you lost access (your role, your membership of the Environment, or your account) while the run was in progress. The Server reads your access again before each Endpoint and, from the first loss, sends to no more Endpoints. They are shown by id, and nothing is recorded, audited or sent for them. Endpoints already sent keep their results.
 - **refused (no access or deleted)**: only from the web UI's list. You lost access to the Endpoint after the search, or it was deleted. It is shown by id, and nothing is recorded or sent for it.
 
 "Already up to date" is not an outcome here: if the update has gone since the last report, the install still starts, and its result on the Endpoint's **Software** tab (or in `valencermm software installs <endpoint>`) says already up to date. An application removed since then is installed again.
