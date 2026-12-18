@@ -133,6 +133,7 @@ pub async fn session_once(
     let heartbeat_every = interval_or(ack.heartbeat_interval, 30);
     // First, before telemetry or any outcome resend: the Server ends the installs not listed.
     // An unreadable state means no report this Session, so nothing is ended.
+    installer.set_aside_damaged().await;
     match (installer.ids(), software_installer.ids()) {
         (Ok(mut ids), Ok(software)) => {
             ids.extend(software);
