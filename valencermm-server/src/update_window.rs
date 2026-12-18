@@ -24,9 +24,21 @@ pub fn next_window(
     endpoint_tz: Option<&str>,
     after: DateTime<Utc>,
 ) -> Option<Window> {
+    next_window_unless(policy, endpoint_tz, after, |_| false)
+}
+
+/// Like `next_window`, but skips windows whose local date (in the zone they were generated in)
+/// `skip` accepts.
+pub fn next_window_unless(
+    policy: &UpdatePolicy,
+    endpoint_tz: Option<&str>,
+    after: DateTime<Utc>,
+    skip: impl Fn(NaiveDate) -> bool,
+) -> Option<Window> {
     windows_near(policy, endpoint_tz, after)?
         .into_iter()
-        .find(|w| w.start > after)
+        .find(|(d, w)| w.start > after && !skip(*d))
+        .map(|(_, w)| w)
 }
 
 /// The window with `start <= at < end`, if any.
@@ -37,16 +49,17 @@ pub fn window_containing(
 ) -> Option<Window> {
     windows_near(policy, endpoint_tz, at)?
         .into_iter()
+        .map(|(_, w)| w)
         .find(|w| w.start <= at && at < w.end)
 }
 
-/// Windows opening on local dates from two days before to nine days after `around`, in order.
+/// Windows (with their local dates) opening on local dates from two days before to nine days after `around`, in order.
 /// Local dates differ from UTC dates by under a day, so this covers a week either way.
 fn windows_near(
     policy: &UpdatePolicy,
     endpoint_tz: Option<&str>,
     around: DateTime<Utc>,
-) -> Option<Vec<Window>> {
+) -> Option<Vec<(NaiveDate, Window)>> {
     if !policy.enabled || policy.days.is_empty() {
         return None;
     }
@@ -55,18 +68,16 @@ fn windows_near(
         .or_else(|| policy.timezone.parse().ok())?;
     let time = parse_start_time(&policy.start_time)?;
     let first = around.date_naive() - Duration::days(2);
-    let mut out: Vec<Window> = (0..12)
+    let mut out: Vec<(NaiveDate, Window)> = (0..12)
         .map(|i| first + Duration::days(i))
         .filter(|d| policy.days.contains(&d.weekday().number_from_monday()))
         .filter_map(|d| {
             let start = local_start(tz, d, time)?;
-            Some(Window {
-                start,
-                end: start + Duration::hours(policy.length_hours.into()),
-            })
+            let end = start + Duration::hours(policy.length_hours.into());
+            Some((d, Window { start, end }))
         })
         .collect();
-    out.sort_by_key(|w| w.start);
+    out.sort_by_key(|(_, w)| w.start);
     Some(out)
 }
 
@@ -118,6 +129,19 @@ mod tests {
         assert!(at("2026-06-03T04:59:59Z").is_some());
         assert!(at("2026-06-03T05:00:00Z").is_none());
         assert!(at("2026-06-04T03:00:00Z").is_none());
+    }
+
+    #[test]
+    fn a_skipped_date_moves_the_next_window_on() {
+        let p = policy(&[3, 5], "02:00", 3, "UTC");
+        let after = utc("2026-06-01T12:00:00Z");
+        assert_eq!(
+            next_window_unless(&p, None, after, |_| false),
+            next_window(&p, None, after)
+        );
+        let day = NaiveDate::from_ymd_opt(2026, 6, 3).unwrap();
+        let w = next_window_unless(&p, None, after, |d| d == day).unwrap();
+        assert_eq!(w.start, utc("2026-06-05T02:00:00Z"));
     }
 
     #[test]

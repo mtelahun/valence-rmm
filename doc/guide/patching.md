@@ -55,6 +55,8 @@ valencermm env policy set "Home" --days tue,thu --start 02:00 --length 3 --off  
 
 `set` replaces the days, start, length, selection and reboot, and turns the policy on unless `--off`. The timezone, `--software-updates on|off` and the Compliance thresholds keep their stored values unless you give them.
 
+**Endpoint's next window.** An Endpoint runs at most once per local date, so its next window (Scheduled patching on the Endpoint page, `next window` in `valencermm endpoint show`) skips a date that already has a run. After you move the start time later on a day that already had a run, it shows the first window on a later date.
+
 **Software updates.** With **Software updates** on (off by default), the Server first installs the Endpoint's [Software updates](software.md) in each window, requested by `policy` (Holds apply), and starts the Update Install on the first pass after that install ends, whatever its results. It starts only when at least 30 minutes of the window are left, the Endpoint is Windows with a known, non-empty Software updates list and its Agent can cancel an install; otherwise the Update Install starts as usual. A busy Endpoint is tried again after 15 minutes. The setting is read when the window opens. When the window closes while the Software install is still running, the Server cancels it (the application running finishes; the rest is tried in the next window), and the Update Install is not started. A window used up by the Software install counts as *missed (busy)*, so choose a longer window.
 
 ## Hold packages back
