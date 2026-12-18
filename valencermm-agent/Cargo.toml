@@ -46,6 +46,7 @@ chrono = "0.4.45"
 valencermm-server = { path = "../valencermm-server" }
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "migrate", "macros"] }
 tempfile = "3.27.0"
+tokio = { version = "1.33.0", features = ["test-util"] }
 uuid = "1.29.3"
 
 [target."cfg(windows)".dependencies]

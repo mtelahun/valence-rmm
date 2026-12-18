@@ -6,7 +6,9 @@
 
 use std::collections::HashSet;
 use std::future::Future;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -26,6 +28,12 @@ use crate::system_tool::system_tool;
 use crate::updates;
 
 const STATE: &str = "update-install.json";
+/// Where a damaged record is set aside; one file per Endpoint, replaced each time.
+const DAMAGED: &str = "update-install.json.damaged";
+/// The most of the record that is read; a larger file is damaged.
+const MAX_RECORD: u64 = 16 * 1024 * 1024;
+/// The most of an error that goes into a log line: a parse error can quote the file.
+const MAX_REASON: usize = 200;
 /// How often a running install unit is checked.
 const POLL: Duration = Duration::from_secs(5);
 
@@ -143,6 +151,9 @@ pub trait Host: Send + Sync + 'static {
     fn start(&self, record: &Record, dir: &Path)
         -> impl Future<Output = anyhow::Result<()>> + Send;
     fn unit(&self, unit: &str) -> impl Future<Output = Unit> + Send;
+    /// Whether any Update Install, whatever its id, may be running. A query that fails or
+    /// can't be read counts as running.
+    fn may_be_running(&self) -> impl Future<Output = bool> + Send;
     /// Each selected Update's result once the install has ended, or None if it can't be told
     /// (Interrupted). `ran`: the install was seen running or ended. By default the fresh
     /// pending list decides.
@@ -191,6 +202,8 @@ pub struct Installer<H> {
     pub ready: Notify,
     /// Requests accepted but not yet recorded on disk.
     accepted: std::sync::Mutex<HashSet<String>>,
+    /// The last read of the record failed (and was logged); cleared by a successful read.
+    read_failed: AtomicBool,
 }
 
 impl<H: Host> Installer<H> {
@@ -200,6 +213,7 @@ impl<H: Host> Installer<H> {
             host,
             ready: Notify::new(),
             accepted: Default::default(),
+            read_failed: AtomicBool::new(false),
         })
     }
 
@@ -261,9 +275,73 @@ impl<H: Host> Installer<H> {
         self.watch(false).await;
     }
 
+    /// Once per Session, before the install report: sets a damaged record aside so the report
+    /// can go out and the Server can end its install as Lost. Only when no Update Install may
+    /// be running and no reboot can still be pending. An unreadable record is left alone.
+    pub async fn set_aside_damaged(&self) {
+        let Err(e) = try_load(&self.dir) else {
+            return;
+        };
+        if !e.is::<Damaged>() {
+            return;
+        }
+        let from = self.dir.join(STATE);
+        let to = self.dir.join(DAMAGED);
+        let boot = self.host.boot_time();
+        let old_enough = std::fs::metadata(&from)
+            .and_then(|m| m.modified())
+            .map(unix)
+            .is_ok_and(|m| {
+                unix(SystemTime::now()) - m >= REBOOT_OVERDUE_SECS
+                    || (boot != 0 && m < boot as i64 - 30)
+            });
+        if !old_enough {
+            eprintln!(
+                "keeping the damaged Update Install record, it may be waiting for a reboot: {}",
+                bounded(&from, &e)
+            );
+        } else if self.host.may_be_running().await {
+            eprintln!(
+                "keeping the damaged Update Install record, an install may be running: {}",
+                bounded(&from, &e)
+            );
+        } else if let Err(re) = std::fs::rename(&from, &to) {
+            eprintln!(
+                "cannot set aside the damaged Update Install record to {}: {re}: {}",
+                to.display(),
+                bounded(&from, &e)
+            );
+        } else {
+            eprintln!(
+                "set aside the damaged Update Install record to {}: {}",
+                to.display(),
+                bounded(&from, &e)
+            );
+        }
+    }
+
+    /// Reads the record, logging a failure only when the last read did not fail too.
+    fn read_logged(&self) -> anyhow::Result<Option<Record>> {
+        let read = try_load(&self.dir);
+        match &read {
+            Ok(_) => self.read_failed.store(false, Ordering::Relaxed),
+            Err(e) if !self.read_failed.swap(true, Ordering::Relaxed) => {
+                eprintln!(
+                    "cannot read the Update Install record: {}",
+                    bounded(&self.dir.join(STATE), e)
+                );
+            }
+            Err(_) => {}
+        }
+        read
+    }
+
     /// The recorded outcome not yet acknowledged by the Server.
     pub fn unsent(&self) -> Option<UpdateInstallOutcome> {
-        let record = load(&self.dir).filter(|r| !r.reboot_acked)?;
+        let record = self.read_logged().ok()??;
+        if record.reboot_acked {
+            return None;
+        }
         let hex = record.outcome?;
         UpdateInstallOutcome::decode(hex::decode(hex).ok()?.as_slice()).ok()
     }
@@ -278,8 +356,18 @@ impl<H: Host> Installer<H> {
         reboot_deferred: bool,
         tx: &mpsc::Sender<AgentMessage>,
     ) {
+        let record = match try_load(&self.dir) {
+            Ok(record) => record,
+            Err(e) => {
+                eprintln!(
+                    "Update Install {id}: cannot read its record: {}",
+                    bounded(&self.dir.join(STATE), &e)
+                );
+                return;
+            }
+        };
         let Some(mut record) =
-            load(&self.dir).filter(|r| r.id == id && r.outcome.is_some() && !r.reboot_acked)
+            record.filter(|r| r.id == id && r.outcome.is_some() && !r.reboot_acked)
         else {
             return;
         };
@@ -316,7 +404,22 @@ impl<H: Host> Installer<H> {
 
     async fn begin(&self, req: UpdateInstallRequest) -> Begin {
         let now = SystemTime::now();
-        match load(&self.dir) {
+        let record = match try_load(&self.dir) {
+            Ok(record) => record,
+            Err(e) => {
+                eprintln!(
+                    "Update Install {}: refused, cannot read the record: {}",
+                    req.id,
+                    bounded(&self.dir.join(STATE), &e)
+                );
+                return Begin::Busy(outcome(
+                    &req.id,
+                    UpdateInstallOutcomeKind::RejectedBusy,
+                    now,
+                ));
+            }
+        };
+        match record {
             // A reboot was issued and the machine has since booted, or it never came (cancelled
             // with `shutdown -c`): nothing is pending.
             Some(r)
@@ -483,7 +586,17 @@ impl<H: Host> Installer<H> {
     /// without an exit code, it is Interrupted.
     async fn watch(&self, mut seen_active: bool) {
         loop {
-            let Some(mut record) = load(&self.dir).filter(|r| r.outcome.is_none()) else {
+            let record = match self.read_logged() {
+                Ok(record) => record,
+                // Only recovery clears a damaged record, and a watcher must not outlive it.
+                Err(e) if e.is::<Damaged>() => return,
+                // A short read error clears itself: read again.
+                Err(_) => {
+                    tokio::time::sleep(POLL).await;
+                    continue;
+                }
+            };
+            let Some(mut record) = record.filter(|r| r.outcome.is_none()) else {
                 return;
             };
             match self.host.unit(&record.unit).await {
@@ -708,24 +821,54 @@ pub(crate) fn valid_id(id: &str) -> bool {
     id.len() == 36 && id.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
 }
 
-pub fn load(dir: &Path) -> Option<Record> {
-    try_load(dir).ok().flatten()
+/// The record's bytes were read but are too big, are not a record, or carry an invalid id.
+/// Any other error from `try_load` is an I/O error: the record is unreadable.
+#[derive(Debug)]
+struct Damaged(String);
+
+impl std::fmt::Display for Damaged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
-/// Like `load`, but only a missing record is `None`: any other failure to read it is an error.
+impl std::error::Error for Damaged {}
+
+/// Only a missing record is `None`: any other failure to read it is an error, a `Damaged` one
+/// when the file was read.
 fn try_load(dir: &Path) -> anyhow::Result<Option<Record>> {
-    let bytes = match std::fs::read(dir.join(STATE)) {
-        Ok(bytes) => bytes,
+    let file = match std::fs::File::open(dir.join(STATE)) {
+        Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
     };
-    let record: Record = serde_json::from_slice(&bytes)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_RECORD + 1).read_to_end(&mut bytes)?;
+    anyhow::ensure!(
+        bytes.len() as u64 <= MAX_RECORD,
+        Damaged("the Update Install record is too big".into())
+    );
+    let record: Record =
+        serde_json::from_slice(&bytes).map_err(|e| anyhow::Error::new(Damaged(e.to_string())))?;
     // The state directory may be writable by others: the id names files and a task.
     anyhow::ensure!(
         valid_id(&record.id),
-        "the Update Install record has an invalid id"
+        Damaged("the Update Install record has an invalid id".into())
     );
     Ok(Some(record))
+}
+
+/// A log line's reason: the record's path and the error, which is cut short because it can
+/// quote the file.
+fn bounded(path: &Path, e: &anyhow::Error) -> String {
+    let reason: String = format!("{e:#}").chars().take(MAX_REASON).collect();
+    format!("{}: {reason}", path.display())
+}
+
+#[cfg(not(windows))]
+/// `systemctl list-units` output for the Update Install units: any line means one may be running.
+fn units_running(out: &str) -> bool {
+    out.lines().any(|l| !l.trim().is_empty())
 }
 
 /// Atomic, so a crash never leaves the record half-written.
@@ -839,6 +982,20 @@ impl Host for System {
         }
     }
 
+    async fn may_be_running(&self) -> bool {
+        let args = [
+            "list-units",
+            "--all",
+            "--plain",
+            "--no-legend",
+            "valencermm-update-*",
+        ];
+        match updates::output("systemctl", &args).await {
+            Some((0, out)) => units_running(&out),
+            _ => true,
+        }
+    }
+
     async fn check(&self) -> UpdateStatus {
         updates::check().await.0
     }
@@ -933,6 +1090,10 @@ mod tests {
 
     const ID: &str = "0193a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b";
 
+    fn load(dir: &Path) -> Option<Record> {
+        try_load(dir).ok().flatten()
+    }
+
     /// Pending lists are returned in order (before, after, ...); units likewise.
     #[derive(Default)]
     struct Fake {
@@ -948,6 +1109,8 @@ mod tests {
         /// (dependant, held package it would pull in), as a dry run would show.
         needs: Vec<(String, String)>,
         installs: Mutex<Vec<Vec<String>>>,
+        /// What `may_be_running` answers.
+        running: bool,
     }
 
     impl Fake {
@@ -981,6 +1144,9 @@ mod tests {
         }
         async fn unit(&self, _: &str) -> Unit {
             self.units.lock().unwrap().pop_front().unwrap_or(Unit::Gone)
+        }
+        async fn may_be_running(&self) -> bool {
+            self.running
         }
         async fn check(&self) -> UpdateStatus {
             UpdateStatus {
@@ -1211,6 +1377,251 @@ mod tests {
             UpdateInstallOutcomeKind::RejectedBusy
         );
         assert!(installer.host.runs.lock().unwrap().is_empty());
+    }
+
+    /// What a bad record is: damaged bytes, a valid record with a bad id, or a directory.
+    fn bad_records() -> Vec<fn(&Path)> {
+        vec![
+            |d| std::fs::write(d.join(STATE), b"{").unwrap(),
+            |d| {
+                let mut r = sample();
+                r.id = "x".into();
+                std::fs::write(d.join(STATE), serde_json::to_vec(&r).unwrap()).unwrap();
+            },
+            |d| std::fs::create_dir(d.join(STATE)).unwrap(),
+        ]
+    }
+
+    fn sample() -> Record {
+        Record {
+            id: ID.into(),
+            unit: format!("valencermm-update-{ID}"),
+            security: false,
+            manager: Manager::Apt,
+            pending: names(&["openssl"]),
+            started_at: 0,
+            exit_code: None,
+            outcome: None,
+            reboot_policy: 0,
+            reboot_boot_time: None,
+            reboot_acked: false,
+            reboot_acked_at: None,
+            held: Vec::new(),
+            blocked: Vec::new(),
+        }
+    }
+
+    fn listing(dir: &Path) -> Vec<String> {
+        let mut l: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        l.sort();
+        l
+    }
+
+    fn age(dir: &Path, secs_ago: u64) {
+        let t = SystemTime::now() - Duration::from_secs(secs_ago);
+        std::fs::File::options()
+            .write(true)
+            .open(dir.join(STATE))
+            .unwrap()
+            .set_modified(t)
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn begin_refuses_a_bad_record() {
+        for (i, make) in bad_records().iter().enumerate() {
+            let dir = tempfile::tempdir().unwrap();
+            make(dir.path());
+            let before = listing(dir.path());
+            let bytes = std::fs::read(dir.path().join(STATE)).ok();
+            let installer = Installer::new(dir.path(), Fake::new(&[&["openssl"]], &[Unit::Active]));
+            let (tx, mut rx) = mpsc::channel(4);
+            installer.clone().request(request(), tx).await;
+            let reply = rx.recv().await.unwrap();
+            let Some(agent_message::Message::UpdateInstallOutcome(o)) = reply.message else {
+                panic!("case {i}: expected an outcome, got {reply:?}");
+            };
+            assert_eq!(kind(&o), UpdateInstallOutcomeKind::RejectedBusy);
+            assert_eq!(o.id, ID);
+            assert!(rx.try_recv().is_err(), "case {i}: one message only");
+            assert!(installer.host.runs.lock().unwrap().is_empty());
+            assert_eq!(installer.host.pending.lock().unwrap().len(), 1);
+            assert_eq!(listing(dir.path()), before);
+            assert_eq!(std::fs::read(dir.path().join(STATE)).ok(), bytes);
+        }
+    }
+
+    #[test]
+    fn an_oversize_record_is_damaged() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = std::fs::File::create(dir.path().join(STATE)).unwrap();
+        f.set_len(MAX_RECORD + 1).unwrap();
+        assert!(try_load(dir.path()).unwrap_err().is::<Damaged>());
+        std::fs::remove_file(dir.path().join(STATE)).unwrap();
+        std::fs::create_dir(dir.path().join(STATE)).unwrap();
+        assert!(!try_load(dir.path()).unwrap_err().is::<Damaged>());
+    }
+
+    #[tokio::test]
+    async fn readers_leave_a_bad_record_alone() {
+        for make in bad_records() {
+            let dir = tempfile::tempdir().unwrap();
+            make(dir.path());
+            let before = listing(dir.path());
+            let bytes = std::fs::read(dir.path().join(STATE)).ok();
+            let installer = Installer::new(dir.path(), Fake::default());
+            assert!(installer.unsent().is_none());
+            let (tx, mut rx) = mpsc::channel(4);
+            installer.acknowledge(ID, false, &tx).await;
+            assert!(rx.try_recv().is_err());
+            assert_eq!(
+                installer
+                    .host
+                    .shutdowns
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                0
+            );
+            assert_eq!(listing(dir.path()), before);
+            assert_eq!(std::fs::read(dir.path().join(STATE)).ok(), bytes);
+        }
+    }
+
+    #[tokio::test]
+    async fn reattach_returns_on_a_damaged_record() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(STATE), b"{").unwrap();
+        let installer = Installer::new(dir.path(), Fake::new(&[&["a"]], &[Unit::Active]));
+        installer.clone().reattach().await;
+        assert_eq!(installer.host.units.lock().unwrap().len(), 1);
+        assert_eq!(std::fs::read(dir.path().join(STATE)).unwrap(), b"{");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reattach_waits_on_an_unreadable_record() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(STATE)).unwrap();
+        let installer = Installer::new(dir.path(), Fake::new(&[], &[Unit::Active]));
+        let task = tokio::spawn(installer.clone().reattach());
+        tokio::time::sleep(POLL * 4).await;
+        assert!(!task.is_finished());
+        assert_eq!(
+            installer.host.units.lock().unwrap().len(),
+            1,
+            "no host call"
+        );
+        assert!(dir.path().join(STATE).is_dir());
+        std::fs::remove_dir(dir.path().join(STATE)).unwrap();
+        tokio::time::sleep(POLL * 2).await;
+        assert!(task.is_finished());
+    }
+
+    #[tokio::test]
+    async fn damaged_record_is_set_aside_when_nothing_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(STATE), b"{").unwrap();
+        age(dir.path(), 11 * 60);
+        let installer = Installer::new(dir.path(), Fake::new(&[&["openssl"]], &[Unit::Active]));
+        assert!(installer.ids().is_err());
+        installer.set_aside_damaged().await;
+        assert!(!dir.path().join(STATE).exists());
+        assert_eq!(std::fs::read(dir.path().join(DAMAGED)).unwrap(), b"{");
+        assert!(installer.ids().unwrap().is_empty());
+        assert!(matches!(installer.begin(request()).await, Begin::Started));
+    }
+
+    #[tokio::test]
+    async fn damaged_record_is_kept_while_an_install_may_run() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(STATE), b"{").unwrap();
+        age(dir.path(), 11 * 60);
+        let host = Fake {
+            running: true,
+            ..Fake::new(&[&["openssl"]], &[])
+        };
+        let installer = Installer::new(dir.path(), host);
+        installer.set_aside_damaged().await;
+        assert_eq!(std::fs::read(dir.path().join(STATE)).unwrap(), b"{");
+        assert!(!dir.path().join(DAMAGED).exists());
+        assert!(installer.ids().is_err());
+        assert!(matches!(installer.begin(request()).await, Begin::Busy(_)));
+    }
+
+    #[tokio::test]
+    async fn fresh_damaged_record_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(STATE), b"{").unwrap();
+        let now = unix(SystemTime::now()) as u64;
+        let host = Fake::default();
+        host.boot
+            .store(now - 600, std::sync::atomic::Ordering::SeqCst);
+        let installer = Installer::new(dir.path(), host);
+        installer.set_aside_damaged().await;
+        assert!(dir.path().join(STATE).exists());
+        // Older than 30 s before the boot: the file predates it.
+        age(dir.path(), 60);
+        installer
+            .host
+            .boot
+            .store(now, std::sync::atomic::Ordering::SeqCst);
+        installer.set_aside_damaged().await;
+        assert!(!dir.path().join(STATE).exists());
+    }
+
+    #[tokio::test]
+    async fn unreadable_record_is_never_set_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(STATE)).unwrap();
+        let installer = Installer::new(dir.path(), Fake::default());
+        installer.set_aside_damaged().await;
+        assert!(dir.path().join(STATE).is_dir());
+        assert!(!dir.path().join(DAMAGED).exists());
+    }
+
+    #[tokio::test]
+    async fn set_aside_replaces_the_previous_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let installer = Installer::new(dir.path(), Fake::default());
+        for bytes in [&b"{"[..], &b"{{"[..]] {
+            std::fs::write(dir.path().join(STATE), bytes).unwrap();
+            age(dir.path(), 11 * 60);
+            installer.set_aside_damaged().await;
+        }
+        assert_eq!(listing(dir.path()), vec![DAMAGED.to_owned()]);
+        assert_eq!(std::fs::read(dir.path().join(DAMAGED)).unwrap(), b"{{");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn running_units_parse() {
+        assert!(!units_running(""));
+        assert!(units_running(
+            "valencermm-update-x.service loaded active running x\n"
+        ));
+    }
+
+    #[test]
+    fn running_tasks_parse() {
+        use crate::update_install_windows::tasks_running;
+        for none in ["", "Ready", "Ready\nDisabled"] {
+            assert!(!tasks_running(none), "{none:?}");
+        }
+        for some in ["Running", "Queued", "Unknown", "garbage", "Ready\nRunning"] {
+            assert!(tasks_running(some), "{some:?}");
+        }
+    }
+
+    #[test]
+    fn log_text_is_bounded() {
+        let e = anyhow::anyhow!("x".repeat(10_000));
+        let line = bounded(Path::new("/state/update-install.json"), &e);
+        assert!(line.starts_with("/state/update-install.json: "));
+        assert_eq!(
+            line.len(),
+            "/state/update-install.json: ".len() + MAX_REASON
+        );
     }
 
     #[cfg(not(windows))]
@@ -1487,6 +1898,9 @@ mod tests {
         }
         async fn unit(&self, unit: &str) -> Unit {
             self.0.unit(unit).await
+        }
+        async fn may_be_running(&self) -> bool {
+            self.0.may_be_running().await
         }
         async fn finish(&self, r: &Record, dir: &Path, _: bool) -> Option<Vec<UpdateResult>> {
             crate::update_install_windows::read_results(r, dir)

@@ -17,6 +17,8 @@ pub const SEARCH_SCRIPT: &str = "$r = (New-Object -ComObject Microsoft.Update.Se
     foreach ($u in $r.Updates) { $s = [int](@($u.Categories | Where-Object { $_.CategoryID -eq '0FA1201D-4330-4FA8-8AE9-B877473B6441' }).Count -gt 0); \"$($u.Identity.UpdateID) $s\" }";
 /// Prints `<IsBusy> <RebootRequired>`.
 pub const BUSY_SCRIPT: &str = "\"$((New-Object -ComObject Microsoft.Update.Installer).IsBusy) $((New-Object -ComObject Microsoft.Update.SystemInfo).RebootRequired)\"";
+/// Prints the state of each Update Install task.
+pub const RUNNING_SCRIPT: &str = "Get-ScheduledTask -TaskName 'valencermm-update-*' -ErrorAction SilentlyContinue | ForEach-Object { $_.State }";
 pub const INSTALL_SCRIPT: &str = include_str!("update_install.ps1");
 
 /// The UpdateIDs from `SEARCH_SCRIPT` output; only the security ones if `security`.
@@ -36,6 +38,14 @@ pub fn busy_reason(out: &str) -> Option<String> {
         [_, "True"] => Some("a reboot is pending".into()),
         _ => Some("cannot tell whether Windows Update is busy".into()),
     }
+}
+
+/// Whether an Update Install task may be running, from `RUNNING_SCRIPT` output: only `Ready` and
+/// `Disabled` tasks are not; any other line counts as running.
+pub fn tasks_running(out: &str) -> bool {
+    out.lines()
+        .map(str::trim)
+        .any(|l| !l.is_empty() && l != "Ready" && l != "Disabled")
 }
 
 /// One Update's line in the result file the script writes.
@@ -260,6 +270,12 @@ mod host {
                 Some("") => Unit::Gone,
                 Some(_) => Unit::Exited(None),
             }
+        }
+
+        async fn may_be_running(&self) -> bool {
+            powershell(RUNNING_SCRIPT)
+                .await
+                .is_none_or(|out| tasks_running(&out))
         }
 
         async fn finish(
