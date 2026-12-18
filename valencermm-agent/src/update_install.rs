@@ -865,6 +865,7 @@ fn bounded(path: &Path, e: &anyhow::Error) -> String {
     format!("{}: {reason}", path.display())
 }
 
+#[cfg(not(windows))]
 /// `systemctl list-units` output for the Update Install units: any line means one may be running.
 fn units_running(out: &str) -> bool {
     out.lines().any(|l| !l.trim().is_empty())
@@ -1592,6 +1593,7 @@ mod tests {
         assert_eq!(std::fs::read(dir.path().join(DAMAGED)).unwrap(), b"{{");
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn running_units_parse() {
         assert!(!units_running(""));
