@@ -143,6 +143,8 @@ struct AlertCandidate {
     hand_resolved: bool,
     /// A not back after reboot Alert is open: it stands for this outage.
     not_back: bool,
+    /// The stored not-taking-messages mark.
+    not_taking: bool,
 }
 
 /// How long an Update Install may stay *rebooting* before the Endpoint counts as not back.
@@ -209,6 +211,18 @@ pub async fn check_reboot_states(
     Ok(changed)
 }
 
+/// Loads the stored not-taking-messages marks into `sessions`, once at Server start.
+pub async fn load_not_taking(pool: &PgPool, sessions: &Sessions) -> sqlx::Result<()> {
+    let ids: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM endpoints WHERE not_taking AND revoked_at IS NULL")
+            .fetch_all(pool)
+            .await?;
+    for id in ids {
+        sessions.mark_not_taking(id);
+    }
+    Ok(())
+}
+
 /// Opens an Alert for each Endpoint that has been Offline past its threshold, and resolves the
 /// open Alerts of Endpoints that are Online again (or no longer alerting). Notifies the
 /// Environment's recipients who still have access: a dashboard Notification each, and with
@@ -226,7 +240,7 @@ pub async fn check_offline_alerts<'a>(
     let links = links.into();
     let candidates: Vec<AlertCandidate> = sqlx::query_as(
         "SELECT e.id, e.environment_id, env.name AS environment_name, e.hostname, e.last_seen_at, e.alerts_enabled,
-                e.revoked_at IS NOT NULL AS revoked,
+                e.revoked_at IS NOT NULL AS revoked, e.not_taking,
                 coalesce(e.offline_threshold_minutes, env.offline_threshold_minutes)
                     AS threshold_minutes,
                 a.id AS alert_id, a.last_seen_at AS alert_last_seen_at,
@@ -248,6 +262,13 @@ pub async fn check_offline_alerts<'a>(
     for c in candidates {
         let online = sessions.is_online(c.id);
         let settled = sessions.is_settled(c.id, now);
+        if settled && c.not_taking {
+            // Outside `tx`: not every branch below commits. A failure retries next tick.
+            sqlx::query("UPDATE endpoints SET not_taking = false WHERE id = $1")
+                .bind(c.id)
+                .execute(pool)
+                .await?;
+        }
         let threshold = chrono::Duration::minutes(c.threshold_minutes.into());
         let mut tx = pool.begin().await?;
         // (kind, last_seen_at, offline_seconds) of the Notification to send, if any.
@@ -2387,6 +2408,86 @@ mod tests {
             .await,
             0
         );
+    }
+
+    async fn not_taking(pool: &PgPool, ep: Uuid) -> bool {
+        sqlx::query_scalar("SELECT not_taking FROM endpoints WHERE id = $1")
+            .bind(ep)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    #[sqlx::test]
+    async fn the_stored_mark_holds_the_offline_alert_across_a_restart(pool: PgPool) {
+        let (env, _, _) = alert_env(&pool).await;
+        let now = Utc::now();
+        let started = now - chrono::Duration::hours(2);
+        let ep = seen_endpoint(&pool, env, now, 60).await;
+        check_offline_alerts(&pool, &Sessions::default(), started, now, None)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE endpoints SET not_taking = true WHERE id = $1")
+            .bind(ep)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let alerts = || count(&pool, "SELECT count(*) FROM alerts WHERE kind = 1");
+        let open = || {
+            count(
+                &pool,
+                "SELECT count(*) FROM alerts WHERE resolved_at IS NULL",
+            )
+        };
+        let notes = || count(&pool, "SELECT count(*) FROM notifications");
+        assert_eq!((alerts().await, notes().await), (1, 2));
+
+        // Restart: a fresh Sessions loaded from the database.
+        let sessions = Sessions::default();
+        load_not_taking(&pool, &sessions).await.unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::channel(2);
+        sessions.register(ep, tx, 2);
+        check_offline_alerts(&pool, &sessions, started, Utc::now() + minutes(3), None)
+            .await
+            .unwrap();
+        assert_eq!((open().await, notes().await), (1, 2), "held open");
+        assert!(not_taking(&pool, ep).await);
+
+        check_offline_alerts(&pool, &sessions, started, Utc::now() + minutes(61), None)
+            .await
+            .unwrap();
+        assert_eq!((open().await, notes().await), (0, 4));
+        assert!(!not_taking(&pool, ep).await);
+    }
+
+    #[sqlx::test]
+    async fn the_startup_load_marks_only_stored_marks_of_endpoints_not_revoked(pool: PgPool) {
+        let (env, _, _) = alert_env(&pool).await;
+        let now = Utc::now();
+        let [marked, revoked, plain] = [
+            seen_endpoint(&pool, env, now, 0).await,
+            seen_endpoint(&pool, env, now, 0).await,
+            seen_endpoint(&pool, env, now, 0).await,
+        ];
+        sqlx::query("UPDATE endpoints SET not_taking = true WHERE id = ANY($1)")
+            .bind(vec![marked, revoked])
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE endpoints SET revoked_at = now() WHERE id = $1")
+            .bind(revoked)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let sessions = Sessions::default();
+        load_not_taking(&pool, &sessions).await.unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::channel(2);
+        for ep in [marked, revoked, plain] {
+            sessions.register(ep, tx.clone(), 2);
+        }
+        // Only a marked Endpoint waits out the hold after it registers.
+        let settled = [marked, revoked, plain].map(|ep| sessions.is_settled(ep, Utc::now()));
+        assert_eq!(settled, [false, true, true]);
     }
 
     #[sqlx::test]

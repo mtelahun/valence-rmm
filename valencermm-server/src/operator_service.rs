@@ -839,8 +839,8 @@ impl OperatorService for OperatorApi {
         self.require_endpoint(&operator, id).await?;
         let mut tx = self.pool.begin().await.map_err(internal)?;
         let (environment_id, hostname): (Uuid, String) = sqlx::query_as(
-            "UPDATE endpoints SET revoked_at = coalesce(revoked_at, now()) WHERE id = $1
-             RETURNING environment_id, hostname",
+            "UPDATE endpoints SET revoked_at = coalesce(revoked_at, now()), not_taking = false
+             WHERE id = $1 RETURNING environment_id, hostname",
         )
         .bind(id)
         .fetch_optional(&mut *tx)
@@ -5302,6 +5302,28 @@ mod tests {
         let (tx, rx) = tokio::sync::mpsc::channel(8);
         let reg = sessions.register(ep, tx, 2);
         (rx, reg)
+    }
+
+    #[sqlx::test]
+    async fn revoke_clears_the_stored_not_taking_mark(pool: PgPool) {
+        let (mut client, pool, _) = start_with_sessions(pool).await;
+        let token = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let ep = env_and_endpoints(&pool, &["a"]).await[0];
+        sqlx::query("UPDATE endpoints SET not_taking = true WHERE id = $1")
+            .bind(ep)
+            .execute(&pool)
+            .await
+            .unwrap();
+        client
+            .revoke_endpoint(authed(RevokeEndpointRequest { id: ep.to_string() }, &token))
+            .await
+            .unwrap();
+        let marked: bool = sqlx::query_scalar("SELECT not_taking FROM endpoints WHERE id = $1")
+            .bind(ep)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(!marked);
     }
 
     #[sqlx::test]

@@ -238,6 +238,17 @@ async fn run_session(
                 } else if full_since.get_or_insert_with(Instant::now).elapsed() > settings.offline_after {
                     // Not taking messages: end it like a silent Session.
                     sessions.mark_not_taking(endpoint_id);
+                    // Stored so the hold survives a Server restart.
+                    let store = sqlx::query(
+                        "UPDATE endpoints SET not_taking = true
+                         WHERE id = $1 AND NOT not_taking AND revoked_at IS NULL",
+                    )
+                    .bind(endpoint_id)
+                    .execute(&pool);
+                    match timeout(settings.offline_after, store).await {
+                        Ok(r) => log_err(r.map(drop)),
+                        Err(_) => eprintln!("session storage error: not-taking mark timed out"),
+                    }
                     break;
                 }
                 continue;
@@ -1720,6 +1731,23 @@ mod tests {
             assert!(Instant::now() < end, "still online");
             heartbeats(&tx, Duration::from_millis(100)).await;
         }
+    }
+
+    #[sqlx::test]
+    async fn a_session_ended_for_not_taking_messages_stores_the_mark(pool: PgPool) {
+        let h = start_with(pool, quick(1000)).await;
+        let (ep, tx, _stream) = online(&h).await;
+        // Heartbeats throughout, so only the full channel can end the Session.
+        let beat = tokio::spawn(async move { heartbeats(&tx, WAIT).await });
+        stably_full(&h, ep).await;
+        eventually(async || !h.sessions.is_online(ep)).await;
+        beat.abort();
+        let stored: bool = sqlx::query_scalar("SELECT not_taking FROM endpoints WHERE id = $1")
+            .bind(ep)
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+        assert!(stored, "the not-taking-messages mark is stored");
     }
 
     #[sqlx::test]
