@@ -5652,6 +5652,101 @@ mod tests {
     }
 
     #[sqlx::test]
+    async fn an_agent_that_does_not_read_holds_up_no_other_command(pool: PgPool) {
+        let (mut client, pool, sessions) = start_with_sessions(pool).await;
+        let token = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let eps = env_and_endpoints(&pool, &["a", "b", "c", "d"]).await;
+        let env = env_of(&pool, eps[0]).await;
+        let mut live: Vec<_> = eps[..3].iter().map(|e| online(&sessions, *e)).collect();
+        sessions.fill(eps[1]);
+        let (commands_before, audit_before) =
+            (command_count(&pool).await, audit_count(&pool).await);
+        let wait = Duration::from_secs(5);
+
+        let resp = tokio::time::timeout(
+            wait,
+            client.run_command_batch(authed(batch_req(env, vec![], "true"), &token)),
+        )
+        .await
+        .expect("a stuck Agent must not hold up the batch")
+        .unwrap()
+        .into_inner();
+        let skipped: Vec<_> = resp
+            .skipped
+            .iter()
+            .map(|s| (s.endpoint_id.as_str(), s.reason.as_str()))
+            .collect();
+        let (filled, other) = (eps[1].to_string(), eps[3].to_string());
+        assert_eq!(
+            skipped,
+            [
+                (filled.as_str(), "the Endpoint is Offline"),
+                (other.as_str(), "the Endpoint is Offline")
+            ]
+        );
+        assert_eq!(resp.commands.len(), 2);
+        for i in [0, 2] {
+            let sent = resp
+                .commands
+                .iter()
+                .find(|c| c.endpoint_id == eps[i].to_string())
+                .unwrap();
+            let got = crate::sessions::drain(&mut live[i].0);
+            assert!(
+                matches!(&got[..], [server_message::Message::Command(c)] if c.id == sent.command_id),
+                "{got:?}"
+            );
+        }
+
+        // The filled Endpoint has no Command row and no audit entry.
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM commands WHERE endpoint_id = $1")
+            .bind(eps[1])
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let audited: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit_log WHERE target_id = $1 AND action = $2",
+        )
+        .bind(eps[1])
+        .bind(crate::audit::RUN_COMMAND)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!((rows, audited), (0, 0));
+        assert_eq!(command_count(&pool).await, commands_before + 2);
+        assert_eq!(audit_count(&pool).await, audit_before + 2);
+
+        // A single Command to it fails as Offline at once, every time, and stores nothing.
+        let run = |ep: Uuid| {
+            authed(
+                RunCommandRequest {
+                    endpoint_id: ep.to_string(),
+                    interpreter: Interpreter::Sh as i32,
+                    script: "true".into(),
+                    timeout_seconds: 0,
+                    ..Default::default()
+                },
+                &token,
+            )
+        };
+        let no_session = client.run_command(run(eps[3])).await.unwrap_err();
+        let (commands_before, audit_before) =
+            (command_count(&pool).await, audit_count(&pool).await);
+        for _ in 0..3 {
+            let e = tokio::time::timeout(wait, client.run_command(run(eps[1])))
+                .await
+                .expect("a stuck Agent must not hold up a Command")
+                .unwrap_err();
+            assert_eq!(
+                (e.code(), e.message()),
+                (no_session.code(), no_session.message())
+            );
+        }
+        assert_eq!(command_count(&pool).await, commands_before);
+        assert_eq!(audit_count(&pool).await, audit_before);
+    }
+
+    #[sqlx::test]
     async fn run_command_batch_refuses_bad_requests_and_non_members(pool: PgPool) {
         let (mut client, pool, sessions) = start_with_sessions(pool).await;
         let token = login(&mut client, "admin", PASSWORD).await.unwrap();

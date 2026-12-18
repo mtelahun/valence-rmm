@@ -168,7 +168,8 @@ impl Sessions {
                 ProcessListRequest { request_id },
             )),
         };
-        match outbound.send(Ok(request)).await {
+        // Full (the Agent is not reading) or closed: Offline at once.
+        match outbound.try_send(Ok(request)) {
             Err(_) => Err(LiveError::Offline),
             Ok(()) => match tokio::time::timeout(wait, rx).await {
                 Ok(Ok(processes)) => Ok(processes),
@@ -211,7 +212,8 @@ impl Sessions {
                 CheckUpdatesRequest { request_id },
             )),
         };
-        match outbound.send(Ok(request)).await {
+        // Full (the Agent is not reading) or closed: Offline at once.
+        match outbound.try_send(Ok(request)) {
             Err(_) => Err(LiveError::Offline),
             Ok(()) => match tokio::time::timeout(wait, rx).await {
                 Ok(Ok(ok)) => Ok(ok),
@@ -329,6 +331,25 @@ mod tests {
         // The caller gives up long before the reply or the request's own timeout.
         let _ = tokio::time::timeout(short, sessions.request_process_list(ep, long)).await;
         let _ = tokio::time::timeout(short, sessions.request_check_updates(ep, long)).await;
+        assert!(sessions.pending_process_lists.lock().unwrap().is_empty());
+        assert!(sessions.pending_update_checks.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_agent_that_does_not_read_fails_live_requests_at_once() {
+        let sessions = Sessions::default();
+        let ep = Uuid::now_v7();
+        let (tx, _rx) = mpsc::channel(4);
+        let _reg = sessions.register(ep, tx, 2);
+        sessions.fill(ep);
+        let long = Duration::from_secs(60);
+        let outer = Duration::from_secs(1);
+        for _ in 0..3 {
+            let list = tokio::time::timeout(outer, sessions.request_process_list(ep, long)).await;
+            assert!(matches!(list, Ok(Err(LiveError::Offline))));
+            let check = tokio::time::timeout(outer, sessions.request_check_updates(ep, long)).await;
+            assert!(matches!(check, Ok(Err(LiveError::Offline))));
+        }
         assert!(sessions.pending_process_lists.lock().unwrap().is_empty());
         assert!(sessions.pending_update_checks.lock().unwrap().is_empty());
     }
