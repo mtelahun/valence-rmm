@@ -4127,8 +4127,18 @@ impl OperatorApi {
         .map_err(internal)?;
         let mut runs: std::collections::HashMap<_, _> =
             runs.into_iter().map(|r| (r.0, (r.1, r.2, r.3))).collect();
-        let mut policies = std::collections::HashMap::new();
         let now = Utc::now();
+        // Two days back covers every zone's "today"; later windows can only clash with those runs.
+        let run_dates: Vec<(Uuid, chrono::NaiveDate)> = sqlx::query_as(
+            "SELECT endpoint_id, run_date FROM update_policy_runs
+             WHERE endpoint_id = ANY($1) AND run_date >= $2",
+        )
+        .bind(ids)
+        .bind(now.date_naive() - chrono::Duration::days(2))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(internal)?;
+        let mut policies = std::collections::HashMap::new();
         for e in endpoints.iter_mut() {
             let Ok(id) = e.id.parse::<Uuid>() else {
                 continue;
@@ -4158,7 +4168,10 @@ impl OperatorApi {
                 end: Some(ts(w.end)),
             };
             let current = update_window::window_containing(policy, tz, now);
-            let next = update_window::next_window(policy, tz, now);
+            // One run per Endpoint per local date: a date with a run never opens another.
+            let next = update_window::next_window_unless(policy, tz, now, |d| {
+                run_dates.contains(&(id, d))
+            });
             e.scheduled_patching = Some(ScheduledPatching {
                 timezone: tz.unwrap_or(&policy.timezone).to_string(),
                 policy_enabled: policy.enabled,
@@ -11615,6 +11628,72 @@ mod tests {
         assert_eq!(instant(&utc.next_window), want(None));
         assert_ne!(instant(&nz.next_window), instant(&utc.next_window));
         assert!(nz.policy_enabled && nz.current_window.is_none() && nz.last_run.is_none());
+    }
+
+    /// A run of `state` on the local date of the otherwise-next window moves the next window to a
+    /// later date at the policy start time.
+    async fn next_window_after_a_run_on_its_date(pool: PgPool, state: i16) {
+        let (mut client, pool, _sessions) = start_with_sessions(pool).await;
+        let token = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let eps = env_and_endpoints(&pool, &["a"]).await;
+        set_policy(&pool, eps[0], true, "{1,2,3,4,5,6,7}", "02:00", "UTC").await;
+        let policy = load_update_policy(&pool, {
+            sqlx::query_scalar("SELECT environment_id FROM endpoints WHERE id = $1")
+                .bind(eps[0])
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        let first = update_window::next_window(&policy, None, Utc::now()).unwrap();
+        let run_date = first.start.date_naive();
+        sqlx::query(
+            "INSERT INTO update_policy_runs (endpoint_id, window_start, window_end, state, selection, reboot, run_date)
+             VALUES ($1, $2, $3, $4, 1, 1, $5)",
+        )
+        .bind(eps[0])
+        .bind(first.start)
+        .bind(first.end)
+        .bind(state)
+        .bind(run_date)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let sp = scheduled(&mut client, &token, eps[0]).await.unwrap();
+        let next = instant(&sp.next_window);
+        assert!(next.date_naive() > run_date);
+        assert_eq!(next.format("%H:%M").to_string(), "02:00");
+    }
+
+    #[sqlx::test]
+    async fn next_window_skips_a_date_that_already_has_a_run(pool: PgPool) {
+        next_window_after_a_run_on_its_date(pool, 3).await;
+    }
+
+    #[sqlx::test]
+    async fn next_window_skips_a_date_with_a_run_in_progress(pool: PgPool) {
+        next_window_after_a_run_on_its_date(pool, 1).await;
+    }
+
+    #[sqlx::test]
+    async fn next_window_without_a_run_is_the_plain_next_window(pool: PgPool) {
+        let (mut client, pool, _sessions) = start_with_sessions(pool).await;
+        let token = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let eps = env_and_endpoints(&pool, &["a"]).await;
+        set_policy(&pool, eps[0], true, "{1,2,3,4,5,6,7}", "02:00", "UTC").await;
+        let policy = load_update_policy(&pool, {
+            sqlx::query_scalar("SELECT environment_id FROM endpoints WHERE id = $1")
+                .bind(eps[0])
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        let want = update_window::next_window(&policy, None, Utc::now()).unwrap();
+        let sp = scheduled(&mut client, &token, eps[0]).await.unwrap();
+        assert_eq!(instant(&sp.next_window), want.start);
     }
 
     #[sqlx::test]
