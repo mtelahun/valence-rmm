@@ -229,7 +229,7 @@ fn task_name(id: &str) -> Option<String> {
 }
 
 /// What `winget list` says of one application: Some(true) when installed, None when it can't tell.
-async fn is_listed(winget_exe: &Path, id: &str) -> Option<bool> {
+pub(crate) async fn is_listed(winget_exe: &Path, id: &str) -> Option<bool> {
     let deadline = Instant::now() + LIST_TIMEOUT;
     let args = [
         "list",

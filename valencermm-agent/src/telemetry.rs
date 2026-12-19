@@ -340,13 +340,29 @@ impl SoftwareUpdatesSent {
     }
 }
 
+/// Checks the Required applications and sends the result, if there is one. False once the
+/// Session is closed.
+async fn report_required(tx: &mpsc::Sender<AgentMessage>, ids: &[String]) -> bool {
+    match crate::required_applications::check(ids).await {
+        Some(report) => tx
+            .send(message(agent_message::Message::RequiredApplications(
+                report,
+            )))
+            .await
+            .is_ok(),
+        None => true,
+    }
+}
+
 /// Sends the Inventory now, then every `every` if it changed (ignoring `collected_at`).
 /// The pending Updates and the installed software go in their own messages, also only when
-/// they changed; an unknown software list is not sent. On Windows the Software updates too.
+/// they changed; an unknown software list is not sent. On Windows the Software updates too, and
+/// the Required applications' state every time.
 pub async fn send_inventory(
     tx: mpsc::Sender<AgentMessage>,
     every: Duration,
     updates: SoftwareUpdatesSent,
+    required: Arc<[String]>,
 ) {
     let mut last: Option<Inventory> = None;
     let mut last_pending: Option<PendingUpdates> = None;
@@ -388,7 +404,7 @@ pub async fn send_inventory(
             }
             last_software = Some(items);
         }
-        if !updates.report(&tx).await {
+        if !updates.report(&tx).await || !report_required(&tx, &required).await {
             return; // Session closed.
         }
     }
@@ -401,6 +417,7 @@ pub async fn check_updates(
     tx: mpsc::Sender<AgentMessage>,
     request_id: String,
     updates: SoftwareUpdatesSent,
+    required: Arc<[String]>,
 ) {
     crate::updates::refresh().await;
     let ok = match inventory().await {
@@ -418,6 +435,7 @@ pub async fn check_updates(
         }
     };
     updates.report(&tx).await;
+    report_required(&tx, &required).await;
     let done = CheckUpdatesDone { request_id, ok };
     let _ = tx
         .send(message(agent_message::Message::CheckUpdatesDone(done)))

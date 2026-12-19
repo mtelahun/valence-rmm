@@ -362,3 +362,22 @@ enum RebootDecision {
   // Agent cannot reboot this Endpoint.
   REBOOT_DECISION_UNKNOWN = 3;
 }
+
+// What an Agent found for the Environment's Required applications (winget).
+message RequiredApplications {
+  repeated RequiredApplication items = 1;
+}
+
+message RequiredApplication {
+  string id = 1;
+  RequiredApplicationState state = 2;
+}
+
+enum RequiredApplicationState {
+  // On the Environment's list but not checked yet; never sent by an Agent.
+  REQUIRED_APPLICATION_STATE_UNSPECIFIED = 0;
+  REQUIRED_APPLICATION_STATE_PRESENT = 1;
+  REQUIRED_APPLICATION_STATE_MISSING = 2;
+  // winget could not tell (it failed, timed out or printed something unexpected).
+  REQUIRED_APPLICATION_STATE_UNKNOWN = 3;
+}

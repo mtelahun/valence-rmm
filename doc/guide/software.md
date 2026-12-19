@@ -147,6 +147,24 @@ The Server refuses, and the command exits non-zero with its message, when the in
 
 Each time an Agent connects it reports the installs it knows. A Running Software install that the Agent does not list, and that was requested over an earlier connection, ends as **Lost**: the Agent has no record of it, so it never ran it (the request was dropped) or its outcome is unknown. Lost is never shown as finished or succeeded. It frees the Endpoint, so a new install is accepted. If the Agent later sends the real outcome, that replaces Lost and is stored once. The Server does not resend a lost install. Nothing else ends an install: not a timer, a restart, or the Endpoint going Offline. An Agent older than protocol 7 sends no report, so its installs are never ended this way; update the Agent to a version that reports, and an install stuck as Running ends the next time it connects.
 
+## Required applications
+
+An Environment can list winget ids that its Windows Endpoints should have. Today this only reports: nothing is installed.
+
+```sh
+valencermm env required-apps prod --app Git.Git --app 7zip.7zip
+valencermm env required-apps prod
+```
+
+The command replaces the whole list and prints it; with no `--app` it clears the list. You need access to the Environment. A list has at most 50 ids, each 1 to 128 characters of letters, digits, `.`, `_`, `+` and `-`, not starting with `-`; duplicates count once. A refused change stores nothing. Each change has an entry in the Audit log, and the stored state of an id you drop is deleted.
+
+The Agent learns the list when it connects, so a change applies once the Agent reconnects. A Windows Endpoint with winget checks each id at every Inventory check (hourly) and on **Check now**, and reports the answers; other Endpoints do not check. `valencermm endpoint show <endpoint>` lists each application with its state:
+
+- **present**: `winget list` shows the application.
+- **missing**: winget says nothing matches.
+- **unknown**: winget failed, timed out or printed something unexpected.
+- **not yet checked**: the id is on the list but the Endpoint has not reported it yet.
+
 ## Automatic Software updates
 
 An Update policy with **Software updates** on (see [Patching](patching.md)) installs each Windows Endpoint's Software updates at the start of its window, before the Updates. The install is requested by `policy`, Holds apply, and it shows in the same lists and in the Audit log as any other. Failures, including *removed*, show only in the install's history. When the window closes first, the Server cancels the install (a cancel the Endpoint could not take is tried again once it can, and an accepted one that did not reach it is sent again when its Agent reconnects, as above), and what was cancelled is tried in the next window.

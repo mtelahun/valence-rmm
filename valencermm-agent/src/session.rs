@@ -153,10 +153,12 @@ pub async fn session_once(
         ack.watched_services,
     )));
     let software_updates = telemetry::SoftwareUpdatesSent::default();
+    let required: Arc<[String]> = ack.required_applications.into();
     let _inventory = AbortOnDrop(tokio::spawn(telemetry::send_inventory(
         tx.clone(),
         interval_or(ack.inventory_interval, 3600),
         software_updates.clone(),
+        required.clone(),
     )));
 
     let mut heartbeat = interval(heartbeat_every);
@@ -208,6 +210,7 @@ pub async fn session_once(
                             tx.clone(),
                             req.request_id,
                             software_updates.clone(),
+                            required.clone(),
                         ));
                     }
                     // Runs apart from the Session; the outcome is recorded and resent.

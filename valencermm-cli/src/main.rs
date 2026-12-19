@@ -8,8 +8,8 @@ use std::time::Duration;
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use tonic::Status;
 use valencermm_proto::common::v1::{
-    Interpreter, RebootPolicy, RebootRequired, SoftwareInstallAction, UpdateResultStatus,
-    UpdateSelection,
+    Interpreter, RebootPolicy, RebootRequired, RequiredApplication, RequiredApplicationState,
+    SoftwareInstallAction, UpdateResultStatus, UpdateSelection,
 };
 use valencermm_proto::operator::v1::upgrade_software_request::Selection;
 use valencermm_proto::operator::v1::*;
@@ -19,8 +19,9 @@ use output::{
     render_alerts, render_environment_software_installs, render_notifications, render_software,
     render_software_install, render_software_installs, render_software_matches,
     render_software_update_groups, render_software_update_matches, render_software_updates,
-    render_software_upgrade, render_software_versions, render_updates, safe,
-    software_install_accepted, software_install_succeeded, time, watched_services_details, Table,
+    render_software_upgrade, render_software_versions, render_updates,
+    required_applications_details, safe, software_install_accepted, software_install_succeeded,
+    time, watched_services_details, Table,
 };
 use session::{connect, server_url, Api, Saved};
 
@@ -426,6 +427,16 @@ enum EnvCmd {
         /// Watch nothing.
         #[arg(long = "clear-watch-services", conflicts_with = "services")]
         clear: bool,
+    },
+    /// Show an Environment's Required applications (winget ids), or replace them. Agents check
+    /// each one; nothing is installed. Changes apply when the Agent reconnects.
+    RequiredApps {
+        /// Environment name or id.
+        environment: String,
+        /// A winget id, e.g. Mozilla.Firefox; repeat for more (at most 50). Replaces the list;
+        /// with none, the list is cleared.
+        #[arg(long = "app")]
+        apps: Vec<String>,
     },
     /// The Environment's Update policy: when Updates may be installed.
     Policy {
@@ -1257,6 +1268,21 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                             .into_inner();
                     }
                     println!("{}", watched_services_details(&e, json));
+                }
+                EnvCmd::RequiredApps { environment, apps } => {
+                    let environment_id = environment_id(&mut api, &environment).await?;
+                    let req = api.req(SetEnvironmentRequiredApplicationsRequest {
+                        environment_id,
+                        package_manager: "winget".into(),
+                        ids: apps,
+                    });
+                    let e = api
+                        .client
+                        .set_environment_required_applications(req)
+                        .await
+                        .map_err(status)?
+                        .into_inner();
+                    println!("{}", required_applications_details(&e, json));
                 }
                 EnvCmd::Policy { command } => match command {
                     PolicyCmd::Show { environment } => {
@@ -3297,6 +3323,22 @@ fn scheduled_fields(sp: &ScheduledPatching) -> [(&'static str, String); 2] {
     [("next window", next), ("last scheduled result", last)]
 }
 
+/// Each Required application with its state, e.g. `A.A (present), B.B (not yet checked)`.
+fn required_applications_text(apps: &[RequiredApplication]) -> String {
+    apps.iter()
+        .map(|a| {
+            let state = match a.state() {
+                RequiredApplicationState::Present => "present",
+                RequiredApplicationState::Missing => "missing",
+                RequiredApplicationState::Unknown => "unknown",
+                RequiredApplicationState::Unspecified => "not yet checked",
+            };
+            format!("{} ({state})", a.id)
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn endpoint_fields(e: Endpoint) -> Vec<(&'static str, String)> {
     let state = compliance_state(&e);
     let compliance = e.compliance;
@@ -3379,6 +3421,12 @@ fn endpoint_fields(e: Endpoint) -> Vec<(&'static str, String)> {
             time(e.reboot_required_since.as_ref()),
         ),
     ];
+    if !e.required_applications.is_empty() {
+        fields.push((
+            "required applications",
+            required_applications_text(&e.required_applications),
+        ));
+    }
     if let Some(c) = &compliance {
         fields.push(("compliance", state));
         fields.push(("compliance reasons", compliance_reasons(c)));
@@ -4025,6 +4073,26 @@ mod tests {
         assert_eq!(get("watched services added"), "redis");
         assert_eq!(get("watched services excluded"), "sshd");
         assert_eq!(get("watched services"), "nginx, redis");
+    }
+
+    #[test]
+    fn required_applications_in_endpoint_fields() {
+        let app = |id: &str, state: RequiredApplicationState| RequiredApplication {
+            id: id.into(),
+            state: state as i32,
+        };
+        let f = endpoint_fields(Endpoint {
+            required_applications: vec![
+                app("A.A", RequiredApplicationState::Present),
+                app("B.B", RequiredApplicationState::Unspecified),
+            ],
+            ..Default::default()
+        });
+        let get = |k: &str| f.iter().find(|(n, _)| *n == k).unwrap().1.clone();
+        assert_eq!(
+            get("required applications"),
+            "A.A (present), B.B (not yet checked)"
+        );
     }
 
     #[test]

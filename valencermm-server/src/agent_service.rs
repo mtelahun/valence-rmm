@@ -115,6 +115,17 @@ impl AgentService for AgentApi {
                 .fetch_one(&self.pool)
                 .await
                 .map_err(internal)?,
+            required_applications: sqlx::query_scalar(
+                "SELECT r.ids FROM endpoints e
+                 JOIN environment_required_applications r
+                   ON r.environment_id = e.environment_id AND r.package_manager = 'winget'
+                 WHERE e.id = $1",
+            )
+            .bind(endpoint_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(internal)?
+            .unwrap_or_default(),
         };
         outbound
             .send(Ok(ServerMessage {
@@ -280,6 +291,9 @@ async fn run_session(
             }
             Some(agent_message::Message::SoftwareUpdates(list)) => {
                 log_err(ingest::software_updates(&pool, endpoint_id, &list).await)
+            }
+            Some(agent_message::Message::RequiredApplications(report)) => {
+                log_err(ingest::required_applications(&pool, endpoint_id, &report).await)
             }
             Some(agent_message::Message::CommandResult(result)) => {
                 log_err(commands::record_result(&pool, endpoint_id, &result).await)
@@ -734,6 +748,32 @@ mod tests {
             stream.message().await.unwrap().unwrap();
             assert_eq!(stored_boot_time(&h.pool, ep).await, expected);
         }
+    }
+
+    #[sqlx::test]
+    async fn hello_ack_lists_the_required_applications(pool: PgPool) {
+        let h = start(pool).await;
+        let (ep, identity) = paired_endpoint(&h).await;
+        let ack_of = |resp: Result<Streaming<ServerMessage>, Status>| async move {
+            let mut stream = resp.unwrap();
+            let m = stream.message().await.unwrap().unwrap();
+            let Some(server_message::Message::HelloAck(ack)) = m.message else {
+                panic!("expected HelloAck, got {m:?}");
+            };
+            ack.required_applications
+        };
+        let (_tx, resp) = open(&h, identity.clone(), hello(7)).await;
+        assert!(ack_of(resp).await.is_empty());
+        sqlx::query(
+            "INSERT INTO environment_required_applications (environment_id, package_manager, ids)
+             SELECT environment_id, 'winget', '{A.A,B.B}' FROM endpoints WHERE id = $1",
+        )
+        .bind(ep)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+        let (_tx, resp) = open(&h, identity, hello(7)).await;
+        assert_eq!(ack_of(resp).await, ["A.A", "B.B"]);
     }
 
     #[sqlx::test]

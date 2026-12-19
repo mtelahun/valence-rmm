@@ -59,6 +59,12 @@ service OperatorService {
   // recipients must be Operators with access to the Environment (INVALID_ARGUMENT otherwise).
   rpc SetEnvironmentAlertSettings(SetEnvironmentAlertSettingsRequest) returns (Environment);
 
+  // Replaces the Environment's Required applications for a package manager; any Operator with
+  // access to the Environment may. Only "winget" is accepted, with at most 50 valid ids
+  // (INVALID_ARGUMENT otherwise); duplicates collapse and an empty list clears it. Takes effect
+  // when the Agent reconnects.
+  rpc SetEnvironmentRequiredApplications(SetEnvironmentRequiredApplicationsRequest) returns (Environment);
+
   // The Environment's Update policy; one never configured reads as the defaults (disabled).
   // NOT_FOUND (unknown id), PERMISSION_DENIED (not a member).
   rpc GetUpdatePolicy(GetUpdatePolicyRequest) returns (UpdatePolicy);
@@ -311,6 +317,8 @@ message Environment {
   // Services the Agents report on (systemd units on Linux, Windows services, launchd system jobs
   // on macOS); a watched service not running opens an Alert.
   repeated string watched_services = 10;
+  // The Required applications for winget (Windows Endpoints), sorted.
+  repeated string required_winget_applications = 11;
 }
 
 message AlertRecipient {
@@ -319,6 +327,12 @@ message AlertRecipient {
   bool dashboard = 2;
   // Emailed a digest; needs the Server's SMTP settings and the Operator's address.
   bool email = 3;
+}
+
+message SetEnvironmentRequiredApplicationsRequest {
+  string environment_id = 1;
+  string package_manager = 2;
+  repeated string ids = 3;
 }
 
 message SetEnvironmentAlertSettingsRequest {
@@ -521,6 +535,9 @@ message Endpoint {
   optional uint32 cpu_threshold_percent = 25;
   optional uint32 memory_threshold_percent = 26;
   optional uint32 disk_threshold_percent = 27;
+  // The state of each of the Environment's Required applications; only on GetEndpoint. An id on
+  // the list with no state yet has state UNSPECIFIED (not yet checked).
+  repeated valencermm.common.v1.RequiredApplication required_applications = 28;
 }
 
 message AddEndpointTagRequest {
