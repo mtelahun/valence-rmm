@@ -180,13 +180,19 @@ pub async fn required_applications(
         .filter(|i| listed.contains(&i.id) && i.state() != RequiredApplicationState::Unspecified)
         .map(|i| (i.id.as_str(), i.state))
         .unzip();
-    sqlx::query("DELETE FROM endpoint_required_applications WHERE endpoint_id = $1")
-        .bind(endpoint_id)
-        .execute(&mut *tx)
-        .await?;
+    // Ids the Agent did not reach keep their earlier state; ids off the list lose it.
+    sqlx::query(
+        "DELETE FROM endpoint_required_applications
+         WHERE endpoint_id = $1 AND winget_id <> ALL($2::text[])",
+    )
+    .bind(endpoint_id)
+    .bind(&listed)
+    .execute(&mut *tx)
+    .await?;
     sqlx::query(
         "INSERT INTO endpoint_required_applications (endpoint_id, winget_id, state)
-         SELECT DISTINCT ON (id) $1, id, state FROM UNNEST($2::text[], $3::int[]) AS u (id, state)",
+         SELECT DISTINCT ON (id) $1, id, state FROM UNNEST($2::text[], $3::int[]) AS u (id, state)
+         ON CONFLICT (endpoint_id, winget_id) DO UPDATE SET state = EXCLUDED.state, checked_at = now()",
     )
     .bind(endpoint_id)
     .bind(&ids)
@@ -628,6 +634,35 @@ mod tests {
         )
         .await
         .unwrap();
+        assert_eq!(
+            stored().await,
+            [("A.A".to_string(), 1), ("B.B".to_string(), 3)]
+        );
+        // An empty report (the limit cut everything off) keeps the earlier state.
+        required_applications(&pool, ep, &report(&[]))
+            .await
+            .unwrap();
+        assert_eq!(stored().await.len(), 2);
+        // A later report replaces an id's state.
+        required_applications(
+            &pool,
+            ep,
+            &report(&[("A.A", RequiredApplicationState::Missing)]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            stored().await,
+            [("A.A".to_string(), 2), ("B.B".to_string(), 3)]
+        );
+        // An id no longer on the list loses its state even when not reported.
+        sqlx::query("UPDATE environment_required_applications SET ids = '{B.B}'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        required_applications(&pool, ep, &report(&[]))
+            .await
+            .unwrap();
         assert_eq!(stored().await, [("B.B".to_string(), 3)]);
     }
 

@@ -4,15 +4,16 @@
 use std::future::Future;
 use std::time::Duration;
 
-use tokio::time::{timeout_at, Instant};
+use tokio::time::Instant;
 use valencermm_proto::common::v1::{
     RequiredApplication, RequiredApplicationState, RequiredApplications,
 };
 
-use crate::software_install::{is_listed, valid_id};
+use crate::software_install::{is_listed_by, valid_id};
 use crate::winget;
 
-/// Time for the whole check, inside the Server's Check now wait (6 minutes).
+/// Time for the whole check. It is sent after Check now's Done, so it does not count against
+/// the Server's wait for that.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 fn state(listed: Option<bool>) -> RequiredApplicationState {
@@ -31,8 +32,8 @@ pub async fn check(ids: &[String]) -> Option<RequiredApplications> {
     }
     let winget_exe = &winget::locate()?;
     Some(
-        check_ids(ids, CHECK_TIMEOUT, |id| async move {
-            is_listed(winget_exe, &id).await
+        check_ids(ids, CHECK_TIMEOUT, |id, deadline| async move {
+            is_listed_by(winget_exe, &id, deadline).await
         })
         .await,
     )
@@ -42,15 +43,17 @@ pub async fn check(ids: &[String]) -> Option<RequiredApplications> {
 /// never reported as missing.
 async fn check_ids<F, Fut>(ids: &[String], limit: Duration, probe: F) -> RequiredApplications
 where
-    F: Fn(String) -> Fut,
+    F: Fn(String, Instant) -> Fut,
     Fut: Future<Output = Option<bool>>,
 {
     let deadline = Instant::now() + limit;
     let mut items = Vec::new();
     for id in ids.iter().filter(|i| valid_id(i)) {
-        let Ok(listed) = timeout_at(deadline, probe(id.clone())).await else {
+        let listed = probe(id.clone(), deadline).await;
+        // The probe gave up at the deadline (killing winget): not a result.
+        if listed.is_none() && Instant::now() >= deadline {
             break;
-        };
+        }
         items.push(RequiredApplication {
             id: id.clone(),
             state: state(listed) as i32,
@@ -90,11 +93,12 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn ids_not_reached_before_the_time_limit_are_not_reported() {
         let ids: Vec<String> = ["A.A", "B.B", "C.C"].map(String::from).to_vec();
-        let report = check_ids(&ids, Duration::from_secs(10), |id| {
+        let report = check_ids(&ids, Duration::from_secs(10), |id, deadline| {
             let hang = id == "B.B";
             async move {
                 if hang {
-                    tokio::time::sleep(Duration::from_secs(3600)).await;
+                    tokio::time::sleep_until(deadline).await;
+                    return None;
                 }
                 Some(false)
             }

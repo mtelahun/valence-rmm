@@ -411,8 +411,9 @@ pub async fn send_inventory(
 }
 
 /// Check now: refreshes metadata, re-checks, and sends Inventory and PendingUpdates if the
-/// check worked, re-checks the Software updates, then sends Done. Sent in this order on one
-/// Session, so the Server has stored the list before it sees Done.
+/// check worked, re-checks the Software updates, then sends Done, then the Required
+/// applications. Sent in this order on one Session, so the Server has stored the lists before it
+/// sees Done.
 pub async fn check_updates(
     tx: mpsc::Sender<AgentMessage>,
     request_id: String,
@@ -435,11 +436,12 @@ pub async fn check_updates(
         }
     };
     updates.report(&tx).await;
-    report_required(&tx, &required).await;
     let done = CheckUpdatesDone { request_id, ok };
     let _ = tx
         .send(message(agent_message::Message::CheckUpdatesDone(done)))
         .await;
+    // After Done, so a slow check can't hold up the Server's Check now wait.
+    report_required(&tx, &required).await;
 }
 
 fn same_apart_from_time(a: &Inventory, b: &Inventory) -> bool {
