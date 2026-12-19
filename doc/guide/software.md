@@ -91,6 +91,25 @@ Without `--wait` the command prints the request and exits 0 if the Server accept
 
 The Server refuses, and the command exits non-zero, when the Endpoint is **skipped (offline)**, **not available** (not Windows, or no winget), **rejected (busy)** (a Software install or an Update Install is running there), or, with `--all`, there is **nothing to install**. **Skipped (offline)** also covers an Endpoint that is connected but is not taking messages. A refusal starts nothing and is shown in the history. Every accepted request is in the Audit log.
 
+### Install a pinned version
+
+To install exactly one version of one application, give a **Version**. On the Endpoint's **Software** tab, type one winget id into **Install application**, type the version into **Version (optional)** and click **Install**. On an Environment, use **Version (optional)** beside the ids under **Install software**. The form stops you when a Version goes with more than one id or with **Upgrade all**.
+
+```sh
+valencermm software install web-01 Git.Git --version 2.45.0
+valencermm software install --environment prod Git.Git --version 2.45.0
+```
+
+A version is 1 to 64 letters, digits, `.`, `_`, `+` or `-`, and does not start with `-`. A Version needs exactly one id, an install (not an uninstall) and no `--all`; the Server refuses it otherwise. The Agent reads the installed version with winget first and compares only the numeric dot parts, where a missing trailing part counts as 0 (1.2 equals 1.2.0). It never downgrades and never guesses. The result is one of:
+
+- **installed** or **upgraded**: the application was not installed, or an older version was, and the requested version is now installed.
+- **already installed**: that version is already there. Nothing ran.
+- **refused (older than installed)**: a newer version is installed. Nothing ran.
+- **version not comparable**: the requested or installed version is not purely numeric (such as `2.45.0-rc1`), or the installed version could not be read. Nothing ran.
+- **version not found**: winget has no such version. This is a failure.
+
+Already installed and the two refusals are not failures. An Endpoint whose Agent is too old for pinned installs is refused with "Agent too old for pinned installs": nothing is stored or sent. Across an Environment such an Endpoint gets no entry and the others still run. A [Hold](#held-applications) on the id works as for any install: the result is **held** and nothing is sent. The Version is in the Audit log and in `valencermm software installs`.
+
 ### Held applications
 
 A winget Hold (`valencermm updates hold add --winget-id <id> ...`, see [Hold packages back](patching.md#hold-packages-back)) keeps one application out of installs and upgrades on an Endpoint or a whole Environment. The Server checks the Holds when it accepts the request, by hand, with **Upgrade all** or across an Environment: a held id is not sent to the Endpoint and its result is **held**, which is not a failure. **Upgrade all** simply skips held applications. When every id is held, the request is Finished at once and nothing runs. With `--wait`, the command exits 0 when every result is a success or held. A Hold added after a request was accepted does not stop it, and Holds do not stop an uninstall.

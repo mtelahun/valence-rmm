@@ -832,6 +832,7 @@ function Inventory({ endpoint }: { endpoint: Endpoint }) {
 function SoftwareUpdates({ id, result, idle, reload, installed, failed }: { id: string; result: ListSoftwareUpdatesResponse | undefined; idle: boolean; reload: () => void; installed: () => void; failed: (e: unknown) => void }) {
   const [selected, setSelected] = useState<string[]>([]);
   const [apps, setApps] = useState("");
+  const [version, setVersion] = useState("");
   const [removals, setRemovals] = useState("");
   const [removing, setRemoving] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -839,7 +840,7 @@ function SoftwareUpdates({ id, result, idle, reload, installed, failed }: { id: 
   const [checked, setChecked] = useState("");
   const [error, setError] = useState("");
 
-  async function request(req: { ids?: string[]; all?: boolean; action?: SoftwareInstallAction }, done?: () => void) {
+  async function request(req: { ids?: string[]; all?: boolean; action?: SoftwareInstallAction; version?: string }, done?: () => void) {
     setBusy(true);
     setError("");
     try {
@@ -878,7 +879,11 @@ function SoftwareUpdates({ id, result, idle, reload, installed, failed }: { id: 
 
   function submitApps(e: Event) {
     e.preventDefault();
-    void request({ ids: appIds }, () => setApps(""));
+    if (pinError) return;
+    void request({ ids: appIds, version: version.trim() || undefined }, () => {
+      setApps("");
+      setVersion("");
+    });
   }
 
   function submitRemovals(e: Event) {
@@ -888,7 +893,8 @@ function SoftwareUpdates({ id, result, idle, reload, installed, failed }: { id: 
     void request({ ids: removalIds, action: SoftwareInstallAction.UNINSTALL }, () => setRemovals("")).finally(() => setRemoving(false));
   }
 
-  const appIds = apps.split(/[\s,]+/).filter(Boolean);
+  const appIds = [...new Set(apps.split(/[\s,]+/).filter(Boolean))];
+  const pinError = version.trim() && appIds.length > 1 ? "A version needs exactly one winget id." : "";
   const removalIds = removals.split(/[\s,]+/).filter(Boolean);
 
   if (!result || result.state === SoftwareUpdatesState.UNSPECIFIED) {
@@ -955,7 +961,12 @@ function SoftwareUpdates({ id, result, idle, reload, installed, failed }: { id: 
             Install application{" "}
             <input value={apps} placeholder="winget ids, separated by spaces or commas" onInput={(e) => setApps(e.currentTarget.value)} />
           </label>
-          <button type="submit" disabled={busy || appIds.length === 0}>{busy && !removing ? "Installing…" : "Install"}</button>
+          <label>
+            Version (optional){" "}
+            <input value={version} placeholder="install exactly this version" onInput={(e) => setVersion(e.currentTarget.value)} />
+          </label>
+          {pinError && <p class="error" role="alert">{pinError}</p>}
+          <button type="submit" disabled={busy || appIds.length === 0 || !!pinError}>{busy && !removing ? "Installing…" : "Install"}</button>
         </form>
       )}
       {known && (
@@ -995,6 +1006,10 @@ const RESULT_KIND: Record<number, string> = {
   [SoftwareInstallResultKind.UNINSTALLED]: "uninstalled",
   [SoftwareInstallResultKind.NOT_INSTALLED]: "not installed",
   [SoftwareInstallResultKind.HELD]: "held",
+  [SoftwareInstallResultKind.ALREADY_INSTALLED]: "already installed",
+  [SoftwareInstallResultKind.REFUSED_OLDER]: "refused (older than installed)",
+  [SoftwareInstallResultKind.VERSION_NOT_COMPARABLE]: "version not comparable",
+  [SoftwareInstallResultKind.VERSION_NOT_FOUND]: "version not found",
 };
 
 function SoftwareInstalls({ id, reloads, installed, failed }: { id: string; reloads: number; installed: () => void; failed: (e: unknown) => void }) {

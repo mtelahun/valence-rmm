@@ -246,6 +246,11 @@ enum SoftwareCmd {
         /// Install on every Endpoint of this Environment (name or id).
         #[arg(long, conflicts_with = "wait")]
         environment: Option<String>,
+        /// Install exactly this version of the one id: it is installed, or upgraded to it when an
+        /// older one is there; an equal or newer one is left alone, never downgraded. Not with
+        /// --all or --upgrade.
+        #[arg(long, value_name = "VERSION", conflicts_with_all = ["all", "upgrade"])]
+        version: Option<String>,
         /// Upgrade this winget id (exact, including case) on every Endpoint that lists a Software
         /// update for it; needs --environment or --everywhere.
         #[arg(
@@ -1785,6 +1790,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     all,
                     wait,
                     environment,
+                    version,
                     upgrade,
                     everywhere,
                 },
@@ -1814,6 +1820,9 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     anyhow::bail!("give ids or --all, not both");
                 }
                 let ids: Vec<String> = endpoint.into_iter().chain(ids).collect();
+                if version.is_some() && ids.len() != 1 {
+                    anyhow::bail!("--version needs exactly one id");
+                }
                 let environment_id = environment_id(&mut api, &environment).await?;
                 let r = api
                     .client
@@ -1823,6 +1832,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                         all,
                         action: SoftwareInstallAction::Install as i32,
                         uninstall_ids: Vec::new(),
+                        version,
                     }))
                     .await
                     .map_err(status)?
@@ -1836,6 +1846,9 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             let Some(endpoint) = endpoint else {
                 anyhow::bail!("give an Endpoint or --environment");
             };
+            if version.is_some() && ids.len() != 1 {
+                anyhow::bail!("--version needs exactly one id");
+            }
             let endpoint_id = endpoint_by_ref(&mut api, &endpoint).await?.id;
             let r = api
                 .client
@@ -1844,6 +1857,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     ids,
                     all,
                     action: SoftwareInstallAction::Install as i32,
+                    version,
                 }))
                 .await
                 .map_err(status)?
@@ -1894,6 +1908,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     ids,
                     all: false,
                     action: SoftwareInstallAction::Uninstall as i32,
+                    version: None,
                 }))
                 .await
                 .map_err(status)?
@@ -3474,6 +3489,7 @@ fn uninstall_on_environment_request(
         all: false,
         action: SoftwareInstallAction::Uninstall as i32,
         uninstall_ids: ids,
+        version: None,
     }
 }
 
@@ -4172,6 +4188,20 @@ mod tests {
         };
         assert!(cancel(&["web-01", "0198c6d4"]));
         assert!(!cancel(&["web-01"]));
+    }
+
+    #[test]
+    fn software_install_takes_a_version_but_not_with_all_or_upgrade() {
+        let ok = |args: &[&str]| parse(&[&["software", "install"], args].concat()).is_ok();
+        assert!(ok(&["web-01", "Git.Git", "--version", "2.45.0"]));
+        assert!(ok(&[
+            "--environment",
+            "prod",
+            "Git.Git",
+            "--version",
+            "2.45.0"
+        ]));
+        assert!(!ok(&["web-01", "--all", "--version", "2.45.0"]));
     }
 
     #[test]
