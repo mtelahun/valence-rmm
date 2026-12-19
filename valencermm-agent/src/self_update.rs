@@ -261,11 +261,10 @@ fn restart() -> anyhow::Result<()> {
 fn windows_restart_command(command: &str) -> std::io::Result<std::process::Child> {
     use std::os::windows::process::CommandExt;
 
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
-    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     std::process::Command::new(crate::system_tool::system_tool("powershell"))
         .args(["-NoProfile", "-NonInteractive", "-Command", command])
-        .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
+        .creation_flags(CREATE_NO_WINDOW)
         .spawn()
 }
 
