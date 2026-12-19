@@ -1,0 +1,597 @@
+//! Software installs on Linux: apt or dnf installs packages one at a time, by name. The task is
+//! this Agent's own `software-install-run <id>` command in a transient systemd unit, apart from the
+//! Session and the Agent service, so an Agent restart never stops it. Install only: an already
+//! installed package is never upgraded. The command lines and the output parsing are plain logic;
+//! the `Host` is what the tests replace.
+
+use std::path::Path;
+use std::time::{Duration, SystemTime};
+
+use tokio::time::Instant;
+use valencermm_proto::common::v1::{SoftwareInstallResult, SoftwareInstallResultKind as Kind};
+
+use super::{run_ids, task_name, unrun, Request, PER_APP};
+use crate::update_install::Manager;
+
+/// How long the package metadata stays fresh: at most one refresh a day.
+const REFRESH_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+/// The file in the state folder whose time is the last refresh.
+const REFRESHED: &str = "software-install-refreshed";
+/// The last lines of the package manager's output kept for a failure, and their size limit.
+const TAIL_LINES: usize = 10;
+const TAIL_BYTES: usize = 2000;
+
+/// Whether `name` is a package name that is safe to put on a command line (never led by `-`,
+/// which the package manager could read as an option). The Server checks the same.
+pub fn valid_name(name: &str) -> bool {
+    !name.starts_with('-')
+        && (1..=128).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'+' | b'-' | b'_'))
+}
+
+/// A package manager command: absolute program path comes from `system_tool` when it runs.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Command {
+    pub program: &'static str,
+    pub args: Vec<String>,
+    pub env: Vec<(&'static str, &'static str)>,
+}
+
+/// The install command for one package: never upgrades what is installed, never asks.
+pub fn install_command(manager: Manager, name: &str) -> Command {
+    let (program, args, env): (_, &[&str], _) = match manager {
+        Manager::Apt => (
+            "apt-get",
+            &[
+                "install",
+                "-y",
+                "--no-upgrade",
+                "--no-install-recommends",
+                "-o",
+                "Dpkg::Options::=--force-confold",
+            ],
+            vec![("DEBIAN_FRONTEND", "noninteractive")],
+        ),
+        _ => ("dnf", &["install", "-y"], Vec::new()),
+    };
+    let args = args.iter().map(|a| a.to_string()).chain([name.into()]);
+    Command {
+        program,
+        args: args.collect(),
+        env,
+    }
+}
+
+/// The command whose exit code says whether `name` is installed.
+pub fn installed_command(manager: Manager, name: &str) -> Command {
+    let (program, args): (_, &[&str]) = match manager {
+        Manager::Apt => ("dpkg-query", &["-W", "-f=${db:Status-Status}"]),
+        _ => ("rpm", &["-q"]),
+    };
+    Command {
+        program,
+        args: args
+            .iter()
+            .map(|a| a.to_string())
+            .chain([name.into()])
+            .collect(),
+        env: Vec::new(),
+    }
+}
+
+/// Whether the output of the install command says no package has that name. dnf4 and dnf5 both
+/// print `No match for argument`.
+pub fn not_found(manager: Manager, out: &str) -> bool {
+    match manager {
+        Manager::Apt => {
+            out.contains("Unable to locate package")
+                || out.contains("has no installation candidate")
+        }
+        _ => out.contains("No match for argument"),
+    }
+}
+
+/// The last lines of `out`, capped in size.
+pub fn tail(out: &str) -> String {
+    let lines: Vec<&str> = out.lines().filter(|l| !l.trim().is_empty()).collect();
+    let tail = lines[lines.len().saturating_sub(TAIL_LINES)..].join("\n");
+    // Keep the end, on a character boundary.
+    let start = tail.len().saturating_sub(TAIL_BYTES);
+    let start = (start..=tail.len())
+        .find(|&i| tail.is_char_boundary(i))
+        .unwrap_or(0);
+    tail[start..].to_owned()
+}
+
+/// Whether the metadata is due a refresh, given when it was last refreshed.
+pub fn refresh_due(last: Option<SystemTime>, now: SystemTime) -> bool {
+    last.is_none_or(|t| now.duration_since(t).is_ok_and(|age| age >= REFRESH_EVERY))
+}
+
+/// What a package manager run came to.
+pub enum Run {
+    /// The exit code and the output (stdout, then stderr).
+    Exited(i32, String),
+    /// The deadline passed and the process was killed.
+    TimedOut,
+    /// It could not be started.
+    Failed,
+}
+
+#[allow(async_fn_in_trait)]
+pub trait Host {
+    /// The package manager of this machine, if there is one.
+    fn manager(&self) -> Option<Manager>;
+    /// Whether something else holds the package manager's lock, or an Update Install runs.
+    async fn busy(&self, manager: Manager) -> bool;
+    /// Refreshes the package metadata, at most once a day.
+    async fn refresh(&self, manager: Manager);
+    async fn run(&self, command: &Command, deadline: Instant) -> Run;
+}
+
+fn result(name: &str, kind: Kind, error_tail: String) -> SoftwareInstallResult {
+    SoftwareInstallResult {
+        error_tail,
+        ..unrun(name, kind)
+    }
+}
+
+/// One package: busy, already installed (never upgraded), not found, or installed.
+async fn install_one<H: Host>(host: &H, manager: Manager, name: &str) -> SoftwareInstallResult {
+    // The Server checks this too; names end up on a command line run as root.
+    if !valid_name(name) {
+        return result(name, Kind::Failed, "not a valid package name".into());
+    }
+    if host.busy(manager).await {
+        return result(name, Kind::Busy, String::new());
+    }
+    let deadline = Instant::now() + Duration::from_secs(5 * 60);
+    if let Run::Exited(0, out) = host.run(&installed_command(manager, name), deadline).await {
+        // dpkg-query also exits 0 for a package that is only known (removed, config files left).
+        if manager != Manager::Apt || out.lines().next() == Some("installed") {
+            return result(name, Kind::AlreadyUpToDate, String::new());
+        }
+    }
+    let command = install_command(manager, name);
+    match host.run(&command, Instant::now() + PER_APP).await {
+        Run::Exited(0, _) => result(name, Kind::Installed, String::new()),
+        Run::Exited(_, out) if not_found(manager, &out) => {
+            result(name, Kind::NotFound, String::new())
+        }
+        Run::Exited(code, out) => {
+            result(name, Kind::Failed, format!("exit {code}\n{}", tail(&out)))
+        }
+        Run::TimedOut => result(name, Kind::TimedOut, String::new()),
+        Run::Failed => result(
+            name,
+            Kind::Failed,
+            format!("could not run {}", command.program),
+        ),
+    }
+}
+
+/// The task's work: refreshes the metadata once, then installs the requested names in order, and
+/// writes the outcome.
+pub async fn run_task<H: Host>(host: &H, task_dir: &Path, request: &Request) -> anyhow::Result<()> {
+    let manager = host.manager();
+    if let Some(manager) = manager {
+        if !host.busy(manager).await {
+            host.refresh(manager).await;
+        }
+    }
+    let name = match manager {
+        Some(Manager::Apt) => Some("apt"),
+        Some(_) => Some("dnf"),
+        None => None,
+    };
+    run_ids(task_dir, request, name, |_, package| async move {
+        match manager {
+            Some(manager) => install_one(host, manager, &package).await,
+            None => result(&package, Kind::Failed, "no apt-get or dnf found".into()),
+        }
+    })
+    .await
+}
+
+/// Starts the task in a transient systemd unit, collected when it ends. Never `--wait`: the Agent
+/// must not be tied to the install.
+pub async fn start(dir: &Path, id: &str) -> bool {
+    // A test never starts a unit.
+    let (Some(unit), Ok(exe), false) = (task_name(id), std::env::current_exe(), cfg!(test)) else {
+        return false;
+    };
+    let args = [
+        format!("--unit={unit}"),
+        "--collect".into(),
+        exe.display().to_string(),
+        "--state-dir".into(),
+        dir.display().to_string(),
+        "software-install-run".into(),
+        id.into(),
+    ];
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    matches!(
+        crate::updates::output("systemd-run", &args).await,
+        Some((0, _))
+    )
+}
+
+/// Whether the unit is running; true when that can't be told.
+pub async fn task_active(id: &str) -> bool {
+    let Some(unit) = task_name(id) else {
+        return false;
+    };
+    let unit = format!("{unit}.service");
+    let args = [
+        "show",
+        &unit,
+        "-p",
+        "LoadState",
+        "-p",
+        "ActiveState",
+        "-p",
+        "ExecMainStatus",
+    ];
+    match crate::updates::output("systemctl", &args).await {
+        Some((0, out)) => {
+            crate::update_install::parse_unit(&out) == crate::update_install::Unit::Active
+        }
+        _ => true,
+    }
+}
+
+/// The real machine.
+pub struct System {
+    refreshed: std::path::PathBuf,
+}
+
+impl System {
+    pub fn new(state_dir: &Path) -> Self {
+        Self {
+            refreshed: state_dir.join(REFRESHED),
+        }
+    }
+}
+
+impl Host for System {
+    fn manager(&self) -> Option<Manager> {
+        let has = |tool| crate::system_tool::system_tool(tool).exists();
+        if has("apt-get") {
+            Some(Manager::Apt)
+        } else {
+            has("dnf").then_some(Manager::Dnf)
+        }
+    }
+
+    async fn busy(&self, manager: Manager) -> bool {
+        use crate::update_install::{Host as _, System};
+        System.busy(manager).await.is_some() || System.may_be_running().await
+    }
+
+    async fn refresh(&self, _: Manager) {
+        let last = std::fs::metadata(&self.refreshed).and_then(|m| m.modified());
+        if refresh_due(last.ok(), SystemTime::now()) {
+            crate::updates::refresh().await;
+            let _ = std::fs::write(&self.refreshed, b"");
+        }
+    }
+
+    async fn run(&self, command: &Command, deadline: Instant) -> Run {
+        let child = tokio::process::Command::new(crate::system_tool::system_tool(command.program))
+            .args(&command.args)
+            .envs(command.env.iter().copied())
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output();
+        match tokio::time::timeout_at(deadline, child).await {
+            Ok(Ok(out)) => Run::Exited(
+                out.status.code().unwrap_or(-1),
+                format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                ),
+            ),
+            Ok(Err(_)) => Run::Failed,
+            // The dropped future killed the process.
+            Err(_) => Run::TimedOut,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+
+    #[test]
+    fn names_are_checked_like_the_servers() {
+        for ok in ["libstdc++6", "python3.12", "gcc_12", "nginx-core", "htop"] {
+            assert!(valid_name(ok), "{ok}");
+        }
+        let long = "a".repeat(129);
+        for bad in [
+            "Htop",
+            "-y",
+            "a/b",
+            "http://x/y.rpm",
+            "./x.deb",
+            "a b",
+            "",
+            "a:b",
+            "a=1",
+            &long,
+        ] {
+            assert!(!valid_name(bad), "{bad}");
+        }
+        assert!(valid_name(&"a".repeat(128)));
+    }
+
+    #[test]
+    fn apt_and_dnf_command_lines() {
+        let apt = install_command(Manager::Apt, "htop");
+        assert_eq!(apt.program, "apt-get");
+        assert_eq!(
+            apt.args,
+            [
+                "install",
+                "-y",
+                "--no-upgrade",
+                "--no-install-recommends",
+                "-o",
+                "Dpkg::Options::=--force-confold",
+                "htop"
+            ]
+        );
+        assert_eq!(apt.env, [("DEBIAN_FRONTEND", "noninteractive")]);
+        let dnf = install_command(Manager::Dnf, "htop");
+        assert_eq!(
+            (dnf.program, dnf.args),
+            (
+                "dnf",
+                vec!["install".to_owned(), "-y".into(), "htop".into()]
+            )
+        );
+        assert!(dnf.env.is_empty());
+        assert_eq!(installed_command(Manager::Dnf, "htop").args, ["-q", "htop"]);
+    }
+
+    #[test]
+    fn output_says_not_found_and_the_tail_is_capped() {
+        assert!(not_found(Manager::Apt, "E: Unable to locate package nope"));
+        assert!(not_found(
+            Manager::Dnf,
+            "Error: No match for argument: nope"
+        ));
+        assert!(!not_found(Manager::Dnf, "Error: Failed to download"));
+        let many: String = (0..50).map(|i| format!("line {i}\n")).collect();
+        let t = tail(&many);
+        assert_eq!(t.lines().count(), TAIL_LINES);
+        assert!(t.ends_with("line 49"));
+        assert!(tail(&"é".repeat(5000)).len() <= TAIL_BYTES);
+    }
+
+    #[test]
+    fn the_metadata_is_refreshed_at_most_once_a_day() {
+        let now = SystemTime::now();
+        assert!(refresh_due(None, now));
+        assert!(!refresh_due(Some(now - Duration::from_secs(3600)), now));
+        assert!(refresh_due(Some(now - REFRESH_EVERY), now));
+        assert!(!refresh_due(Some(now + Duration::from_secs(60)), now));
+    }
+
+    /// A fake machine: runs are answered in order of the command's program.
+    struct Fake {
+        manager: Option<Manager>,
+        busy: bool,
+        installed: bool,
+        install: Mutex<Option<Run>>,
+        ran: Mutex<Vec<(&'static str, Vec<String>)>>,
+        refreshed: Mutex<u32>,
+    }
+
+    impl Fake {
+        fn new(manager: Manager) -> Self {
+            Self {
+                manager: Some(manager),
+                busy: false,
+                installed: false,
+                install: Mutex::new(Some(Run::Exited(0, String::new()))),
+                ran: Mutex::new(Vec::new()),
+                refreshed: Mutex::new(0),
+            }
+        }
+
+        fn installing(self, run: Run) -> Self {
+            *self.install.lock().unwrap() = Some(run);
+            self
+        }
+
+        fn installs(&self) -> Vec<Vec<String>> {
+            let ran = self.ran.lock().unwrap();
+            ran.iter()
+                .filter(|(p, _)| matches!(*p, "apt-get" | "dnf"))
+                .map(|(_, a)| a.clone())
+                .collect()
+        }
+    }
+
+    impl Host for Fake {
+        fn manager(&self) -> Option<Manager> {
+            self.manager
+        }
+        async fn busy(&self, _: Manager) -> bool {
+            self.busy
+        }
+        async fn refresh(&self, _: Manager) {
+            *self.refreshed.lock().unwrap() += 1;
+        }
+        async fn run(&self, command: &Command, deadline: Instant) -> Run {
+            self.ran
+                .lock()
+                .unwrap()
+                .push((command.program, command.args.clone()));
+            if matches!(command.program, "dpkg-query" | "rpm") {
+                let state = if self.installed {
+                    "installed"
+                } else {
+                    "config-files"
+                };
+                return Run::Exited(if self.installed { 0 } else { 1 }, state.into());
+            }
+            // The install gets the 30 minutes.
+            assert!(deadline > Instant::now() + PER_APP - Duration::from_secs(60));
+            self.install.lock().unwrap().take().unwrap_or(Run::Failed)
+        }
+    }
+
+    async fn one(host: &Fake, name: &str) -> SoftwareInstallResult {
+        install_one(host, host.manager.unwrap(), name).await
+    }
+
+    #[tokio::test]
+    async fn a_package_is_installed_with_the_managers_command() {
+        for manager in [Manager::Apt, Manager::Dnf] {
+            let host = Fake::new(manager);
+            let r = one(&host, "htop").await;
+            assert_eq!(r.kind, Kind::Installed as i32);
+            assert_eq!(host.installs(), [install_command(manager, "htop").args]);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_installed_package_is_never_installed_again() {
+        let mut host = Fake::new(Manager::Apt);
+        host.installed = true;
+        let r = one(&host, "htop").await;
+        assert_eq!(r.kind, Kind::AlreadyUpToDate as i32);
+        assert!(host.installs().is_empty());
+    }
+
+    #[tokio::test]
+    async fn only_the_installed_state_counts_as_installed_for_apt() {
+        // dpkg-query exits 0 and prints `config-files` for a removed package.
+        struct Removed(Fake);
+        impl Host for Removed {
+            fn manager(&self) -> Option<Manager> {
+                self.0.manager()
+            }
+            async fn busy(&self, m: Manager) -> bool {
+                self.0.busy(m).await
+            }
+            async fn refresh(&self, m: Manager) {
+                self.0.refresh(m).await
+            }
+            async fn run(&self, c: &Command, d: Instant) -> Run {
+                if c.program == "dpkg-query" {
+                    return Run::Exited(0, "config-files\n".into());
+                }
+                self.0.run(c, d).await
+            }
+        }
+        let host = Removed(Fake::new(Manager::Apt));
+        let r = install_one(&host, Manager::Apt, "htop").await;
+        assert_eq!(r.kind, Kind::Installed as i32);
+    }
+
+    #[tokio::test]
+    async fn a_missing_package_is_not_found() {
+        let host = Fake::new(Manager::Apt)
+            .installing(Run::Exited(100, "E: Unable to locate package nope".into()));
+        assert_eq!(one(&host, "nope").await.kind, Kind::NotFound as i32);
+    }
+
+    #[tokio::test]
+    async fn a_failure_keeps_the_error_lines() {
+        let host = Fake::new(Manager::Dnf).installing(Run::Exited(1, "boom\nbang\n".into()));
+        let r = one(&host, "htop").await;
+        assert_eq!(r.kind, Kind::Failed as i32);
+        assert!(r.error_tail.contains("bang"));
+        let host = Fake::new(Manager::Dnf).installing(Run::Failed);
+        assert!(!one(&host, "htop").await.error_tail.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_run_over_the_deadline_times_out() {
+        let host = Fake::new(Manager::Apt).installing(Run::TimedOut);
+        assert_eq!(one(&host, "htop").await.kind, Kind::TimedOut as i32);
+    }
+
+    #[tokio::test]
+    async fn a_real_process_past_its_deadline_is_killed() {
+        let sys = System::new(Path::new("/nonexistent"));
+        let sleep = Command {
+            program: "sleep",
+            args: vec!["30".into()],
+            env: Vec::new(),
+        };
+        let started = Instant::now();
+        let run = sys
+            .run(&sleep, Instant::now() + Duration::from_millis(100))
+            .await;
+        assert!(matches!(run, Run::TimedOut));
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[tokio::test]
+    async fn a_held_lock_or_a_running_update_install_is_busy_and_runs_nothing() {
+        let mut host = Fake::new(Manager::Apt);
+        host.busy = true;
+        assert_eq!(one(&host, "htop").await.kind, Kind::Busy as i32);
+        assert!(host.ran.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_invalid_name_runs_nothing() {
+        let host = Fake::new(Manager::Apt);
+        assert_eq!(one(&host, "-y").await.kind, Kind::Failed as i32);
+        assert!(host.ran.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_task_refreshes_once_runs_each_name_and_names_the_manager() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Fake::new(Manager::Dnf);
+        let request = Request {
+            id: "0190d1a0-0000-7000-8000-000000000001".into(),
+            ids: vec!["htop".into(), "-y".into()],
+            uninstall: false,
+        };
+        run_task(&host, dir.path(), &request).await.unwrap();
+        assert_eq!(*host.refreshed.lock().unwrap(), 1);
+        let lines = super::super::read_lines(dir.path());
+        let kinds: Vec<i32> = lines.iter().map(|r| r.kind).collect();
+        assert_eq!(kinds, [Kind::Installed as i32, Kind::Failed as i32]);
+        let outcome = prost::Message::decode(
+            std::fs::read(dir.path().join("outcome.bin"))
+                .unwrap()
+                .as_slice(),
+        )
+        .map(|o: valencermm_proto::common::v1::SoftwareInstallOutcome| o)
+        .unwrap();
+        assert_eq!(outcome.package_manager.as_deref(), Some("dnf"));
+        assert!(outcome.updates.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_cancel_before_the_first_name_cancels_every_name() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(super::super::cancel_marker(dir.path()), b"").unwrap();
+        let host = Fake::new(Manager::Apt);
+        let request = Request {
+            id: "0190d1a0-0000-7000-8000-000000000001".into(),
+            ids: vec!["htop".into(), "curl".into()],
+            uninstall: false,
+        };
+        run_task(&host, dir.path(), &request).await.unwrap();
+        assert!(host.ran.lock().unwrap().is_empty());
+        let kinds: Vec<i32> = super::super::read_lines(dir.path())
+            .iter()
+            .map(|r| r.kind)
+            .collect();
+        assert_eq!(kinds, [Kind::Cancelled as i32; 2]);
+    }
+}

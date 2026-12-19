@@ -1,4 +1,5 @@
-//! Software installs on Windows: winget installs or upgrades applications one at a time. The
+//! Software installs: on Windows winget installs or upgrades applications one at a time (on Linux
+//! see `linux`, which installs packages with apt or dnf the same way). The
 //! Agent registers a one-shot scheduled task that runs as SYSTEM and runs this Agent's own
 //! `software-install-run <id>` command, apart from the Session and the Agent service, so an Agent
 //! restart never stops it. The task writes each result to `results.jsonl` as soon as it is known
@@ -24,6 +25,8 @@ use valencermm_proto::common::v1::{
 
 use crate::update_install::valid_id as valid_install_id;
 use crate::{updates, winget};
+
+mod linux;
 
 const DIR_PREFIX: &str = "software-install-";
 /// Each application gets this long; then its process tree is killed.
@@ -119,6 +122,9 @@ struct Line {
     kind: i32,
     hresult: Option<i32>,
     reboot_required: bool,
+    /// Absent in a line written before Linux installs existed.
+    #[serde(default)]
+    error_tail: String,
 }
 
 impl From<&SoftwareInstallResult> for Line {
@@ -128,6 +134,7 @@ impl From<&SoftwareInstallResult> for Line {
             kind: r.kind,
             hresult: r.hresult,
             reboot_required: r.reboot_required,
+            error_tail: r.error_tail.clone(),
         }
     }
 }
@@ -139,6 +146,7 @@ impl From<Line> for SoftwareInstallResult {
             kind: l.kind,
             hresult: l.hresult,
             reboot_required: l.reboot_required,
+            error_tail: l.error_tail,
         }
     }
 }
@@ -150,6 +158,7 @@ fn unrun(winget_id: &str, kind: Kind) -> SoftwareInstallResult {
         kind: kind as i32,
         hresult: None,
         reboot_required: false,
+        error_tail: String::new(),
     }
 }
 
@@ -221,6 +230,7 @@ fn settled(request: &Request, dir: &Path) -> SoftwareInstallOutcome {
         started_at: now(),
         finished_at: now(),
         updates: None,
+        package_manager: None,
     }
 }
 
@@ -278,6 +288,7 @@ async fn uninstall_one(
         kind: kind as i32,
         hresult,
         reboot_required,
+        error_tail: String::new(),
     }
 }
 
@@ -341,6 +352,7 @@ async fn install_one(winget_exe: &Path, logs: &Path, n: usize, id: &str) -> Soft
         kind: kind as i32,
         hresult,
         reboot_required,
+        error_tail: String::new(),
     }
 }
 
@@ -350,11 +362,18 @@ pub async fn run_task(dir: &Path, id: &str) -> anyhow::Result<()> {
     let task_dir = dir.join(format!("{DIR_PREFIX}{id}"));
     let request = read_request(&task_dir).filter(|r| r.id == id);
     let request = request.ok_or_else(|| anyhow::anyhow!("no Software install {id}"))?;
+    #[cfg(target_os = "linux")]
+    return linux::run_task(&linux::System::new(dir), &task_dir, &request).await;
+    #[cfg(not(target_os = "linux"))]
+    run_winget_task(&task_dir, &request).await
+}
+
+async fn run_winget_task(task_dir: &Path, request: &Request) -> anyhow::Result<()> {
     let logs = task_dir.join("logs");
     std::fs::create_dir_all(&logs)?;
     let winget_exe = winget::locate();
     let uninstall = request.uninstall;
-    run_ids(&task_dir, &request, |n, winget_id| {
+    run_ids(task_dir, request, None, |n, winget_id| {
         let (exe, logs) = (&winget_exe, &logs);
         async move {
             // The Server checks this too; ids end up on a command line.
@@ -371,7 +390,12 @@ pub async fn run_task(dir: &Path, id: &str) -> anyhow::Result<()> {
 /// Runs each id with `run`, writing every result as it is known. Before each application,
 /// including the first, an Operator's cancel marker ends the loop: that id and the rest are
 /// cancelled. The application already running is never interrupted.
-async fn run_ids<F, Fut>(task_dir: &Path, request: &Request, mut run: F) -> anyhow::Result<()>
+async fn run_ids<F, Fut>(
+    task_dir: &Path,
+    request: &Request,
+    package_manager: Option<&str>,
+    mut run: F,
+) -> anyhow::Result<()>
 where
     F: FnMut(usize, String) -> Fut,
     Fut: std::future::Future<Output = SoftwareInstallResult>,
@@ -398,7 +422,12 @@ where
         results: complete(&request.ids, read_lines(task_dir), cancelled),
         started_at,
         finished_at: now(),
-        updates: winget::check().await,
+        // The Linux install reports no Software updates: upgrades there are Updates.
+        updates: match package_manager {
+            None => winget::check().await,
+            Some(_) => None,
+        },
+        package_manager: package_manager.map(str::to_owned),
     };
     Ok(write_outcome(task_dir, &outcome)?)
 }
@@ -501,14 +530,21 @@ impl SoftwareInstaller {
             uninstall: req.action() == SoftwareInstallAction::Uninstall,
             ids: req.ids,
         };
-        let valid = !request.ids.is_empty() && request.ids.iter().all(|i| valid_id(i));
+        let valid_name = if cfg!(target_os = "linux") {
+            linux::valid_name
+        } else {
+            valid_id
+        };
+        let valid = !request.ids.is_empty() && request.ids.iter().all(|i| valid_name(i));
         let written = std::fs::create_dir_all(&dir)
             .and_then(|()| std::fs::write(dir.join("request.json"), serde_json::to_vec(&request)?));
         let cancelled = self.accepted.lock().unwrap().remove(&req.id) == Some(true);
         if cancelled && valid && written.is_ok() {
             write_cancel_marker(&dir);
         }
-        let started = valid && written.is_ok() && cfg!(windows) && self.start(&req.id).await;
+        // Linux installs only install: an uninstall is recorded as failed.
+        let can_run = cfg!(windows) || (cfg!(target_os = "linux") && !request.uninstall);
+        let started = valid && written.is_ok() && can_run && self.start(&req.id).await;
         if !started {
             let _ = std::fs::create_dir_all(&dir);
             let _ = write_outcome(&dir, &settled(&request, &dir));
@@ -599,7 +635,7 @@ impl SoftwareInstaller {
             return;
         }
         let _ = std::fs::remove_dir_all(dir);
-        if let Some(name) = task_name(id) {
+        if let Some(name) = task_name(id).filter(|_| cfg!(windows)) {
             // Best effort: a one-shot task stays registered after it ran.
             let _ = updates::output("schtasks", &["/Delete", "/TN", &name, "/F"]).await;
         }
@@ -607,6 +643,9 @@ impl SoftwareInstaller {
 
     /// Registers and runs the one-shot SYSTEM task.
     async fn start(&self, id: &str) -> bool {
+        if cfg!(target_os = "linux") {
+            return linux::start(&self.dir, id).await;
+        }
         let (Some(name), Ok(exe)) = (task_name(id), std::env::current_exe()) else {
             return false;
         };
@@ -626,6 +665,9 @@ impl SoftwareInstaller {
 
     /// Whether the task is queued or running; true when that can't be told.
     async fn task_active(&self, id: &str) -> bool {
+        if cfg!(target_os = "linux") {
+            return linux::task_active(id).await;
+        }
         let Some(name) = task_name(id) else {
             return false;
         };
@@ -766,6 +808,7 @@ mod tests {
             kind: Kind::Installed as i32,
             hresult: None,
             reboot_required: true,
+            error_tail: String::new(),
         };
         std::fs::write(
             dir.path().join("results.jsonl"),
@@ -825,7 +868,7 @@ mod tests {
         installer.cancel(ID);
         std::fs::remove_file(cancel_marker(&task)).unwrap();
         // The marker appears while application 1 runs; it still ends with its own result.
-        run_ids(&task, &request3(), |n, id| {
+        run_ids(&task, &request3(), None, |n, id| {
             let installer = installer.clone();
             async move {
                 if n == 0 {
@@ -854,7 +897,7 @@ mod tests {
         let installer = SoftwareInstaller::new(dir.path());
         let task = installer.task_dir(ID);
         std::fs::create_dir_all(&task).unwrap();
-        run_ids(&task, &request3(), |_, id| {
+        run_ids(&task, &request3(), None, |_, id| {
             installer.cancel(ID);
             installer.cancel(ID);
             async move { unrun(&id, Kind::Installed) }
@@ -885,7 +928,7 @@ mod tests {
             .results
             .iter()
             .all(|r| r.kind == Kind::Cancelled as i32));
-        run_ids(&task, &request3(), |_, id| async move {
+        run_ids(&task, &request3(), None, |_, id| async move {
             unrun(&id, Kind::Installed)
         })
         .await
@@ -960,7 +1003,7 @@ mod tests {
             ids: vec!["A.A".into(), "B.B".into(), "C.C".into()],
             uninstall: true,
         };
-        run_ids(&task, &request, |n, id| {
+        run_ids(&task, &request, None, |n, id| {
             let task = task.clone();
             async move {
                 if n == 0 {
@@ -1009,7 +1052,7 @@ mod tests {
         assert!(!installer.task_dir(ID).exists());
         installer
             .clone()
-            .request(install_request(&["A.A", "B.B", "C.C"]), tx)
+            .request(install_request(&["a", "b", "c"]), tx)
             .await;
         let task = installer.task_dir(ID);
         assert!(cancel_marker(&task).exists());
@@ -1020,7 +1063,7 @@ mod tests {
             .iter()
             .all(|r| r.kind == Kind::Cancelled as i32));
         // The task, had it started, runs no application.
-        run_ids(&task, &request3(), |_, _| async {
+        run_ids(&task, &request3(), None, |_, _| async {
             panic!("an application ran")
         })
         .await

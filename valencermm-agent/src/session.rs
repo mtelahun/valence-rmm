@@ -30,7 +30,7 @@ use crate::update_install::{self, Installer};
 /// 5: can cancel a Software install.
 /// 6: can uninstall applications with winget.
 /// 7: reports its installs once per Session.
-pub const PROTOCOL_VERSION: u32 = 7;
+pub const PROTOCOL_VERSION: u32 = 8;
 /// Renew the certificate when it expires within this window.
 pub const RENEW_WITHIN: Duration = Duration::from_secs(30 * 86_400);
 const RENEW_CHECK_EVERY: Duration = Duration::from_secs(86_400);

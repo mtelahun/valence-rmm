@@ -405,12 +405,14 @@ pub fn software_install_status_text(status: i32) -> &'static str {
     }
 }
 
-/// One application's result; a failed or removed one carries the HRESULT.
-pub fn software_install_result_text(r: &SoftwareInstallResult) -> String {
+/// One application's result; a failed or removed one carries the HRESULT, a failed Linux one the
+/// last error lines. On Linux (`linux`) an already installed package is not "up to date".
+pub fn software_install_result_text(r: &SoftwareInstallResult, linux: bool) -> String {
     let hresult = r.hresult.map(|h| format!(" (HRESULT 0x{:08X})", h as u32));
     let kind = match SoftwareInstallResultKind::try_from(r.kind) {
         Ok(SoftwareInstallResultKind::Installed) => "installed",
         Ok(SoftwareInstallResultKind::Upgraded) => "upgraded",
+        Ok(SoftwareInstallResultKind::AlreadyUpToDate) if linux => "already installed",
         Ok(SoftwareInstallResultKind::AlreadyUpToDate) => "already up to date",
         Ok(SoftwareInstallResultKind::NotFound) => "not found",
         Ok(SoftwareInstallResultKind::Failed) => "failed",
@@ -420,6 +422,7 @@ pub fn software_install_result_text(r: &SoftwareInstallResult) -> String {
         Ok(SoftwareInstallResultKind::Uninstalled) => "uninstalled",
         Ok(SoftwareInstallResultKind::NotInstalled) => "not installed",
         Ok(SoftwareInstallResultKind::Held) => "held",
+        Ok(SoftwareInstallResultKind::Busy) => "busy",
         _ => "unknown",
     };
     let reboot = if r.reboot_required {
@@ -427,8 +430,13 @@ pub fn software_install_result_text(r: &SoftwareInstallResult) -> String {
     } else {
         ""
     };
+    let tail: String = r
+        .error_tail
+        .lines()
+        .map(|l| format!("\n  {}", safe(l)))
+        .collect();
     format!(
-        "{}: {kind}{}{reboot}",
+        "{}: {kind}{}{reboot}{tail}",
         safe(&r.winget_id),
         hresult.unwrap_or_default()
     )
@@ -469,7 +477,7 @@ pub fn software_install_succeeded(r: &SoftwareInstallRecord) -> bool {
 fn software_install_results(r: &SoftwareInstallRecord) -> String {
     r.results
         .iter()
-        .map(software_install_result_text)
+        .map(|x| software_install_result_text(x, r.package_manager.is_some()))
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -508,6 +516,9 @@ pub fn render_software_install(r: &SoftwareInstallRecord, json: bool) -> String 
             .into(),
         ),
     ];
+    if let Some(manager) = &r.package_manager {
+        fields.push(("package manager", safe(manager)));
+    }
     if let Some(cancel) = software_install_cancel_text(r) {
         fields.push(("cancel", cancel));
     }
@@ -972,6 +983,7 @@ mod tests {
                     kind: *k as i32,
                     hresult: (*k == K::Failed).then_some(-1978335212),
                     reboot_required: *k == K::Installed,
+                    error_tail: String::new(),
                 })
                 .collect(),
             ..Default::default()
@@ -1000,7 +1012,8 @@ mod tests {
             &[K::Installed, K::Held]
         )));
         assert!(
-            software_install_result_text(&record(finished, &[K::Held]).results[0]).contains("held")
+            software_install_result_text(&record(finished, &[K::Held]).results[0], false)
+                .contains("held")
         );
         let mut uninstall = record(finished, &[K::NotInstalled]);
         uninstall.action = SoftwareInstallAction::Uninstall as i32;
@@ -1069,6 +1082,19 @@ mod tests {
         let text = render_software_install(&record(finished, &[K::Installed, K::Failed]), false);
         assert!(text.contains("A.A: installed, reboot required"), "{text}");
         assert!(text.contains("A.A: failed (HRESULT 0x8A150014)"), "{text}");
+        // A Linux record: already installed, the manager, and a failure's error lines.
+        let mut linux = record(finished, &[K::AlreadyUpToDate, K::Failed, K::Busy]);
+        linux.package_manager = Some("apt".into());
+        linux.results[1].error_tail = "E: Sub-process failed\nE: bang".into();
+        let text = render_software_install(&linux, false);
+        assert!(text.contains("A.A: already installed"), "{text}");
+        assert!(text.contains("A.A: busy"), "{text}");
+        assert!(text.contains("\n  E: bang"), "{text}");
+        assert!(text.contains("package manager  apt"), "{text}");
+        assert!(render_software_install(&linux, true).contains("\"package_manager\": \"apt\""));
+        assert!(!software_install_succeeded(&linux));
+        linux.results.truncate(1);
+        assert!(software_install_succeeded(&linux));
         let mut cancelled = record(S::Running, &[K::Installed, K::Cancelled]);
         cancelled.cancelled_by = Some("ann".into());
         cancelled.cancelled_at = Some(prost_types::Timestamp {
