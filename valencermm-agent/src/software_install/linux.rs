@@ -520,6 +520,7 @@ mod tests {
         assert_eq!(one(&host, "htop").await.kind, Kind::TimedOut as i32);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_real_process_past_its_deadline_is_killed() {
         let sys = System::new(Path::new("/nonexistent"));
