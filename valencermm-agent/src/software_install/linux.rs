@@ -22,9 +22,11 @@ const TAIL_LINES: usize = 10;
 const TAIL_BYTES: usize = 2000;
 
 /// Whether `name` is a package name that is safe to put on a command line (never led by `-`,
-/// which the package manager could read as an option). The Server checks the same.
+/// which the package manager could read as an option, nor ending in it: `apt-get install x-`
+/// removes x). The Server checks the same.
 pub fn valid_name(name: &str) -> bool {
     !name.starts_with('-')
+        && !name.ends_with('-')
         && (1..=128).contains(&name.len())
         && name
             .bytes()
@@ -49,8 +51,12 @@ pub fn install_command(manager: Manager, name: &str) -> Command {
                 "-y",
                 "--no-upgrade",
                 "--no-install-recommends",
+                "--no-remove",
                 "-o",
                 "Dpkg::Options::=--force-confold",
+                // The name is a package name, never a regular expression.
+                "-o",
+                "APT::Cmd::Pattern-Only=true",
             ],
             vec![("DEBIAN_FRONTEND", "noninteractive")],
         ),
@@ -273,8 +279,10 @@ impl Host for System {
     async fn refresh(&self, _: Manager) {
         let last = std::fs::metadata(&self.refreshed).and_then(|m| m.modified());
         if refresh_due(last.ok(), SystemTime::now()) {
-            crate::updates::refresh().await;
-            let _ = std::fs::write(&self.refreshed, b"");
+            // A failed refresh leaves no stamp, so the next install tries again.
+            if crate::updates::refresh().await {
+                let _ = std::fs::write(&self.refreshed, b"");
+            }
         }
     }
 
@@ -320,6 +328,7 @@ mod tests {
             "http://x/y.rpm",
             "./x.deb",
             "a b",
+            "nano-",
             "",
             "a:b",
             "a=1",
@@ -341,8 +350,12 @@ mod tests {
                 "-y",
                 "--no-upgrade",
                 "--no-install-recommends",
+                "--no-remove",
                 "-o",
                 "Dpkg::Options::=--force-confold",
+                // The name is a package name, never a regular expression.
+                "-o",
+                "APT::Cmd::Pattern-Only=true",
                 "htop"
             ]
         );

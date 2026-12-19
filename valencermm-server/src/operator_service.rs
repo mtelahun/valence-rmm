@@ -6204,7 +6204,7 @@ mod tests {
             id: r.id.clone(),
             results: vec![
                 result("htop", K::AlreadyUpToDate, ""),
-                result("libstdc++6", K::Failed, "E: boom"),
+                result("libstdc++6", K::Failed, "E: bo\0om"),
             ],
             package_manager: Some("apt".into()),
             ..Default::default()
@@ -6311,6 +6311,7 @@ mod tests {
             "http://x/y.rpm",
             "./x.deb",
             "a b",
+            "nano-",
             "",
             long.as_str(),
         ] {

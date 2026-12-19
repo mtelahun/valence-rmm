@@ -33,6 +33,8 @@ pub const UNINSTALL_PROTOCOL_VERSION: u32 = 6;
 pub const LINUX_INSTALL_PROTOCOL_VERSION: u32 = 8;
 const MAX_IDS: usize = 50;
 const MAX_ID_LEN: usize = 128;
+/// Most characters of a Linux install's error lines kept per result.
+const MAX_TAIL: usize = 4000;
 /// Most REMOVED ids kept per install for the application removed Alerts.
 const MAX_REMOVED_IDS: usize = 50;
 /// `SoftwareInstallResultKind`: Installed, Upgraded, Already up to date.
@@ -80,13 +82,19 @@ pub fn valid_id(id: &str) -> bool {
 }
 
 /// Whether `name` is a Linux package name that is safe to put on a command line: lowercase
-/// letters, digits and `. + - _`, never led by `-`.
+/// letters, digits and `. + - _`, never led or ended by `-`.
 pub fn valid_package_name(name: &str) -> bool {
     !name.starts_with('-')
+        && !name.ends_with('-')
         && (1..=MAX_ID_LEN).contains(&name.len())
         && name
             .bytes()
             .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'+' | b'-' | b'_'))
+}
+
+/// An Agent's error lines as stored: no NUL (Postgres refuses it) and at most `MAX_TAIL` characters.
+fn clean_tail(tail: &str) -> String {
+    tail.chars().filter(|c| *c != '\0').take(MAX_TAIL).collect()
 }
 
 /// The ids without duplicates, in order, or why they are not acceptable.
@@ -562,7 +570,7 @@ pub async fn record_outcome(
         .iter()
         .map(|r| {
             json!({"winget_id": r.winget_id, "kind": r.kind, "hresult": r.hresult,
-                   "reboot_required": r.reboot_required, "error_tail": r.error_tail})
+                   "reboot_required": r.reboot_required, "error_tail": clean_tail(&r.error_tail)})
         })
         .collect();
     let Some((ids, held)): Option<(Vec<String>, Vec<String>)> = sqlx::query_as(
@@ -583,7 +591,11 @@ pub async fn record_outcome(
         .clamp(chrono::DateTime::UNIX_EPOCH, Utc::now());
     // A Linux outcome (it names its package manager) touches neither the application removed
     // Alerts, nor Reboot required, nor the Software updates.
-    let linux = outcome.package_manager.is_some();
+    let package_manager = outcome
+        .package_manager
+        .as_deref()
+        .filter(|m| matches!(*m, "apt" | "dnf"));
+    let linux = package_manager.is_some();
     let (removed, reinstalled) = if linux {
         (Vec::new(), Vec::new())
     } else {
@@ -606,7 +618,7 @@ pub async fn record_outcome(
     .bind(SoftwareInstallStatus::Lost as i16)
     .bind(&removed)
     .bind(&reinstalled)
-    .bind(&outcome.package_manager)
+    .bind(package_manager)
     .execute(pool)
     .await?;
     if stored.rows_affected() == 0 {
