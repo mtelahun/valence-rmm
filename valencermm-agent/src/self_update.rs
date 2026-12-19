@@ -214,7 +214,13 @@ async fn check_version(new: &Path, version: &str) -> anyhow::Result<()> {
 /// back if `new` can't take its place.
 pub fn swap(exe: &Path, new: &Path) -> anyhow::Result<()> {
     let old = old_path(exe);
-    let _ = std::fs::remove_file(&old);
+    if let Err(e) = std::fs::remove_file(&old) {
+        anyhow::ensure!(
+            e.kind() == std::io::ErrorKind::NotFound,
+            "cannot remove the old binary {}: {e}",
+            old.display()
+        );
+    }
     if cfg!(windows) {
         std::fs::rename(exe, &old)?;
         if let Err(e) = std::fs::rename(new, exe) {
@@ -319,6 +325,21 @@ mod tests {
         let exe = dir.path().join("valencermm-agent");
         std::fs::write(&exe, "old").unwrap();
         assert!(swap(&exe, &staged_path(&exe)).is_err());
+        assert_eq!(std::fs::read_to_string(&exe).unwrap(), "old");
+    }
+
+    #[test]
+    fn an_old_binary_that_cannot_be_removed_stops_the_swap() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("valencermm-agent");
+        let new = staged_path(&exe);
+        let old = old_path(&exe);
+        std::fs::write(&exe, "old").unwrap();
+        std::fs::write(&new, "new").unwrap();
+        std::fs::create_dir(&old).unwrap();
+        std::fs::write(old.join("file"), "").unwrap();
+        let e = swap(&exe, &new).unwrap_err().to_string();
+        assert!(e.contains(&old.display().to_string()), "{e}");
         assert_eq!(std::fs::read_to_string(&exe).unwrap(), "old");
     }
 
