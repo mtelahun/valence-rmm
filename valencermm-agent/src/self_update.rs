@@ -245,26 +245,28 @@ fn restart() -> anyhow::Result<()> {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-
-        use crate::system_tool::system_tool;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        // The Service Control Manager leaves child processes running when the service stops,
-        // so a detached PowerShell can stop this service and start it again.
-        std::process::Command::new(system_tool("powershell"))
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                &format!("Restart-Service -Name {} -Force", service::SERVICE_NAME),
-            ])
-            .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
-            .spawn()?;
+        windows_restart_command(&format!(
+            "Restart-Service -Name {} -Force",
+            service::SERVICE_NAME
+        ))?;
         Ok(())
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     anyhow::bail!("restarting the service is not supported here")
+}
+
+/// Starts PowerShell on `command`. The Service Control Manager leaves child processes running
+/// when the service stops, so it can stop this service and start it again.
+#[cfg(windows)]
+fn windows_restart_command(command: &str) -> std::io::Result<std::process::Child> {
+    use std::os::windows::process::CommandExt;
+
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    std::process::Command::new(crate::system_tool::system_tool("powershell"))
+        .args(["-NoProfile", "-NonInteractive", "-Command", command])
+        .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
+        .spawn()
 }
 
 #[cfg(test)]
@@ -364,5 +366,68 @@ mod tests {
         }
         stop.store(true, Ordering::Relaxed);
         forkers.into_iter().for_each(|f| f.join().unwrap());
+    }
+
+    /// A service has no console, so the test runs itself again in a process without one, and
+    /// that process runs the restart command.
+    #[cfg(windows)]
+    #[test]
+    fn the_restart_command_runs_without_a_console() {
+        use std::os::windows::process::CommandExt;
+        use std::process::Stdio;
+        use std::time::{Duration, Instant};
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetConsoleWindow() -> *mut std::ffi::c_void;
+        }
+        const DIR: &str = "VALENCERMM_TEST_RESTART_DIR";
+        // Gives the test process no console; the restart command is not started with this.
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+
+        if let Some(dir) = std::env::var_os(DIR) {
+            let dir = PathBuf::from(dir);
+            // SAFETY: GetConsoleWindow takes no arguments and has no preconditions.
+            assert!(unsafe { GetConsoleWindow() }.is_null());
+            let mut child = windows_restart_command(&format!(
+                "Set-Content -LiteralPath '{}' -Value restarted",
+                dir.join("marker").display()
+            ))
+            .unwrap();
+            let start = Instant::now();
+            let ended = loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    break status.to_string();
+                }
+                if start.elapsed() > Duration::from_secs(60) {
+                    child.kill().unwrap();
+                    break "still running after 60 seconds".into();
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            };
+            std::fs::write(dir.join("ended"), ended).unwrap();
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "self_update::tests::the_restart_command_runs_without_a_console",
+            ])
+            .env(DIR, dir.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(DETACHED_PROCESS)
+            .status()
+            .unwrap();
+        assert!(status.success(), "the process without a console: {status}");
+        let ended = std::fs::read_to_string(dir.path().join("ended")).unwrap();
+        let marker = std::fs::read_to_string(dir.path().join("marker"));
+        assert!(
+            marker.as_ref().is_ok_and(|m| m.trim() == "restarted"),
+            "PowerShell ended with {ended}, marker: {marker:?}"
+        );
     }
 }
