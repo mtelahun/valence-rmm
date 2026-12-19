@@ -73,8 +73,21 @@ async fn update(
         running.display(),
         exe.display()
     );
-    install(client, req, &exe).await?;
+    // On Windows an earlier update may have swapped the binary but not restarted the service.
+    if !(cfg!(windows) && already_installed(&exe, req).await) {
+        install(client, req, &exe).await?;
+    }
     restart().await
+}
+
+/// Whether `exe` is already the binary `req` asks for, by size, SHA-256 and `--version`.
+async fn already_installed(exe: &Path, req: &AgentUpdateRequest) -> bool {
+    let Ok(binary) = tokio::fs::read(exe).await else {
+        return false;
+    };
+    let sha256 = hex::encode(Sha256::digest(&binary));
+    verify(binary.len() as u64, &sha256, req).is_ok()
+        && check_version(exe, &req.version).await.is_ok()
 }
 
 /// Downloads, checks and swaps in the new binary at `exe`. On error `exe` is unchanged.
@@ -375,6 +388,26 @@ mod tests {
         let e = swap(&exe, &new).unwrap_err().to_string();
         assert!(e.contains(&old.display().to_string()), "{e}");
         assert_eq!(std::fs::read_to_string(&exe).unwrap(), "old");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn already_installed_needs_the_version_size_and_sha256() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("agent");
+        let script = "#!/bin/sh\necho valencermm-agent 1.0.0\n";
+        std::fs::write(&bin, script).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let size = script.len() as u64;
+        let sha256 = hex::encode(Sha256::digest(script));
+        assert!(already_installed(&bin, &req(size, &sha256)).await);
+        assert!(!already_installed(&bin, &req(size + 1, &sha256)).await);
+        assert!(!already_installed(&bin, &req(size, &"0".repeat(64))).await);
+        let mut other = req(size, &sha256);
+        other.version = "1.0.1".into();
+        assert!(!already_installed(&bin, &other).await);
+        assert!(!already_installed(&dir.path().join("missing"), &req(size, &sha256)).await);
     }
 
     #[cfg(unix)]
