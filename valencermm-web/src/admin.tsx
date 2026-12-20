@@ -168,7 +168,12 @@ export function Environments({ isAdmin, selected, tab: wanted, onSessionEnded }:
           )}
         </>
       )}
-      {current && tab === "policy" && <UpdatePolicySettings key={current.id} environment={current} failed={failed} />}
+      {current && tab === "policy" && (
+        <>
+          <UpdatePolicySettings key={current.id} environment={current} failed={failed} />
+          <RequiredApplicationsSettings key={current.id} environment={current} failed={failed} />
+        </>
+      )}
       {current && isAdmin && tab === "alerts" && <AlertSettings key={current.id} environment={current} saved={load} failed={failed} />}
       {current && isAdmin && tab === "webhooks" && <Webhooks key={current.id} environment={current} failed={failed} />}
       {current && tab === "tokens" && <PairingTokens key={current.id} environment={current} failed={failed} />}
@@ -290,6 +295,38 @@ const EMPTY_POLICY: PolicyForm = {
   softwareUpdates: false,
   softwareBehindDays: "",
 };
+
+function RequiredApplicationsSettings({ environment, failed }: { environment: Environment; failed: (e: unknown) => void }) {
+  const [text, setText] = useState(environment.requiredWingetApplications.join(" "));
+  const [error, setError] = useState("");
+  const save = (e: Event) => {
+    e.preventDefault();
+    setError("");
+    const ids = [...new Set(text.split(/[\s,]+/).filter(Boolean))];
+    api
+      .setEnvironmentRequiredApplications({ environmentId: environment.id, packageManager: "winget", ids })
+      .then((r) => {
+        setText(r.requiredWingetApplications.join(" "));
+      })
+      .catch((err: unknown) => {
+        if (needsLogin(err)) failed(err);
+        else setError(message(err));
+      });
+  };
+  return (
+    <section>
+      <h3>Required applications for {environment.name}</h3>
+      <form class="stack" onSubmit={save}>
+        <label>
+          winget ids{" "}
+          <input value={text} placeholder="winget ids, separated by spaces or commas" onInput={(e) => { setText(e.currentTarget.value); }} />
+        </label>
+        <button type="submit">Save</button>
+      </form>
+      {error && <p class="error" role="alert">{error}</p>}
+    </section>
+  );
+}
 
 function UpdatePolicySettings({ environment, failed }: { environment: Environment; failed: (e: unknown) => void }) {
   const [form, setForm] = useState<PolicyForm>(EMPTY_POLICY);

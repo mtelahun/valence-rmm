@@ -221,7 +221,7 @@ The Agent learns the list when it connects, so a change applies once the Agent r
 - **unknown**: winget failed, timed out or printed something unexpected. Each id gets at most 1 minute, so one hung id does not hide the ones after it; the whole check stops after 5 minutes, and ids it did not reach keep their earlier state.
 - **not yet checked**: the id is on the list but the Endpoint has not reported it yet.
 
-**Installing missing applications.** With **Software updates** on in the Update policy, the window's automatic Software install also installs the applications reported *missing*, in the same install as the Software updates (requested by `policy`, each id once). A missing application alone is enough to start it, even when the Software updates list is empty; the other conditions of the Software install still apply. Holds apply: a held application is not sent and ends *held*. *Unknown*, *present* and *not yet checked* ids are never installed, and neither are the applications of an install you start yourself (`--all`, across an Environment or an upgrade). Only the Agent's next check (hourly or **Check now**) changes the state, so an application stays *missing* until then, and one that fails to install is tried again in every window.
+**Installing missing applications.** With **Software updates** on in the Update policy, the window's automatic Software install also installs the applications reported *missing*, in the same install as the Software updates (requested by `policy`, each id once). A missing application alone is enough to start it, even when the Software updates list is empty; the other conditions of the Software install still apply. Holds apply: a held application is not sent and ends *held*. *Unknown*, *present* and *not yet checked* ids are never installed, and neither are the applications of an install you start yourself (`--all`, across an Environment or an upgrade); only **Install missing** (see [In the web UI](#required-applications-in-the-web-ui)) installs them on request. Only the Agent's next check (hourly or **Check now**) changes the state, so an application stays *missing* until then, and one that fails to install is tried again in every window.
 
 **Behind.** An Endpoint with a missing application (not excluded, not held by a winget Hold, winget known) is Behind with the reason *required application missing*, at once, whether or not **Software updates** is on.
 
@@ -236,6 +236,14 @@ valencermm endpoint required-apps <endpoint> --clear
 ```
 
 `--exclude` replaces the Endpoint's exclusions, `--clear` empties them and without either flag the command only shows them (`--json` works as for `env required-apps`). The same limits as for the list apply, and each change has an entry in the Audit log. A change counts at once, with no Agent reconnect. The Agent still checks excluded ids, and `valencermm endpoint show` lists them as **required applications excluded**.
+
+### Required applications in the web UI
+
+**Environment list:** on the Environment's page, **Policy** tab, **Required applications** shows the list. Edit the winget ids (separated by spaces or commas) and press **Save**; the limits above apply and the Server's error shows under the field. Saving an empty field clears the list.
+
+**Endpoint:** a Windows Endpoint whose Environment has a list shows **Required applications** on its Software tab, with each id's state (*present*, *missing*, *unknown* or *not yet checked*) and the marks *excluded* and *held* (an active winget Hold on the Endpoint or its Environment). **Install missing** asks you to confirm, then starts one install of the ids that are *missing*, not excluded and not held; it is off when there are none or the Endpoint is offline or revoked. It is the only way an install you start yourself touches Required applications, and it shows in the Software installs list. **Excluded applications** edits the Endpoint's exclusions the same way as the list; **Save** with an empty field clears them.
+
+**Uninstall warning:** when an id you uninstall, from the Endpoint's Software tab or across an Environment, is on the Environment's list (in any letter case), the confirmation says it is a Required application and will be reinstalled in the next window when **Software updates** is on.
 
 ## Automatic Software updates
 

@@ -461,6 +461,9 @@ export function InstallSoftwareOnEnvironment({ environment, failed }: { environm
               <p>
                 {uninstall ? `Uninstall ${ids.join(", ")}` : upgradeAll ? "Upgrade all listed Software updates" : `Install ${ids.join(", ")}${pinned ? ` version ${version.trim()}` : ""}`} on {environment.name} ({count === 1 ? "1 Endpoint" : `${count} Endpoints`})?
               </p>
+              {uninstall && ids.some((i) => environment.requiredWingetApplications.some((a) => a.toLowerCase() === i.toLowerCase())) && (
+                <p>An id listed is a Required application and will be reinstalled in the next window when Software updates is on.</p>
+              )}
               {pinned && hold && <p>{ids[0]} will be held on {environment.name} afterwards, once an install succeeds.</p>}
               <p class="muted">Offline Endpoints, and Endpoints without winget, are skipped, never queued.</p>
               <div>
