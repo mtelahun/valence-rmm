@@ -465,7 +465,7 @@ export function InstallSoftwareOnEnvironment({ environment, failed }: { environm
                 <p>An id listed is a Required application and will be reinstalled in the next window when Software updates is on.</p>
               )}
               {pinned && hold && <p>{ids[0]} will be held on {environment.name} afterwards, once an install succeeds.</p>}
-              <p class="muted">Offline Endpoints, and Endpoints without winget, are skipped, never queued.</p>
+              <p class="muted">Offline Endpoints, and Windows Endpoints without winget, are skipped, never queued. Linux Endpoints are included, by package name.</p>
               <div>
                 <button type="button" class="danger" ref={confirmRef} aria-disabled={busy} onClick={() => void run()}>
                   {busy ? (uninstall ? "Uninstalling…" : "Installing…") : uninstall ? "Uninstall" : "Install"}
@@ -492,8 +492,8 @@ export function InstallSoftwareOnEnvironment({ environment, failed }: { environm
             >
               <textarea
                 ref={textRef}
-                aria-label="winget ids"
-                placeholder="winget ids, one per line or separated by spaces or commas"
+                aria-label="winget ids or package names"
+                placeholder="winget ids or Linux package names, one per line or separated by spaces or commas"
                 rows={3}
                 value={text}
                 disabled={upgradeAll}
@@ -573,6 +573,7 @@ export function InstallSoftwareOnEnvironment({ environment, failed }: { environm
                   {pinError}
                 </p>
               )}
+              <p class="muted">Linux Endpoints are included, by package name. Upgrade all, Version and Hold do not apply to them (upgrades are Updates; see Patching), so they show not available.</p>
             </form>
           )}
         </>

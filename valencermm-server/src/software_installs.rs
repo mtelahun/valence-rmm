@@ -94,6 +94,9 @@ pub struct NewSoftwareInstall {
     /// Whether a Linux Endpoint may take this install (a single Endpoint's install by name); else
     /// it is not available there, as for any other non-Windows Endpoint.
     pub allow_linux: bool,
+    /// An Environment fan-out: on a Linux Endpoint, what would be `Invalid` (all, a version, an id
+    /// that is not a package name) is stored as not available there, so the others still run.
+    pub fan_out: bool,
     /// A pinned install: never empty when set.
     pub version: Option<String>,
     /// Needs a `version`.
@@ -231,11 +234,21 @@ pub async fn request(
     let windows = family.as_deref() == Some("windows");
     let linux = new.allow_linux && family.as_deref() == Some("linux");
     // Explicit ids are not even checked when `all` is set.
+    let mut fan_out_refused = false;
     let explicit = if linux {
-        if new.all {
-            return Err(RequestError::Invalid("upgrades are Updates; see Patching"));
+        let names = if new.all {
+            Err(RequestError::Invalid("upgrades are Updates; see Patching"))
+        } else {
+            checked_names(new.ids.clone())
+        };
+        match names {
+            Ok(names) => names,
+            Err(_) if new.fan_out => {
+                fan_out_refused = true;
+                new.ids.clone()
+            }
+            Err(e) => return Err(e),
         }
-        checked_names(new.ids.clone())?
     } else if new.all {
         Vec::new()
     } else {
@@ -246,7 +259,9 @@ pub async fn request(
             "holding an application needs a version",
         ));
     }
-    if let Some(version) = &new.version {
+    if linux && new.fan_out && new.version.is_some() {
+        fan_out_refused = true;
+    } else if let Some(version) = &new.version {
         if linux || uninstall || new.all || explicit.len() != 1 {
             return Err(RequestError::Invalid(
                 "a pinned install needs exactly one id, not all, and an install on Windows",
@@ -265,6 +280,9 @@ pub async fn request(
         Ok::<_, RequestError>(id)
     };
 
+    if fan_out_refused {
+        return refuse(SoftwareInstallStatus::NotAvailable).await;
+    }
     let Some((outbound, token)) = sessions.sender_with_token(new.endpoint_id) else {
         return refuse(SoftwareInstallStatus::SkippedOffline).await;
     };
@@ -1219,6 +1237,7 @@ mod tests {
             action: SoftwareInstallAction::Install,
             required: false,
             allow_linux: false,
+            fan_out: false,
             version: None,
             hold: HoldAfter::No,
         };
@@ -1407,6 +1426,7 @@ mod tests {
             action: SoftwareInstallAction::Install,
             required: false,
             allow_linux: false,
+            fan_out: false,
             version: None,
             hold: HoldAfter::No,
         };
@@ -1513,6 +1533,7 @@ mod tests {
                 required,
                 action: SoftwareInstallAction::Install,
                 allow_linux: false,
+                fan_out: false,
                 version: None,
                 hold: HoldAfter::No,
             };
@@ -1563,6 +1584,7 @@ mod tests {
             action,
             required: false,
             allow_linux: false,
+            fan_out: false,
             version: Some(version.into()),
             hold: HoldAfter::No,
         };
@@ -1713,6 +1735,7 @@ mod tests {
             action: SoftwareInstallAction::Install,
             required: false,
             allow_linux: false,
+            fan_out: false,
             version: Some("2.0".into()),
             hold,
         };
@@ -1972,6 +1995,7 @@ mod tests {
                 action: SoftwareInstallAction::Install,
                 required: false,
                 allow_linux: false,
+                fan_out: false,
                 version: None,
                 hold,
             };
