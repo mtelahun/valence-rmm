@@ -31,7 +31,7 @@ use crate::operators::{
 };
 use crate::pairing;
 use crate::sessions::{LiveError, Sessions};
-use crate::software_installs::{self, NewSoftwareInstall};
+use crate::software_installs::{self, HoldAfter, NewSoftwareInstall};
 use crate::update_installs::{self, NewUpdateInstall, RequestError};
 use crate::update_policy_runs;
 use crate::update_window;
@@ -2436,6 +2436,11 @@ impl OperatorService for OperatorApi {
             required: false,
             allow_linux: true,
             version: req.version.filter(|v| !v.is_empty()),
+            hold: if req.hold {
+                HoldAfter::Own(operator.id)
+            } else {
+                HoldAfter::No
+            },
         };
         let id = match software_installs::request(&self.pool, &self.sessions, new).await {
             Ok(id) => id,
@@ -2522,6 +2527,38 @@ impl OperatorService for OperatorApi {
         } else {
             SoftwareInstallAction::Install
         };
+        let version = req.version.filter(|v| !v.is_empty());
+        // Stored before the first Endpoint is asked and armed after the last, so the Hold never
+        // holds part of its own install.
+        let intent = if req.hold {
+            let version = version.as_deref().ok_or_else(|| {
+                Status::invalid_argument("holding an application needs a version")
+            })?;
+            if uninstall || req.all || !software_installs::valid_version(version) {
+                return Err(Status::invalid_argument(
+                    "a pinned install needs exactly one id, not all, and a valid version",
+                ));
+            }
+            let checked = software_installs::checked_ids(ids.clone())
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            let [id] = checked.as_slice() else {
+                return Err(Status::invalid_argument(
+                    "a pinned install needs exactly one id, not all, and a valid version",
+                ));
+            };
+            let intent = Uuid::now_v7();
+            software_installs::store_hold_intent(
+                &self.pool,
+                (intent, environment_id, None, operator.id),
+                (id, version),
+                false,
+            )
+            .await
+            .map_err(internal)?;
+            Some(intent)
+        } else {
+            None
+        };
         let (installs, access_lost_endpoint_ids) = self
             .install_on_each(
                 &operator,
@@ -2529,9 +2566,15 @@ impl OperatorService for OperatorApi {
                 &ids,
                 req.all,
                 action,
-                req.version.filter(|v| !v.is_empty()),
+                version,
+                intent.map_or(HoldAfter::No, HoldAfter::Intent),
             )
             .await?;
+        if let Some(intent) = intent {
+            software_installs::arm_hold_intent(&self.pool, intent)
+                .await
+                .map_err(internal)?;
+        }
         Ok(Response::new(InstallSoftwareOnEnvironmentResponse {
             installs,
             access_lost_endpoint_ids,
@@ -2593,6 +2636,7 @@ impl OperatorService for OperatorApi {
                 false,
                 SoftwareInstallAction::Install,
                 None,
+                HoldAfter::No,
             )
             .await?;
         // Out of reach, unknown or deleted meanwhile: the same answer, and only the id.
@@ -2847,36 +2891,15 @@ impl OperatorService for OperatorApi {
         let os = HoldOs::try_from(r.os).unwrap_or(HoldOs::Unspecified);
         let (pattern, note) = holds::validate(os, &r.r#match, &r.note, expires_at, now)
             .map_err(Status::invalid_argument)?;
-        let id = Uuid::now_v7();
         let mut tx = self.pool.begin().await.map_err(internal)?;
-        sqlx::query(
-            "INSERT INTO holds (id, environment_id, endpoint_id, os, match_pattern, note, expires_at, created_by)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
-        )
-        .bind(id)
-        .bind(environment_id)
-        .bind(endpoint_id)
-        .bind(os as i32 as i16)
-        .bind(&pattern)
-        .bind(note)
-        .bind(expires_at)
-        .bind(&operator.username)
-        .execute(&mut *tx)
-        .await
-        .map_err(internal)?;
-        audit::record(
-            &mut *tx,
-            audit::Entry {
-                actor: &operator.username,
-                action: audit::CREATE_HOLD,
-                environment_id: Some(environment_id),
-                target_id: Some(id),
-                target_name: &pattern,
-                detail: match endpoint_id {
-                    Some(ep) => json!({ "endpoint_id": ep.to_string() }),
-                    None => json!({}),
-                },
-            },
+        let id = holds::insert(
+            &mut tx,
+            environment_id,
+            endpoint_id,
+            os,
+            (&pattern, &note),
+            expires_at,
+            &operator.username,
         )
         .await
         .map_err(internal)?;
@@ -4405,6 +4428,25 @@ pub(crate) async fn holds_for(
     Ok(rows.into_iter().map(hold_from_row).collect())
 }
 
+/// Whether the Operator is still present, not Disabled, and an Admin or a member of the
+/// Environment. One statement.
+pub(crate) async fn operator_has_access<'e>(
+    db: impl sqlx::PgExecutor<'e>,
+    operator_id: Uuid,
+    environment_id: Uuid,
+) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM operators o
+                        WHERE o.id = $1 AND o.disabled_at IS NULL
+                          AND (o.is_admin OR EXISTS (SELECT 1 FROM environment_members m
+                               WHERE m.environment_id = $2 AND m.operator_id = o.id)))",
+    )
+    .bind(operator_id)
+    .bind(environment_id)
+    .fetch_one(db)
+    .await
+}
+
 type TokenRow = (Uuid, Uuid, DateTime<Utc>, DateTime<Utc>, bool);
 
 impl OperatorApi {
@@ -4433,23 +4475,15 @@ impl OperatorApi {
     }
 
     /// Whether the Operator may still act in the Environment, read now rather than from the
-    /// request-start copy: still present, not Disabled, and an Admin or a member. One statement.
+    /// request-start copy (see `operator_has_access`).
     async fn has_access_now(
         &self,
         operator_id: Uuid,
         environment_id: Uuid,
     ) -> Result<bool, Status> {
-        sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM operators o
-                            WHERE o.id = $1 AND o.disabled_at IS NULL
-                              AND (o.is_admin OR EXISTS (SELECT 1 FROM environment_members m
-                                   WHERE m.environment_id = $2 AND m.operator_id = o.id)))",
-        )
-        .bind(operator_id)
-        .bind(environment_id)
-        .fetch_one(&self.pool)
-        .await
-        .map_err(internal)
+        operator_has_access(&self.pool, operator_id, environment_id)
+            .await
+            .map_err(internal)
     }
 
     /// Access to an Endpoint is access to its Environment. A deleted Endpoint (whose Commands
@@ -4663,6 +4697,7 @@ impl OperatorApi {
     /// and access at the start. Access is read again before each Endpoint; from the first loss on,
     /// nothing is sent and the rest are returned as the second value. An Endpoint deleted while
     /// the loop runs gets no record.
+    #[allow(clippy::too_many_arguments)]
     async fn install_on_each(
         &self,
         operator: &Operator,
@@ -4671,6 +4706,7 @@ impl OperatorApi {
         all: bool,
         action: SoftwareInstallAction,
         version: Option<String>,
+        hold: HoldAfter,
     ) -> Result<(Vec<SoftwareInstallRecord>, Vec<String>), Status> {
         let mut installs = Vec::new();
         let mut endpoints = endpoints.into_iter();
@@ -4688,6 +4724,7 @@ impl OperatorApi {
                 required: false,
                 allow_linux: false,
                 version: version.clone(),
+                hold,
             };
             match software_installs::request(&self.pool, &self.sessions, new).await {
                 Ok(id) => {
@@ -6218,6 +6255,7 @@ mod tests {
         let install = |ep: Uuid, all: bool| {
             authed(
                 InstallSoftwareRequest {
+                    hold: false,
                     endpoint_id: ep.to_string(),
                     ids: if all { vec![] } else { vec!["Git.Git".into()] },
                     all,
@@ -6356,6 +6394,7 @@ mod tests {
     ) -> Request<InstallSoftwareRequest> {
         authed(
             InstallSoftwareRequest {
+                hold: false,
                 endpoint_id: ep.to_string(),
                 ids: ids.iter().map(|i| i.to_string()).collect(),
                 all,
@@ -6586,6 +6625,7 @@ mod tests {
         let r = client
             .install_software(authed(
                 InstallSoftwareRequest {
+                    hold: false,
                     endpoint_id: ep.to_string(),
                     ids: vec!["A.A".into()],
                     all: false,
@@ -6787,6 +6827,7 @@ mod tests {
     fn uninstall_req(ep: Uuid, ids: &[&str], token: &str) -> Request<InstallSoftwareRequest> {
         authed(
             InstallSoftwareRequest {
+                hold: false,
                 endpoint_id: ep.to_string(),
                 ids: ids.iter().map(|i| i.to_string()).collect(),
                 all: false,
@@ -6900,6 +6941,7 @@ mod tests {
 
         // Busy both ways: an uninstall running refuses an install and an uninstall.
         let install = InstallSoftwareRequest {
+            hold: false,
             endpoint_id: eps[0].to_string(),
             ids: vec!["A.A".into()],
             all: false,
@@ -6927,6 +6969,7 @@ mod tests {
         let (tx, _rx1) = tokio::sync::mpsc::channel(8);
         let _reg1 = sessions.register(eps[1], tx, 6);
         let install = InstallSoftwareRequest {
+            hold: false,
             endpoint_id: eps[1].to_string(),
             ids: vec!["A.A".into()],
             all: false,
@@ -6999,6 +7042,7 @@ mod tests {
 
     fn install_on_env(env: Uuid, ids: &[&str], all: bool) -> InstallSoftwareOnEnvironmentRequest {
         InstallSoftwareOnEnvironmentRequest {
+            hold: false,
             environment_id: env.to_string(),
             ids: ids.iter().map(|i| i.to_string()).collect(),
             all,
@@ -7013,6 +7057,79 @@ mod tests {
             .fetch_one(pool)
             .await
             .unwrap()
+    }
+
+    #[sqlx::test]
+    async fn a_hold_after_an_install_needs_a_version_and_a_fan_out_arms_its_intent(pool: PgPool) {
+        let (mut client, pool, sessions) = start_with_sessions(pool).await;
+        let token = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let eps = env_and_endpoints(&pool, &["a", "b"]).await;
+        let env = env_of(&pool, eps[0]).await;
+        let mut kept = Vec::new();
+        for ep in &eps {
+            let (tx, rx) = tokio::sync::mpsc::channel(8);
+            kept.push((
+                rx,
+                sessions.register(*ep, tx, software_installs::PINNED_PROTOCOL_VERSION),
+            ));
+            windows_with_software_updates(&pool, *ep, &["Git.Git"]).await;
+        }
+        let intents = || async {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM software_install_holds")
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        };
+
+        let single = InstallSoftwareRequest {
+            hold: true,
+            endpoint_id: eps[0].to_string(),
+            ids: vec!["Git.Git".into()],
+            ..Default::default()
+        };
+        let fan_out = InstallSoftwareOnEnvironmentRequest {
+            hold: true,
+            ..install_on_env(env, &["Git.Git"], false)
+        };
+        assert_eq!(
+            client
+                .install_software(authed(single, &token))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::InvalidArgument
+        );
+        assert_eq!(
+            client
+                .install_software_on_environment(authed(fan_out.clone(), &token))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::InvalidArgument
+        );
+        assert_eq!(
+            (software_install_count(&pool).await, intents().await),
+            (0, 0)
+        );
+        assert!(kept.iter_mut().all(|(rx, _)| rx.try_recv().is_err()));
+
+        let r = client
+            .install_software_on_environment(authed(
+                InstallSoftwareOnEnvironmentRequest {
+                    version: Some("2.0".into()),
+                    ..fan_out
+                },
+                &token,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(r.installs.len(), 2);
+        let armed: Vec<bool> = sqlx::query_scalar("SELECT armed FROM software_install_holds")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(armed, [true]);
     }
 
     #[sqlx::test]
@@ -7780,22 +7897,27 @@ mod tests {
         let too_many: Vec<&str> = too_many.iter().map(String::as_str).collect();
         let mut reqs = vec![
             InstallSoftwareOnEnvironmentRequest {
+                hold: false,
                 all: true,
                 ..uninstall_on_env(env, &["Git.Git"])
             },
             InstallSoftwareOnEnvironmentRequest {
+                hold: false,
                 all: true,
                 ..uninstall_on_env(empty_env, &[])
             },
             InstallSoftwareOnEnvironmentRequest {
+                hold: false,
                 ids: vec!["Git.Git".into()],
                 ..uninstall_on_env(env, &["Git.Git"])
             },
             InstallSoftwareOnEnvironmentRequest {
+                hold: false,
                 ids: vec!["Git.Git".into()],
                 ..uninstall_on_env(env, &[])
             },
             InstallSoftwareOnEnvironmentRequest {
+                hold: false,
                 uninstall_ids: vec!["Git.Git".into()],
                 ..install_on_env(env, &["Git.Git"], false)
             },
@@ -7873,6 +7995,7 @@ mod tests {
         let install = |ids: Vec<String>, all: bool| {
             authed(
                 InstallSoftwareRequest {
+                    hold: false,
                     endpoint_id: ep.to_string(),
                     ids,
                     all,
@@ -8004,6 +8127,7 @@ mod tests {
             assert_eq!(e.code(), tonic::Code::InvalidArgument, "{bad}");
         }
         let install = |ep: Uuid, ids: &[&str], all: bool, action: i32| InstallSoftwareRequest {
+            hold: false,
             endpoint_id: ep.to_string(),
             ids: ids.iter().map(|i| i.to_string()).collect(),
             all,
@@ -8127,6 +8251,7 @@ mod tests {
         let (tx1, mut rx1) = tokio::sync::mpsc::channel(8);
         let _r1 = sessions.register(eps[1], tx1, 8);
         let request = |ids: &[&str], version: &str| InstallSoftwareOnEnvironmentRequest {
+            hold: false,
             environment_id: env.to_string(),
             ids: ids.iter().map(|i| i.to_string()).collect(),
             version: Some(version.into()),
@@ -8153,6 +8278,7 @@ mod tests {
         let old = client
             .install_software(authed(
                 InstallSoftwareRequest {
+                    hold: false,
                     endpoint_id: eps[0].to_string(),
                     ids: vec!["A.A".into()],
                     version: Some("1.0".into()),
@@ -8234,6 +8360,7 @@ mod tests {
             let first = client
                 .install_software(authed(
                     InstallSoftwareRequest {
+                        hold: false,
                         endpoint_id: eps[0].to_string(),
                         ids: vec!["A.A".into()],
                         all: false,
@@ -9901,6 +10028,7 @@ mod tests {
                     client
                         .install_software(authed(
                             InstallSoftwareRequest {
+                                hold: false,
                                 endpoint_id: ep.clone(),
                                 ids: vec!["Git.Git".into()],
                                 all: false,

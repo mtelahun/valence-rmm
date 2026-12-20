@@ -1176,6 +1176,8 @@ message InstallSoftwareRequest {
   // version below 8 is refused (FailedPrecondition), and an Environment install leaves that
   // Endpoint out.
   optional string version = 5;
+  // Create a winget Hold on the id once the pinned install succeeds; needs `version`.
+  bool hold = 6;
 }
 
 message InstallSoftwareOnEnvironmentRequest {
@@ -1198,6 +1200,8 @@ message InstallSoftwareOnEnvironmentRequest {
   // version below 8 is refused (FailedPrecondition), and an Environment install leaves that
   // Endpoint out.
   optional string version = 6;
+  // Create a winget Hold on the id once the pinned install succeeds; needs `version`.
+  bool hold = 7;
 }
 
 message InstallSoftwareOnEnvironmentResponse {

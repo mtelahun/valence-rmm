@@ -175,6 +175,8 @@ function Compliance({ endpoint }: { endpoint: Endpoint }) {
                   {r === BehindReason.LIST_STALE && `The Update list is more than ${c.staleDays} days old`}
                   {r === BehindReason.SOFTWARE_TOO_LONG &&
                     `A Software update has been pending for more than ${c.softwareBehindDays} days`}
+                  {r === BehindReason.REQUIRED_APPLICATION_MISSING &&
+                    'A Required application is missing'}
                 </li>
               ))}
             </ul>
@@ -833,6 +835,7 @@ function SoftwareUpdates({ id, result, idle, reload, installed, failed }: { id: 
   const [selected, setSelected] = useState<string[]>([]);
   const [apps, setApps] = useState("");
   const [version, setVersion] = useState("");
+  const [hold, setHold] = useState(false);
   const [removals, setRemovals] = useState("");
   const [removing, setRemoving] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -840,7 +843,7 @@ function SoftwareUpdates({ id, result, idle, reload, installed, failed }: { id: 
   const [checked, setChecked] = useState("");
   const [error, setError] = useState("");
 
-  async function request(req: { ids?: string[]; all?: boolean; action?: SoftwareInstallAction; version?: string }, done?: () => void) {
+  async function request(req: { ids?: string[]; all?: boolean; action?: SoftwareInstallAction; version?: string; hold?: boolean }, done?: () => void) {
     setBusy(true);
     setError("");
     try {
@@ -880,9 +883,10 @@ function SoftwareUpdates({ id, result, idle, reload, installed, failed }: { id: 
   function submitApps(e: Event) {
     e.preventDefault();
     if (pinError) return;
-    void request({ ids: appIds, version: version.trim() || undefined }, () => {
+    void request({ ids: appIds, version: version.trim() || undefined, hold: version.trim() !== "" && hold }, () => {
       setApps("");
       setVersion("");
+      setHold(false);
     });
   }
 
@@ -963,7 +967,13 @@ function SoftwareUpdates({ id, result, idle, reload, installed, failed }: { id: 
           </label>
           <label>
             Version (optional){" "}
-            <input value={version} placeholder="install exactly this version" onInput={(e) => setVersion(e.currentTarget.value)} />
+            <input value={version} placeholder="install exactly this version" onInput={(e) => {
+              setVersion(e.currentTarget.value);
+              if (e.currentTarget.value.trim() === "") setHold(false);
+            }} />
+          </label>
+          <label class="check">
+            <input type="checkbox" checked={hold} disabled={version.trim() === ""} onChange={(e) => setHold(e.currentTarget.checked)} /> Hold this application afterwards
           </label>
           {pinError && <p class="error" role="alert">{pinError}</p>}
           <button type="submit" disabled={busy || appIds.length === 0 || !!pinError}>{busy && !removing ? "Installing…" : "Install"}</button>

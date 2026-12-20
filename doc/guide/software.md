@@ -100,6 +100,15 @@ valencermm software install web-01 Git.Git --version 2.45.0
 valencermm software install --environment prod Git.Git --version 2.45.0
 ```
 
+To hold the application once the install succeeds, tick **Hold this application afterwards** (it needs a Version) or add `--hold`, on an Endpoint or with `--environment`:
+
+```sh
+valencermm software install web-01 Git.Git --version 2.45.0 --hold
+valencermm software install --environment prod Git.Git --version 2.45.0 --hold
+```
+
+The Hold is created when a result is **installed**, **upgraded** or **already installed**; no other result creates one. It holds the Endpoint for an install on one Endpoint and the whole Environment for an install across an Environment, matches the exact winget id, never expires, and has the note "After the pinned install of ID VERSION". It is made by you, appears in the Audit log as a created Hold, and is made once: with `--wait` it exists when the command returns. Across an Environment the Hold follows the first success after every Endpoint was asked, so it never holds part of its own install; installs already sent are not affected. A Hold that already exists at the same scope is kept and no second one is made, and none is made when you no longer have access to the Environment. Remove it like any [Hold](#held-applications) with `valencermm updates hold remove <id>`.
+
 A version is 1 to 64 letters, digits, `.`, `_`, `+` or `-`, and does not start with `-`. A Version needs exactly one id, an install (not an uninstall) and no `--all`; the Server refuses it otherwise. The Agent reads the installed version with winget first and compares only the numeric dot parts, where a missing trailing part counts as 0 (1.2 equals 1.2.0). It never downgrades and never guesses. The result is one of:
 
 - **installed** or **upgraded**: the application was not installed, or an older version was, and the requested version is now installed.
@@ -215,6 +224,8 @@ The Agent learns the list when it connects, so a change applies once the Agent r
 **Installing missing applications.** With **Software updates** on in the Update policy, the window's automatic Software install also installs the applications reported *missing*, in the same install as the Software updates (requested by `policy`, each id once). A missing application alone is enough to start it, even when the Software updates list is empty; the other conditions of the Software install still apply. Holds apply: a held application is not sent and ends *held*. *Unknown*, *present* and *not yet checked* ids are never installed, and neither are the applications of an install you start yourself (`--all`, across an Environment or an upgrade). Only the Agent's next check (hourly or **Check now**) changes the state, so an application stays *missing* until then, and one that fails to install is tried again in every window.
 
 **Behind.** An Endpoint with a missing application (not excluded, not held by a winget Hold, winget known) is Behind with the reason *required application missing*, at once, whether or not **Software updates** is on.
+
+**After upgrading.** An Environment that already has a saved Required applications list starts installing missing applications at the next Update window where **Software updates** is on, and *behind* Alerts for missing applications start straight away, also where **Software updates** is off.
 
 **Exclusions.** An Endpoint can exclude ids from the window install (and from the Behind reason), matched in any letter case:
 
