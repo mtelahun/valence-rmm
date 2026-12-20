@@ -241,8 +241,6 @@ The Agent learns the list when it connects, so a change applies once the Agent r
 
 **Behind.** An Endpoint with a missing application (not excluded, not held by a winget Hold, winget known) is Behind with the reason *required application missing*, at once, whether or not **Software updates** is on.
 
-**After upgrading.** An Environment that already has a saved Required applications list starts installing missing applications at the next Update window where **Software updates** is on, and *behind* Alerts for missing applications start straight away, also where **Software updates** is off.
-
 **Exclusions.** An Endpoint can exclude ids from the window install (and from the Behind reason), matched in any letter case:
 
 ```sh
