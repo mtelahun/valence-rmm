@@ -32,4 +32,10 @@ If you lose access to the Environment during an Environment update, sending stop
 
 The update succeeds when the Agent reconnects on the new version. It fails on the Agent's error or after 30 minutes, and at once when the Endpoint goes Offline before the update is sent or is connected but is not taking messages.
 
+On Windows, retrying an update to a version that is already installed just restarts the service. The old Agent performs the restart, and Windows Agents at 0.4.5 or older may swap the binary without restarting. If one stays on its old version after an update, run this once on the Endpoint, in PowerShell as an administrator:
+
+```powershell
+Restart-Service valencermm-agent -Force
+```
+
 Agents from before Agent updates existed cannot update themselves: update those once by hand ([deploy.md](../deploy.md#by-hand)).

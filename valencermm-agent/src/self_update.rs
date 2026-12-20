@@ -73,8 +73,21 @@ async fn update(
         running.display(),
         exe.display()
     );
-    install(client, req, &exe).await?;
-    restart()
+    // On Windows an earlier update may have swapped the binary but not restarted the service.
+    if !(cfg!(windows) && already_installed(&exe, req).await) {
+        install(client, req, &exe).await?;
+    }
+    restart().await
+}
+
+/// Whether `exe` is already the binary `req` asks for, by size, SHA-256 and `--version`.
+async fn already_installed(exe: &Path, req: &AgentUpdateRequest) -> bool {
+    let Ok(binary) = tokio::fs::read(exe).await else {
+        return false;
+    };
+    let sha256 = hex::encode(Sha256::digest(&binary));
+    verify(binary.len() as u64, &sha256, req).is_ok()
+        && check_version(exe, &req.version).await.is_ok()
 }
 
 /// Downloads, checks and swaps in the new binary at `exe`. On error `exe` is unchanged.
@@ -214,7 +227,13 @@ async fn check_version(new: &Path, version: &str) -> anyhow::Result<()> {
 /// back if `new` can't take its place.
 pub fn swap(exe: &Path, new: &Path) -> anyhow::Result<()> {
     let old = old_path(exe);
-    let _ = std::fs::remove_file(&old);
+    if let Err(e) = std::fs::remove_file(&old) {
+        anyhow::ensure!(
+            e.kind() == std::io::ErrorKind::NotFound,
+            "cannot remove the old binary {}: {e}",
+            old.display()
+        );
+    }
     if cfg!(windows) {
         std::fs::rename(exe, &old)?;
         if let Err(e) = std::fs::rename(new, exe) {
@@ -229,7 +248,7 @@ pub fn swap(exe: &Path, new: &Path) -> anyhow::Result<()> {
 }
 
 /// Restarts the service, which now runs the new binary.
-fn restart() -> anyhow::Result<()> {
+async fn restart() -> anyhow::Result<()> {
     #[cfg(target_os = "linux")]
     {
         // --no-block: systemd queues the restart, which stops this process (and this command).
@@ -245,26 +264,61 @@ fn restart() -> anyhow::Result<()> {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-
-        use crate::system_tool::system_tool;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        // The Service Control Manager leaves child processes running when the service stops,
-        // so a detached PowerShell can stop this service and start it again.
-        std::process::Command::new(system_tool("powershell"))
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                &format!("Restart-Service -Name {} -Force", service::SERVICE_NAME),
-            ])
-            .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
-            .spawn()?;
-        Ok(())
+        windows_restart(&format!(
+            "Restart-Service -Name {} -Force",
+            service::SERVICE_NAME
+        ))
+        .await
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     anyhow::bail!("restarting the service is not supported here")
+}
+
+/// Runs the restart `command`, reporting a failure in its first seconds. One that works stops
+/// this process, so a command still running after that counts as a success.
+#[cfg(windows)]
+async fn windows_restart(command: &str) -> anyhow::Result<()> {
+    use std::io::Read;
+
+    let mut child = windows_restart_command(command)
+        .map_err(|e| anyhow::anyhow!("cannot start PowerShell to restart the service: {e}"))?;
+    for _ in 0..50 {
+        if let Some(status) = child.try_wait()? {
+            // Read only now: a pending read would keep the runtime, and so the service, from
+            // stopping.
+            let mut stderr = Vec::new();
+            if let Some(mut pipe) = child.stderr.take() {
+                pipe.read_to_end(&mut stderr)?;
+            }
+            let stderr = String::from_utf8_lossy(&stderr);
+            anyhow::ensure!(
+                status.success() && stderr.trim().is_empty(),
+                "restarting the service failed ({status}): {}",
+                stderr.trim()
+            );
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    Ok(())
+}
+
+/// Starts PowerShell on `command`. The Service Control Manager leaves child processes running
+/// when the service stops, so it can stop this service and start it again.
+#[cfg(windows)]
+fn windows_restart_command(command: &str) -> std::io::Result<std::process::Child> {
+    use std::os::windows::process::CommandExt;
+
+    // A hidden console, not DETACHED_PROCESS: with no console at all, powershell.exe exits with
+    // code 0 without running the command (seen on a Windows runner, PR #394).
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    std::process::Command::new(crate::system_tool::system_tool("powershell"))
+        .args(["-NoProfile", "-NonInteractive", "-Command", command])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
 }
 
 #[cfg(test)]
@@ -321,6 +375,41 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&exe).unwrap(), "old");
     }
 
+    #[test]
+    fn an_old_binary_that_cannot_be_removed_stops_the_swap() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("valencermm-agent");
+        let new = staged_path(&exe);
+        let old = old_path(&exe);
+        std::fs::write(&exe, "old").unwrap();
+        std::fs::write(&new, "new").unwrap();
+        std::fs::create_dir(&old).unwrap();
+        std::fs::write(old.join("file"), "").unwrap();
+        let e = swap(&exe, &new).unwrap_err().to_string();
+        assert!(e.contains(&old.display().to_string()), "{e}");
+        assert_eq!(std::fs::read_to_string(&exe).unwrap(), "old");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn already_installed_needs_the_version_size_and_sha256() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("agent");
+        let script = "#!/bin/sh\necho valencermm-agent 1.0.0\n";
+        std::fs::write(&bin, script).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let size = script.len() as u64;
+        let sha256 = hex::encode(Sha256::digest(script));
+        assert!(already_installed(&bin, &req(size, &sha256)).await);
+        assert!(!already_installed(&bin, &req(size + 1, &sha256)).await);
+        assert!(!already_installed(&bin, &req(size, &"0".repeat(64))).await);
+        let mut other = req(size, &sha256);
+        other.version = "1.0.1".into();
+        assert!(!already_installed(&bin, &other).await);
+        assert!(!already_installed(&dir.path().join("missing"), &req(size, &sha256)).await);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn the_new_binary_must_say_its_version() {
@@ -364,5 +453,79 @@ mod tests {
         }
         stop.store(true, Ordering::Relaxed);
         forkers.into_iter().for_each(|f| f.join().unwrap());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_restart_command_that_fails_at_once_is_an_error() {
+        let e = windows_restart("Restart-Service -Name valencermm-no-such-service -Force")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("exit code: 1"), "{e}");
+        assert!(e.contains("valencermm-no-such-service"), "{e}");
+    }
+
+    /// A service has no console, so the test runs itself again in a process without one, and
+    /// that process runs the restart command.
+    #[cfg(windows)]
+    #[test]
+    fn the_restart_command_runs_without_a_console() {
+        use std::os::windows::process::CommandExt;
+        use std::process::Stdio;
+        use std::time::{Duration, Instant};
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetConsoleWindow() -> *mut std::ffi::c_void;
+        }
+        const DIR: &str = "VALENCERMM_TEST_RESTART_DIR";
+        // Gives the test process no console; the restart command is not started with this.
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+
+        if let Some(dir) = std::env::var_os(DIR) {
+            let dir = PathBuf::from(dir);
+            // SAFETY: GetConsoleWindow takes no arguments and has no preconditions.
+            assert!(unsafe { GetConsoleWindow() }.is_null());
+            let mut child = windows_restart_command(&format!(
+                "Set-Content -LiteralPath '{}' -Value restarted",
+                dir.join("marker").display()
+            ))
+            .unwrap();
+            let start = Instant::now();
+            let ended = loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    break status.to_string();
+                }
+                if start.elapsed() > Duration::from_secs(60) {
+                    child.kill().unwrap();
+                    break "still running after 60 seconds".into();
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            };
+            std::fs::write(dir.join("ended"), ended).unwrap();
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "self_update::tests::the_restart_command_runs_without_a_console",
+            ])
+            .env(DIR, dir.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(DETACHED_PROCESS)
+            .status()
+            .unwrap();
+        assert!(status.success(), "the process without a console: {status}");
+        let ended = std::fs::read_to_string(dir.path().join("ended")).unwrap();
+        let marker = std::fs::read_to_string(dir.path().join("marker"));
+        assert!(
+            marker.as_ref().is_ok_and(|m| m.trim() == "restarted"),
+            "PowerShell ended with {ended}, marker: {marker:?}"
+        );
     }
 }
