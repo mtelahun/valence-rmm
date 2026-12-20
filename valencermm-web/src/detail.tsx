@@ -1112,6 +1112,9 @@ const RESULT_KIND: Record<number, string> = {
   [SoftwareInstallResultKind.REFUSED_OLDER]: "refused (older than installed)",
   [SoftwareInstallResultKind.VERSION_NOT_COMPARABLE]: "version not comparable",
   [SoftwareInstallResultKind.VERSION_NOT_FOUND]: "version not found",
+  [SoftwareInstallResultKind.BUSY]: "busy",
+  [SoftwareInstallResultKind.REFUSED_PROTECTED]: "refused: protected",
+  [SoftwareInstallResultKind.REFUSED_DEPENDENTS]: "refused: would change other packages",
 };
 
 function SoftwareInstalls({ id, reloads, installed, failed }: { id: string; reloads: number; installed: () => void; failed: (e: unknown) => void }) {
@@ -1168,7 +1171,12 @@ function SoftwareInstalls({ id, reloads, installed, failed }: { id: string; relo
   function outcome(r: SoftwareInstallResult) {
     const label = RESULT_KIND[r.kind] ?? "unknown";
     const hresult = r.hresult === undefined ? "" : ` (HRESULT 0x${(r.hresult >>> 0).toString(16).toUpperCase()})`;
-    const warn = r.kind === SoftwareInstallResultKind.TIMED_OUT || r.kind === SoftwareInstallResultKind.NOT_FOUND;
+    const warn =
+      r.kind === SoftwareInstallResultKind.TIMED_OUT ||
+      r.kind === SoftwareInstallResultKind.NOT_FOUND ||
+      r.kind === SoftwareInstallResultKind.BUSY ||
+      r.kind === SoftwareInstallResultKind.REFUSED_PROTECTED ||
+      r.kind === SoftwareInstallResultKind.REFUSED_DEPENDENTS;
     const bad = r.kind === SoftwareInstallResultKind.FAILED || r.kind === SoftwareInstallResultKind.REMOVED;
     return (
       <>
@@ -1177,6 +1185,7 @@ function SoftwareInstalls({ id, reloads, installed, failed }: { id: string; relo
         {r.kind === SoftwareInstallResultKind.REMOVED && (
           <button onClick={() => void installAgain(r.wingetId)} disabled={busy}>Install again</button>
         )}
+        {r.errorTail && <pre class="muted">{r.errorTail}</pre>}
       </>
     );
   }

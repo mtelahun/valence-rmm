@@ -455,6 +455,8 @@ pub fn software_install_result_text(r: &SoftwareInstallResult, linux: bool) -> S
         Ok(SoftwareInstallResultKind::RefusedOlder) => "refused (older than installed)",
         Ok(SoftwareInstallResultKind::VersionNotComparable) => "version not comparable",
         Ok(SoftwareInstallResultKind::VersionNotFound) => "version not found",
+        Ok(SoftwareInstallResultKind::RefusedProtected) => "refused: protected",
+        Ok(SoftwareInstallResultKind::RefusedDependents) => "refused: would change other packages",
         _ => "unknown",
     };
     let reboot = if r.reboot_required {
@@ -1140,18 +1142,37 @@ mod tests {
         assert!(text.contains("A.A: installed, reboot required"), "{text}");
         assert!(text.contains("A.A: failed (HRESULT 0x8A150014)"), "{text}");
         // A Linux record: already installed, the manager, and a failure's error lines.
-        let mut linux = record(finished, &[K::AlreadyUpToDate, K::Failed, K::Busy]);
+        let mut linux = record(
+            finished,
+            &[
+                K::AlreadyUpToDate,
+                K::Failed,
+                K::Busy,
+                K::RefusedProtected,
+                K::RefusedDependents,
+            ],
+        );
         linux.package_manager = Some("apt".into());
         linux.results[1].error_tail = "E: Sub-process failed\nE: bang".into();
         let text = render_software_install(&linux, false);
         assert!(text.contains("A.A: already installed"), "{text}");
         assert!(text.contains("A.A: busy"), "{text}");
+        assert!(text.contains("A.A: refused: protected"), "{text}");
+        assert!(
+            text.contains("A.A: refused: would change other packages"),
+            "{text}"
+        );
         assert!(text.contains("\n  E: bang"), "{text}");
         assert!(text.contains("package manager  apt"), "{text}");
         assert!(render_software_install(&linux, true).contains("\"package_manager\": \"apt\""));
         assert!(!software_install_succeeded(&linux));
         linux.results.truncate(1);
         assert!(software_install_succeeded(&linux));
+        for kind in [K::RefusedProtected, K::RefusedDependents] {
+            linux.results[0].kind = kind as i32;
+            assert!(!software_install_succeeded(&linux));
+        }
+        linux.results[0].kind = K::AlreadyUpToDate as i32;
         let mut cancelled = record(S::Running, &[K::Installed, K::Cancelled]);
         cancelled.cancelled_by = Some("ann".into());
         cancelled.cancelled_at = Some(prost_types::Timestamp {
