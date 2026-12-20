@@ -111,7 +111,7 @@ fn checked_names(names: Vec<String>) -> Result<Vec<String>, RequestError> {
     checked(
         names,
         valid_package_name,
-        "a package name must be 1 to 128 characters of lowercase letters, digits, . + - _, not led by -",
+        "a package name must be 1 to 128 characters of lowercase letters, digits, . + - _, not led or ended by -",
     )
 }
 

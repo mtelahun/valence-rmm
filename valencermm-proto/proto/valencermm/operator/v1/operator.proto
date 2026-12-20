@@ -1130,7 +1130,7 @@ message InstallSoftwareRequest {
   string endpoint_id = 1;
   // winget ids: 1 to 128 characters of A-Z a-z 0-9 . _ + -, at most 50, duplicates collapsed.
   // Required unless `all`. For a Linux Endpoint, package names: 1 to 128 characters of a-z 0-9 . + - _,
-  // not led by `-`.
+  // not led or ended by `-`.
   repeated string ids = 2;
   // Every Software update the Endpoint lists now. Explicit `ids` are then ignored. Refused as
   // INVALID_ARGUMENT for a Linux Endpoint: upgrades are Updates.

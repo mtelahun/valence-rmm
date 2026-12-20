@@ -58,15 +58,29 @@ pub fn install_command(manager: Manager, name: &str) -> Command {
                 "-o",
                 "APT::Cmd::Pattern-Only=true",
             ],
-            vec![("DEBIAN_FRONTEND", "noninteractive")],
+            vec![("DEBIAN_FRONTEND", "noninteractive"), ("LC_ALL", "C")],
         ),
-        _ => ("dnf", &["install", "-y"], Vec::new()),
+        // LC_ALL=C: `not_found` reads English output.
+        _ => ("dnf", &["install", "-y"], vec![("LC_ALL", "C")]),
     };
     let args = args.iter().map(|a| a.to_string()).chain([name.into()]);
     Command {
         program,
         args: args.collect(),
         env,
+    }
+}
+
+/// dnf only: lists the names of the packages `name` matches. dnf reads `openssl-3.5.10` as a
+/// package and version, and an install of it would upgrade `openssl`, so `name` must be listed
+/// as itself.
+pub fn repoquery_command(name: &str) -> Command {
+    Command {
+        program: "dnf",
+        args: ["repoquery", "--queryformat", "%{name}\n", name]
+            .map(String::from)
+            .into(),
+        env: vec![("LC_ALL", "C")],
     }
 }
 
@@ -158,6 +172,18 @@ async fn install_one<H: Host>(host: &H, manager: Manager, name: &str) -> Softwar
         // dpkg-query also exits 0 for a package that is only known (removed, config files left).
         if manager != Manager::Apt || out.lines().next() == Some("installed") {
             return result(name, Kind::AlreadyUpToDate, String::new());
+        }
+    }
+    if manager == Manager::Dnf {
+        let command = repoquery_command(name);
+        match host.run(&command, deadline).await {
+            Run::Exited(0, out) if out.lines().any(|l| l.trim() == name) => {}
+            Run::Exited(0, _) => return result(name, Kind::NotFound, String::new()),
+            Run::Exited(code, out) => {
+                return result(name, Kind::Failed, format!("exit {code}\n{}", tail(&out)))
+            }
+            Run::TimedOut => return result(name, Kind::TimedOut, String::new()),
+            Run::Failed => return result(name, Kind::Failed, "could not run dnf".into()),
         }
     }
     let command = install_command(manager, name);
@@ -359,7 +385,10 @@ mod tests {
                 "htop"
             ]
         );
-        assert_eq!(apt.env, [("DEBIAN_FRONTEND", "noninteractive")]);
+        assert_eq!(
+            apt.env,
+            [("DEBIAN_FRONTEND", "noninteractive"), ("LC_ALL", "C")]
+        );
         let dnf = install_command(Manager::Dnf, "htop");
         assert_eq!(
             (dnf.program, dnf.args),
@@ -368,7 +397,7 @@ mod tests {
                 vec!["install".to_owned(), "-y".into(), "htop".into()]
             )
         );
-        assert!(dnf.env.is_empty());
+        assert_eq!(dnf.env, [("LC_ALL", "C")]);
         assert_eq!(installed_command(Manager::Dnf, "htop").args, ["-q", "htop"]);
     }
 
@@ -426,7 +455,7 @@ mod tests {
         fn installs(&self) -> Vec<Vec<String>> {
             let ran = self.ran.lock().unwrap();
             ran.iter()
-                .filter(|(p, _)| matches!(*p, "apt-get" | "dnf"))
+                .filter(|(p, a)| matches!(*p, "apt-get" | "dnf") && a[0] == "install")
                 .map(|(_, a)| a.clone())
                 .collect()
         }
@@ -454,6 +483,12 @@ mod tests {
                     "config-files"
                 };
                 return Run::Exited(if self.installed { 0 } else { 1 }, state.into());
+            }
+            if command.args[0] == "repoquery" {
+                // dnf lists the package a `name-version` matches under its own name.
+                let name = command.args.last().unwrap();
+                let listed = name.split_once("-3").map_or(name.as_str(), |(n, _)| n);
+                return Run::Exited(0, format!("{listed}\n"));
             }
             // The install gets the 30 minutes.
             assert!(deadline > Instant::now() + PER_APP - Duration::from_secs(60));
@@ -525,6 +560,18 @@ mod tests {
         assert!(r.error_tail.contains("bang"));
         let host = Fake::new(Manager::Dnf).installing(Run::Failed);
         assert!(!one(&host, "htop").await.error_tail.is_empty());
+    }
+
+    #[tokio::test]
+    async fn dnf_never_gets_a_name_with_a_version() {
+        let host = Fake::new(Manager::Dnf);
+        assert_eq!(
+            one(&host, "openssl-3.5.10").await.kind,
+            Kind::NotFound as i32
+        );
+        assert!(host.installs().is_empty());
+        assert_eq!(one(&host, "openssl").await.kind, Kind::Installed as i32);
+        assert_eq!(host.installs().len(), 1);
     }
 
     #[tokio::test]

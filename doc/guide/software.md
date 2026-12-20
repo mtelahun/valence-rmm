@@ -106,7 +106,7 @@ valencermm software installs web-01                # the history, newest first
 valencermm software cancel web-01 <install-id>
 ```
 
-A name is 1 to 128 lowercase letters, digits, `.`, `+`, `-` or `_`, and does not start or end with `-`; uppercase letters, `/`, `:`, `=`, spaces, URLs and file paths are refused. `--all` and `--upgrade` are refused with "upgrades are Updates; see Patching". Software updates do not need to be known for a Linux Endpoint.
+A name is 1 to 128 lowercase letters, digits, `.`, `+`, `-` or `_`, and does not start or end with `-`; uppercase letters, `/`, `:`, `=`, spaces, URLs and file paths are refused. `--all` is refused with "upgrades are Updates; see Patching". `--upgrade` does not cover Linux Endpoints: with `--environment` or `--everywhere` it skips them as not available. Software updates do not need to be known for a Linux Endpoint.
 
 The Agent refreshes the package metadata (at most once a day), then runs `apt-get install` or `dnf install` as root for one name at a time, in order, giving each 30 minutes. The record shows which package manager ran. Each name ends in one of these results:
 
