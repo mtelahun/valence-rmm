@@ -1,31 +1,50 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 - 2026-12-20
 
 ### Upgrading
 
-- Environments that already have a saved Required applications list start installing the
-  missing applications at the next Update window where Software updates is on, and a *behind*
-  Alert for a missing application opens straight away, whatever the Software updates setting.
+- Upgrade the Server before the CLI. An older Server ignores `--version` and `--hold` on
+  `valencermm software install` and installs the newest version.
+- Required applications, pinned installs, and Linux Software installs and uninstalls need Agents
+  at this version.
+- Windows Agents at 0.4.5 or older may swap in the new binary without restarting. If one stays
+  on its old version after an update, run `Restart-Service valencermm-agent -Force` on it once,
+  in PowerShell as an administrator.
 
 ### Added
 
-- Linux Software installs in the web UI and across an Environment: a Linux Endpoint's Software tab has
-  Install application, Uninstall application and Software installs, and an Environment's Install
-  software and uninstall include Linux Endpoints. Upgrade all, a Version and ids that are not package
-  names show **not available** for them, and the other Endpoints still run.
+- Required applications: list winget ids for an Environment on its policy tab or with
+  `valencermm env required-apps <env> --app <id>`. Windows Agents report each one as present,
+  missing or unknown, shown on the Endpoint's Software tab and in `valencermm endpoint show`.
 - Install missing Required applications in the Update window, together with the Software
-  updates, unless held or excluded. An Endpoint excludes ids with
-  `valencermm endpoint required-apps <endpoint> --exclude <id>`. A missing Required application
-  makes an Endpoint Behind (reason *required application missing*).
+  updates, when Software updates is on, unless held or excluded. An Endpoint excludes ids on its
+  Software tab or with `valencermm endpoint required-apps <endpoint> --exclude <id>`. A missing
+  Required application makes an Endpoint Behind (reason *required application missing*) and can
+  open a *behind* Alert straight away, whatever the Software updates setting.
 - The Environment's Overview tab shows how many Endpoints are missing a Required application.
+- Install one exact version of a winget application, on an Endpoint or across an Environment:
+  the Version field in the web UI, or `valencermm software install <endpoint> <id> --version <v>`.
+  The Agent never downgrades. **Hold this application afterwards**, or `--hold`, holds it once
+  the install succeeds.
+- Install packages by name on Linux Endpoints with apt or dnf:
+  `valencermm software install <endpoint> <name>...`. Installs only; upgrades are still Updates.
 - Uninstall packages on Linux Endpoints with apt or dnf: `valencermm software uninstall <endpoint> <name>...`.
   Essential and protected packages end **refused: protected**, and an uninstall that would also
   remove or install other packages is refused and lists them. Linux installs and uninstalls report
   **reboot required** on the result and mark the Endpoint. The Agent never reboots.
+- Linux Software installs in the web UI and across an Environment: a Linux Endpoint's Software tab has
+  Install application, Uninstall application and Software installs, and an Environment's Install
+  software and uninstall include Linux Endpoints. Upgrade all, a Version and ids that are not package
+  names show **not available** for them, and the other Endpoints still run.
 
 ### Fixed
 
+- The Windows Agent restarts its service after an Agent update. A restart that fails at once is
+  reported, and retrying an update that is already installed only restarts the service.
+- The next Update window shown for an Endpoint or an Environment skips a date that already had a
+  run.
+- An Endpoint whose Agent stopped taking messages keeps its offline Alert across a Server restart.
 - Update Installs on dnf no longer mark an Endpoint for reboot when the `needs-restarting` check fails (a missing plugin or unreachable repositories); only its "Reboot is required" answer does.
 - An Endpoint no longer shows Offline because the Server took longer than the silence limit to store one of its Agent's messages.
 
