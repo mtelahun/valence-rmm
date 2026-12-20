@@ -1137,8 +1137,9 @@ message InstallSoftwareRequest {
   // speaks protocol version 6 or later; otherwise the record is refused as not available.
   valencermm.common.v1.SoftwareInstallAction action = 4;
   // A pinned install: 1 to 64 characters of A-Z a-z 0-9 . - _ +, not starting with -. Needs exactly
-  // one id, not `all`, and an install; Endpoints whose Agent speaks protocol version below 8 are
-  // refused as not available.
+  // one id, not `all`, and an install; a request for an Endpoint whose Agent speaks protocol
+  // version below 8 is refused (FailedPrecondition), and an Environment install leaves that
+  // Endpoint out.
   optional string version = 5;
 }
 
@@ -1158,8 +1159,9 @@ message InstallSoftwareOnEnvironmentRequest {
   // installing the ids on every Endpoint.
   repeated string uninstall_ids = 5;
   // A pinned install: 1 to 64 characters of A-Z a-z 0-9 . - _ +, not starting with -. Needs exactly
-  // one id, not `all`, and an install; Endpoints whose Agent speaks protocol version below 8 are
-  // refused as not available.
+  // one id, not `all`, and an install; a request for an Endpoint whose Agent speaks protocol
+  // version below 8 is refused (FailedPrecondition), and an Environment install leaves that
+  // Endpoint out.
   optional string version = 6;
 }
 

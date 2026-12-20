@@ -1178,6 +1178,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_bad_version_or_a_pinned_request_with_two_ids_runs_nothing() {
+        for (ids, version) in [
+            (vec!["A.A"], "1.0 --force"),
+            (vec!["A.A"], "-1"),
+            (vec!["A.A"], "1. 2"),
+            (vec!["A.A"], ""),
+            (vec!["A.A", "B.B"], "1.0"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let installer = SoftwareInstaller::new(dir.path());
+            let (tx, _rx) = mpsc::channel(4);
+            installer.accept(ID);
+            let req = SoftwareInstallRequest {
+                version: Some(version.into()),
+                ..install_request(&ids)
+            };
+            installer.clone().request(req, tx).await;
+            let unsent = installer.unsent();
+            assert_eq!(unsent.len(), 1, "{ids:?} {version}");
+            assert!(
+                unsent[0]
+                    .results
+                    .iter()
+                    .all(|r| r.kind == Kind::Failed as i32),
+                "{ids:?} {version}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn a_held_cancel_is_dropped_with_an_invalid_request() {
         let dir = tempfile::tempdir().unwrap();
         let installer = SoftwareInstaller::new(dir.path());

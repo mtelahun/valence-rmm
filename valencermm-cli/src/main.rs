@@ -240,7 +240,8 @@ enum SoftwareCmd {
         #[arg(long)]
         all: bool,
         /// Wait until it ends; exits 0 only if every application is installed, upgraded or
-        /// already up to date.
+        /// already up to date. A pinned install refused as older than installed, or as version
+        /// not comparable, also exits 0.
         #[arg(long)]
         wait: bool,
         /// Install on every Endpoint of this Environment (name or id).
