@@ -1517,6 +1517,7 @@ mod tests {
                 action: SoftwareInstallAction::Install,
                 allow_linux: false,
                 version: None,
+                hold: HoldAfter::No,
             };
             let id = request(&pool, &sessions, new).await.unwrap();
             assert_eq!(ids_of(id).await, expected);
@@ -1713,6 +1714,7 @@ mod tests {
             ids: vec!["Git.Git".into()],
             all: false,
             action: SoftwareInstallAction::Install,
+            required: false,
             allow_linux: false,
             version: Some("2.0".into()),
             hold,
@@ -1971,6 +1973,7 @@ mod tests {
                 ids: vec!["Git.Git".into()],
                 all: false,
                 action: SoftwareInstallAction::Install,
+                required: false,
                 allow_linux: false,
                 version: None,
                 hold,
