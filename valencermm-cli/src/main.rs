@@ -433,10 +433,12 @@ enum EnvCmd {
     RequiredApps {
         /// Environment name or id.
         environment: String,
-        /// A winget id, e.g. Mozilla.Firefox; repeat for more (at most 50). Replaces the list;
-        /// with none, the list is cleared.
+        /// A winget id, e.g. Mozilla.Firefox; repeat for more (at most 50). Replaces the list.
         #[arg(long = "app")]
         apps: Vec<String>,
+        /// Empty the list.
+        #[arg(long, conflicts_with = "apps")]
+        clear: bool,
     },
     /// The Environment's Update policy: when Updates may be installed.
     Policy {
@@ -1269,19 +1271,29 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     }
                     println!("{}", watched_services_details(&e, json));
                 }
-                EnvCmd::RequiredApps { environment, apps } => {
-                    let environment_id = environment_id(&mut api, &environment).await?;
-                    let req = api.req(SetEnvironmentRequiredApplicationsRequest {
-                        environment_id,
-                        package_manager: "winget".into(),
-                        ids: apps,
-                    });
-                    let e = api
-                        .client
-                        .set_environment_required_applications(req)
-                        .await
-                        .map_err(status)?
-                        .into_inner();
+                EnvCmd::RequiredApps {
+                    environment,
+                    apps,
+                    clear,
+                } => {
+                    let mut e = environments(&mut api)
+                        .await?
+                        .into_iter()
+                        .find(|e| e.id == environment || e.name == environment)
+                        .ok_or_else(|| anyhow::anyhow!("no Environment named {environment:?}"))?;
+                    if clear || !apps.is_empty() {
+                        let req = api.req(SetEnvironmentRequiredApplicationsRequest {
+                            environment_id: e.id.clone(),
+                            package_manager: "winget".into(),
+                            ids: apps,
+                        });
+                        e = api
+                            .client
+                            .set_environment_required_applications(req)
+                            .await
+                            .map_err(status)?
+                            .into_inner();
+                    }
                     println!("{}", required_applications_details(&e, json));
                 }
                 EnvCmd::Policy { command } => match command {
@@ -3692,6 +3704,14 @@ mod tests {
         assert!(parse(&["run", "h", "--script", "x", "-f", "y"]).is_err());
         assert!(parse(&["run", "h"]).is_err());
         assert!(parse(&["script", "add", "n", "--interpreter", "sh", "-c", "true"]).is_ok());
+    }
+
+    #[test]
+    fn required_apps_flags_parse() {
+        assert!(parse(&["env", "required-apps", "Home"]).is_ok());
+        assert!(parse(&["env", "required-apps", "Home", "--app", "A.A"]).is_ok());
+        assert!(parse(&["env", "required-apps", "Home", "--clear"]).is_ok());
+        assert!(parse(&["env", "required-apps", "Home", "--clear", "--app", "A.A"]).is_err());
     }
 
     #[test]

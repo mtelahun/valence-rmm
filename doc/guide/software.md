@@ -154,15 +154,16 @@ An Environment can list winget ids that its Windows Endpoints should have. Today
 ```sh
 valencermm env required-apps prod --app Git.Git --app 7zip.7zip
 valencermm env required-apps prod
+valencermm env required-apps prod --clear
 ```
 
-The command replaces the whole list and prints it; with no `--app` it clears the list. You need access to the Environment. A list has at most 50 ids, each 1 to 128 characters of letters, digits, `.`, `_`, `+` and `-`, not starting with `-`; duplicates count once. A refused change stores nothing. Each change has an entry in the Audit log, and the stored state of an id you drop is deleted.
+With `--app` the command replaces the whole list and prints it; with neither `--app` nor `--clear` it only shows the list, and `--clear` empties it. You need access to the Environment. A list has at most 50 ids, each 1 to 128 characters of letters, digits, `.`, `_`, `+` and `-`, not starting with `-`; duplicates count once. A refused change stores nothing. Each change has an entry in the Audit log, and the stored state of an id you drop is deleted.
 
 The Agent learns the list when it connects, so a change applies once the Agent reconnects. A Windows Endpoint with winget checks each id at every Inventory check (hourly) and on **Check now**, and reports the answers; other Endpoints do not check. `valencermm endpoint show <endpoint>` lists each application with its state:
 
 - **present**: `winget list` shows the application.
 - **missing**: winget says nothing matches.
-- **unknown**: winget failed, timed out or printed something unexpected.
+- **unknown**: winget failed, timed out or printed something unexpected. Each id gets at most 1 minute, so one hung id does not hide the ones after it; the whole check stops after 5 minutes, and ids it did not reach keep their earlier state.
 - **not yet checked**: the id is on the list but the Endpoint has not reported it yet.
 
 ## Automatic Software updates

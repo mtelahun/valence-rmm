@@ -16,6 +16,9 @@ use crate::winget;
 /// the Server's wait for that.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
+/// Time for one id; a hung winget is reported as unknown and the next id still runs.
+const ID_TIMEOUT: Duration = Duration::from_secs(60);
+
 fn state(listed: Option<bool>) -> RequiredApplicationState {
     match listed {
         Some(true) => RequiredApplicationState::Present,
@@ -32,16 +35,22 @@ pub async fn check(ids: &[String]) -> Option<RequiredApplications> {
     }
     let winget_exe = &winget::locate()?;
     Some(
-        check_ids(ids, CHECK_TIMEOUT, |id, deadline| async move {
+        check_ids(ids, CHECK_TIMEOUT, ID_TIMEOUT, |id, deadline| async move {
             is_listed_by(winget_exe, &id, deadline).await
         })
         .await,
     )
 }
 
-/// Checks the ids in order until `limit` runs out; ids not reached are left out of the report,
-/// never reported as missing.
-async fn check_ids<F, Fut>(ids: &[String], limit: Duration, probe: F) -> RequiredApplications
+/// Checks the ids in order, each for at most `per_id` (a hung one is unknown) and all within
+/// `limit`; ids not reached when that runs out are left out of the report, never reported as
+/// missing.
+async fn check_ids<F, Fut>(
+    ids: &[String],
+    limit: Duration,
+    per_id: Duration,
+    probe: F,
+) -> RequiredApplications
 where
     F: Fn(String, Instant) -> Fut,
     Fut: Future<Output = Option<bool>>,
@@ -49,8 +58,8 @@ where
     let deadline = Instant::now() + limit;
     let mut items = Vec::new();
     for id in ids.iter().filter(|i| valid_id(i)) {
-        let listed = probe(id.clone(), deadline).await;
-        // The probe gave up at the deadline (killing winget): not a result.
+        let listed = probe(id.clone(), deadline.min(Instant::now() + per_id)).await;
+        // The probe gave up at the overall deadline (killing winget): not a result.
         if listed.is_none() && Instant::now() >= deadline {
             break;
         }
@@ -93,7 +102,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn ids_not_reached_before_the_time_limit_are_not_reported() {
         let ids: Vec<String> = ["A.A", "B.B", "C.C"].map(String::from).to_vec();
-        let report = check_ids(&ids, Duration::from_secs(10), |id, deadline| {
+        let secs = Duration::from_secs(10);
+        let report = check_ids(&ids, secs, secs, |id, deadline| {
             let hang = id == "B.B";
             async move {
                 if hang {
@@ -106,5 +116,32 @@ mod tests {
         .await;
         let got: Vec<_> = report.items.iter().map(|i| i.id.as_str()).collect();
         assert_eq!(got, ["A.A"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hung_id_is_unknown_and_the_later_ones_are_still_checked() {
+        let ids: Vec<String> = ["A.A", "B.B", "C.C"].map(String::from).to_vec();
+        let report = check_ids(
+            &ids,
+            Duration::from_secs(100),
+            Duration::from_secs(10),
+            |id, deadline| async move {
+                if id == "B.B" {
+                    tokio::time::sleep_until(deadline).await;
+                    return None;
+                }
+                Some(true)
+            },
+        )
+        .await;
+        let got: Vec<_> = report.items.iter().map(|i| i.state()).collect();
+        assert_eq!(
+            got,
+            [
+                RequiredApplicationState::Present,
+                RequiredApplicationState::Unknown,
+                RequiredApplicationState::Present
+            ]
+        );
     }
 }
