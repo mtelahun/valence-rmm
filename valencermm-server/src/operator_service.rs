@@ -15299,7 +15299,7 @@ mod tests {
         let r = status(&admin, env.to_string()).await.unwrap().into_inner();
         assert_eq!(r.endpoints_missing, Some(0));
 
-        // a: missing both (counts once). b: excluded. c: held. d: missing one. e: present.
+        // a: missing both (counts once). b: A.A excluded. c: B.B held. d: missing A.A. e: A.A present.
         sqlx::query("UPDATE endpoints SET software_updates_state = 2 WHERE environment_id = $1")
             .bind(env)
             .execute(&pool)
@@ -15310,7 +15310,7 @@ mod tests {
             (0, "B.B", 2),
             (1, "A.A", 2),
             (2, "B.B", 2),
-            (3, "B.B", 2),
+            (3, "A.A", 2),
             (4, "A.A", 1),
         ] {
             sqlx::query("INSERT INTO endpoint_required_applications (endpoint_id, winget_id, state) VALUES ($1, $2, $3)")
@@ -15326,20 +15326,11 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        // Holds are Environment-wide, so hold B.B only on c by making d report A.A instead.
-        sqlx::query(
-            "UPDATE endpoint_required_applications SET winget_id = 'A.A' WHERE endpoint_id = $1",
-        )
-        .bind(eps[3])
-        .execute(&pool)
-        .await
-        .unwrap();
         sqlx::query("INSERT INTO holds (id, environment_id, os, match_pattern, note, created_by) VALUES (gen_random_uuid(), $1, 4, 'B.B', '', 'admin')")
             .bind(env)
             .execute(&pool)
             .await
             .unwrap();
-        // a is still missing A.A, d is missing A.A; b excluded A.A; c's B.B is held.
         let r = status(&admin, env.to_string()).await.unwrap().into_inner();
         assert_eq!(r.endpoints_missing, Some(2));
         let behind = |e: Endpoint| {

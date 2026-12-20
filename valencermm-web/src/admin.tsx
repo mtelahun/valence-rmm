@@ -299,16 +299,24 @@ const EMPTY_POLICY: PolicyForm = {
 
 function RequiredApplicationsMissing({ environment, failed }: { environment: Environment; failed: (e: unknown) => void }) {
   const [missing, setMissing] = useState<number | undefined>();
+  const [error, setError] = useState("");
   useEffect(() => {
     api
       .getEnvironmentRequiredApplicationsStatus({ environmentId: environment.id })
       .then((r) => { setMissing(r.endpointsMissing); })
       .catch((err: unknown) => {
         if (needsLogin(err)) failed(err);
+        else setError(message(err));
       });
   }, [environment.id]);
-  if (missing === undefined) return null;
-  return <p>{missing} {missing === 1 ? "Endpoint" : "Endpoints"} missing a Required application</p>;
+  if (missing === undefined && !error) return null;
+  return (
+    <section>
+      <h3>Required applications for {environment.name}</h3>
+      {missing !== undefined && <p>{missing} {missing === 1 ? "Endpoint" : "Endpoints"} missing a Required application</p>}
+      {error && <p class="error" role="alert">{error}</p>}
+    </section>
+  );
 }
 
 function RequiredApplicationsSettings({ environment, failed }: { environment: Environment; failed: (e: unknown) => void }) {
