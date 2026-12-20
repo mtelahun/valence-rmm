@@ -2509,6 +2509,8 @@ impl OperatorService for OperatorApi {
             return Err(Status::invalid_argument(
                 "uninstall_ids is only for an uninstall",
             ));
+        } else if req.all {
+            Vec::new() // Never forwarded: a Linux Endpoint would store them unchecked.
         } else {
             req.ids.clone()
         };
@@ -2529,6 +2531,14 @@ impl OperatorService for OperatorApi {
             SoftwareInstallAction::Install
         };
         let version = req.version.filter(|v| !v.is_empty());
+        if version
+            .as_deref()
+            .is_some_and(|v| !software_installs::valid_version(v))
+        {
+            return Err(Status::invalid_argument(
+                "a version must be 1 to 64 characters of letters, digits, . _ + -, not starting with -",
+            ));
+        }
         // Stored before the first Endpoint is asked and armed after the last, so the Hold never
         // holds part of its own install.
         let intent = if req.hold {
@@ -2569,6 +2579,7 @@ impl OperatorService for OperatorApi {
                 action,
                 version,
                 intent.map_or(HoldAfter::No, HoldAfter::Intent),
+                true,
             )
             .await?;
         if let Some(intent) = intent {
@@ -2638,6 +2649,7 @@ impl OperatorService for OperatorApi {
                 SoftwareInstallAction::Install,
                 None,
                 HoldAfter::No,
+                false,
             )
             .await?;
         // Out of reach, unknown or deleted meanwhile: the same answer, and only the id.
@@ -4708,6 +4720,7 @@ impl OperatorApi {
         action: SoftwareInstallAction,
         version: Option<String>,
         hold: HoldAfter,
+        linux: bool,
     ) -> Result<(Vec<SoftwareInstallRecord>, Vec<String>), Status> {
         let mut installs = Vec::new();
         let mut endpoints = endpoints.into_iter();
@@ -4723,8 +4736,8 @@ impl OperatorApi {
                 all,
                 action,
                 required: false,
-                allow_linux: true,
-                fan_out: true,
+                allow_linux: linux,
+                fan_out: linux,
                 version: version.clone(),
                 hold,
             };
@@ -7773,6 +7786,68 @@ mod tests {
             .into_inner();
         assert_eq!(stored.status(), SoftwareInstallStatus::Finished);
         assert_eq!(stored.results[0].kind(), K::AlreadyUpToDate);
+    }
+
+    #[sqlx::test]
+    async fn upgrade_software_never_reaches_a_listed_linux_endpoint(pool: PgPool) {
+        let (mut client, pool, sessions) = start_with_sessions(pool).await;
+        let token = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let eps = env_and_endpoints(&pool, &["a"]).await;
+        set_os_family(&pool, eps[0], "linux").await;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let _reg = sessions.register(eps[0], tx, 9);
+        let req = UpgradeSoftwareRequest {
+            winget_id: "htop".into(),
+            ..upgrade_list(&eps)
+        };
+        let r = client
+            .upgrade_software(authed(req, &token))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            install_outcomes(&r.installs),
+            [("a", SoftwareInstallStatus::NotAvailable)]
+        );
+        assert!(rx.try_recv().is_err(), "nothing is sent");
+        assert_eq!(software_install_audits(&pool).await, 0);
+    }
+
+    #[sqlx::test]
+    async fn a_fan_out_checks_the_version_and_ignores_ids_with_all(pool: PgPool) {
+        let (mut client, pool, sessions) = start_with_sessions(pool).await;
+        let token = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let eps = env_and_endpoints(&pool, &["a"]).await;
+        let env = env_of(&pool, eps[0]).await;
+        set_os_family(&pool, eps[0], "linux").await;
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let _reg = sessions.register(eps[0], tx, 9);
+
+        let bad_version = InstallSoftwareOnEnvironmentRequest {
+            version: Some("-bad".into()),
+            ..install_on_env(env, &["htop"], false)
+        };
+        let err = client
+            .install_software_on_environment(authed(bad_version, &token))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        assert_eq!(software_install_count(&pool).await, 0);
+
+        let r = client
+            .install_software_on_environment(authed(
+                install_on_env(env, &["bad\0id"], true),
+                &token,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(r.installs.len(), 1);
+        assert!(r.installs[0].ids.is_empty(), "ids are dropped with all");
+        assert_eq!(
+            r.installs[0].status,
+            SoftwareInstallStatus::NotAvailable as i32
+        );
     }
 
     #[sqlx::test]

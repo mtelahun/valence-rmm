@@ -130,7 +130,7 @@ export function EndpointDetail({ id, tab = "overview", onSessionEnded }: { id: s
       ) : tab === "alerts" ? (
         <AlertSettings key={endpoint.id} endpoint={endpoint} saved={load} failed={failed} />
       ) : tab === "software" ? (
-        <Software endpoint={endpoint} setEndpoint={setEndpoint} windows={endpoint.inventory?.os?.family === "windows"} idle={endpoint.revoked || !endpoint.online} failed={failed} />
+        <Software key={endpoint.id} endpoint={endpoint} setEndpoint={setEndpoint} windows={endpoint.inventory?.os?.family === "windows"} idle={endpoint.revoked || !endpoint.online} failed={failed} />
       ) : (
         <>
           <div class="columns">
@@ -916,9 +916,9 @@ function SoftwareUpdates({ id, linux, result, idle, required, reload, installed,
           Install and uninstall packages by name; upgrades are Updates; see <a href={`#/endpoints/${id}/patching`}>Patching</a>.
         </p>
       )}
-      {result?.state === SoftwareUpdatesState.NOT_AVAILABLE && <p class="muted">winget not available on this Endpoint</p>}
-      {result && known && result.items.length === 0 && <p class="muted">No Software updates, as reported {ago(result.collectedAt!)}.</p>}
-      {result && known && result.items.length > 0 && (
+      {!linux && result?.state === SoftwareUpdatesState.NOT_AVAILABLE && <p class="muted">winget not available on this Endpoint</p>}
+      {!linux && result && known && result.items.length === 0 && <p class="muted">No Software updates, as reported {ago(result.collectedAt!)}.</p>}
+      {!linux && result && known && result.items.length > 0 && (
         <>
           <p class="muted">
             {result.items.length} available, as reported {ago(result.collectedAt!)}
@@ -975,16 +975,16 @@ function SoftwareUpdates({ id, linux, result, idle, required, reload, installed,
           </label>
           {!linux && (
             <>
-          <label>
-            Version (optional){" "}
-            <input value={version} placeholder="install exactly this version" onInput={(e) => {
-              setVersion(e.currentTarget.value);
-              if (e.currentTarget.value.trim() === "") setHold(false);
-            }} />
-          </label>
-          <label class="check">
-            <input type="checkbox" checked={hold} disabled={version.trim() === ""} onChange={(e) => setHold(e.currentTarget.checked)} /> Hold this application afterwards
-          </label>
+              <label>
+                Version (optional){" "}
+                <input value={version} placeholder="install exactly this version" onInput={(e) => {
+                  setVersion(e.currentTarget.value);
+                  if (e.currentTarget.value.trim() === "") setHold(false);
+                }} />
+              </label>
+              <label class="check">
+                <input type="checkbox" checked={hold} disabled={version.trim() === ""} onChange={(e) => setHold(e.currentTarget.checked)} /> Hold this application afterwards
+              </label>
             </>
           )}
           {pinError && <p class="error" role="alert">{pinError}</p>}

@@ -465,7 +465,7 @@ export function InstallSoftwareOnEnvironment({ environment, failed }: { environm
                 <p>An id listed is a Required application and will be reinstalled in the next window when Software updates is on.</p>
               )}
               {pinned && hold && <p>{ids[0]} will be held on {environment.name} afterwards, once an install succeeds.</p>}
-              <p class="muted">Offline Endpoints, and Windows Endpoints without winget, are skipped, never queued. Linux Endpoints are included, by package name; Upgrade all, Version and Hold do not apply to them (upgrades are Updates; see Patching), and they show not available.</p>
+              <p class="muted">Offline Endpoints, and Windows Endpoints without winget, are skipped, never queued. Linux Endpoints are included, by package name.</p>
               <div>
                 <button type="button" class="danger" ref={confirmRef} aria-disabled={busy} onClick={() => void run()}>
                   {busy ? (uninstall ? "Uninstalling…" : "Installing…") : uninstall ? "Uninstall" : "Install"}
