@@ -27,6 +27,7 @@
 ### Fixed
 
 - Update Installs on dnf no longer mark an Endpoint for reboot when the `needs-restarting` check fails (a missing plugin or unreachable repositories); only its "Reboot is required" answer does.
+- An Endpoint no longer shows Offline because the Server took longer than the silence limit to store one of its Agent's messages.
 
 ## 0.4.5 - 2026-12-18
 

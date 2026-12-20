@@ -271,7 +271,6 @@ async fn run_session(
             // Stream error or clean disconnect.
             _ => break,
         };
-        silence_deadline = Instant::now() + settings.offline_after;
         if last_seen_written.elapsed() >= settings.last_seen_write_interval {
             last_seen_written = Instant::now();
             log_err(ingest::touch_last_seen(&pool, endpoint_id).await);
@@ -376,6 +375,8 @@ async fn run_session(
             | Some(agent_message::Message::Hello(_))
             | None => {}
         }
+        // Time spent storing is not Agent silence.
+        silence_deadline = Instant::now() + settings.offline_after;
     }
     sessions.remove(endpoint_id, registration.id);
     log_err(ingest::touch_last_seen(&pool, endpoint_id).await);
@@ -992,6 +993,57 @@ mod tests {
 
         stream_ends_within(patience(2000), &mut stream).await;
         assert!(!h.sessions.is_online(ep));
+    }
+
+    #[sqlx::test]
+    async fn a_slow_store_does_not_count_as_silence(pool: PgPool) {
+        let h = start_with(pool, quick(4000)).await;
+        let (ep, tx, _stream) = online(&h).await;
+        let offline_after = Duration::from_millis(4000);
+
+        let mut lock = h.pool.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM endpoints WHERE id = $1 FOR UPDATE")
+            .bind(ep)
+            .execute(&mut *lock)
+            .await
+            .unwrap();
+        tx.send(msg(agent_message::Message::Inventory(Inventory {
+            hostname: "web-01".into(),
+            ..Default::default()
+        })))
+        .await
+        .unwrap();
+        eventually(async || {
+            sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                 WHERE datname = current_database() AND wait_event_type = 'Lock')",
+            )
+            .fetch_one(&h.pool)
+            .await
+            .unwrap()
+        })
+        .await;
+        // Longer than offline_after: the deadline set before the store blocked has passed.
+        tokio::time::sleep(offline_after + Duration::from_millis(200)).await;
+        let released = Instant::now();
+        lock.rollback().await.unwrap();
+
+        while released.elapsed() < offline_after / 2 {
+            let online = h.sessions.is_online(ep);
+            if released.elapsed() < offline_after / 2 {
+                assert!(online, "a slow store must not count as silence");
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        eventually(async || {
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM inventories WHERE endpoint_id = $1)")
+                .bind(ep)
+                .fetch_one(&h.pool)
+                .await
+                .unwrap()
+        })
+        .await;
+        eventually_within(patience(4000), async || !h.sessions.is_online(ep)).await;
     }
 
     #[sqlx::test]
