@@ -6,7 +6,7 @@
 use chrono::Utc;
 use prost::Message;
 use serde_json::json;
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgExecutor, PgPool};
 use uuid::Uuid;
 use valencermm_proto::agent::v1::{
     server_message, ServerMessage, SoftwareInstallAck, SoftwareInstallCancel,
@@ -15,12 +15,13 @@ use valencermm_proto::common::v1::{
     Inventory, SoftwareInstallAction, SoftwareInstallOutcome, SoftwareInstallRequest,
     SoftwareInstallResult, SoftwareInstallResultKind, SoftwareUpdatesState,
 };
-use valencermm_proto::operator::v1::{SoftwareInstallRecord, SoftwareInstallStatus};
+use valencermm_proto::operator::v1::{HoldOs, SoftwareInstallRecord, SoftwareInstallStatus};
 
 use crate::agent_service::log_err;
 use crate::audit;
+use crate::holds;
 use crate::holds::matching_winget_hold;
-use crate::operator_service::{holds_for, ts};
+use crate::operator_service::{holds_for, operator_has_access, ts};
 use crate::sessions::Sessions;
 use crate::update_installs::busy_with_update_install;
 
@@ -43,6 +44,22 @@ const MAX_TAIL: usize = 4000;
 const MAX_REMOVED_IDS: usize = 50;
 /// `SoftwareInstallResultKind`: Installed, Upgraded, Already up to date.
 const INSTALLED_KINDS: [i32; 3] = [1, 2, 3];
+/// The results of a pinned install that create its Hold: Installed, Upgraded, Already installed.
+const HOLD_KINDS: [i32; 3] = [
+    SoftwareInstallResultKind::Installed as i32,
+    SoftwareInstallResultKind::Upgraded as i32,
+    SoftwareInstallResultKind::AlreadyInstalled as i32,
+];
+
+/// Whether a pinned install asks for a winget Hold once it succeeds.
+#[derive(Clone, Copy, PartialEq)]
+pub enum HoldAfter {
+    No,
+    /// One Endpoint: stores its own armed intent for this Operator, if the install is accepted.
+    Own(Uuid),
+    /// An Environment fan-out: the intent is stored before the first Endpoint is asked.
+    Intent(Uuid),
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum RequestError {
@@ -77,6 +94,8 @@ pub struct NewSoftwareInstall {
     pub allow_linux: bool,
     /// A pinned install: never empty when set.
     pub version: Option<String>,
+    /// Needs a `version`.
+    pub hold: HoldAfter,
 }
 
 /// Whether `id` is a winget id that is safe to put on a command line (never led by `-`, which
@@ -196,6 +215,11 @@ pub async fn request(
     } else {
         checked_ids(new.ids.clone())?
     };
+    if new.hold != HoldAfter::No && new.version.is_none() {
+        return Err(RequestError::Invalid(
+            "holding an application needs a version",
+        ));
+    }
     if let Some(version) = &new.version {
         if linux || uninstall || new.all || explicit.len() != 1 {
             return Err(RequestError::Invalid(
@@ -337,11 +361,31 @@ async fn insert(
         Vec::new()
     };
     let mut tx = pool.begin().await?;
+    // A refused or held install stores no intent of its own.
+    let intent = match (new.hold, environment_id) {
+        (HoldAfter::Intent(intent), Some(_)) => Some(intent),
+        (HoldAfter::Own(operator_id), Some(environment_id))
+            if status == SoftwareInstallStatus::Running =>
+        {
+            let intent = Uuid::now_v7();
+            // `request` refuses a hold without a version.
+            let version = new.version.as_deref().expect("a hold has a version");
+            store_hold_intent(
+                &mut *tx,
+                (intent, environment_id, Some(new.endpoint_id), operator_id),
+                (&ids[0], version),
+                true,
+            )
+            .await?;
+            Some(intent)
+        }
+        _ => None,
+    };
     sqlx::query(
         "INSERT INTO software_installs (id, endpoint_id, endpoint_hostname, operator_username,
                                         status, ids, action, held_ids, results, finished_at,
-                                        session_token, version)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, CASE WHEN $10 THEN now() END, $11, $12)",
+                                        session_token, version, hold_intent_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, CASE WHEN $10 THEN now() END, $11, $12, $13)",
     )
     .bind(id)
     .bind(new.endpoint_id)
@@ -355,6 +399,7 @@ async fn insert(
     .bind(finished)
     .bind(session_token)
     .bind(&new.version)
+    .bind(intent)
     .execute(&mut *tx)
     .await?;
     if environment_id.is_some() {
@@ -576,6 +621,113 @@ pub async fn end_unlisted(
     Ok(())
 }
 
+/// Stores a request to hold `(winget id, version)` after its pinned install(s). An intent that is
+/// not armed does nothing yet.
+pub async fn store_hold_intent<'e>(
+    db: impl PgExecutor<'e>,
+    (id, environment_id, endpoint_id, operator_id): (Uuid, Uuid, Option<Uuid>, Uuid),
+    (winget_id, version): (&str, &str),
+    armed: bool,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT INTO software_install_holds (id, environment_id, endpoint_id, operator_id,
+                                             winget_id, version, armed)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+    )
+    .bind(id)
+    .bind(environment_id)
+    .bind(endpoint_id)
+    .bind(operator_id)
+    .bind(winget_id)
+    .bind(version)
+    .bind(armed)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Arms a fan-out's intent once every Endpoint was asked, and creates the Hold if a result is in.
+pub async fn arm_hold_intent(pool: &PgPool, intent: Uuid) -> sqlx::Result<()> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("UPDATE software_install_holds SET armed = true WHERE id = $1")
+        .bind(intent)
+        .execute(&mut *tx)
+        .await?;
+    create_hold_if_due(&mut tx, intent).await?;
+    tx.commit().await
+}
+
+/// Creates the Hold of an armed intent that has a linked install with an installed, upgraded or
+/// already installed result, and deletes the intent. The intent row is locked before `armed` and
+/// the results are read, so simultaneous finishes, or a finish during arming, make exactly one.
+/// With the Operator's access gone, or an equal active Hold at the same scope, only the intent
+/// is deleted.
+async fn create_hold_if_due(tx: &mut PgConnection, intent: Uuid) -> sqlx::Result<()> {
+    let row: Option<(Uuid, Option<Uuid>, Uuid, String, String, bool)> = sqlx::query_as(
+        "SELECT environment_id, endpoint_id, operator_id, winget_id, version, armed
+         FROM software_install_holds WHERE id = $1 FOR UPDATE",
+    )
+    .bind(intent)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((environment_id, endpoint_id, operator_id, winget_id, version, true)) = row else {
+        return Ok(());
+    };
+    let succeeded: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM software_installs s, jsonb_array_elements(s.results) r
+                        WHERE s.hold_intent_id = $1 AND s.status = $2
+                          AND (r->>'kind')::int = ANY($3))",
+    )
+    .bind(intent)
+    .bind(SoftwareInstallStatus::Finished as i16)
+    .bind(&HOLD_KINDS[..])
+    .fetch_one(&mut *tx)
+    .await?;
+    if !succeeded {
+        return Ok(());
+    }
+    sqlx::query("DELETE FROM software_install_holds WHERE id = $1")
+        .bind(intent)
+        .execute(&mut *tx)
+        .await?;
+    if !operator_has_access(&mut *tx, operator_id, environment_id).await? {
+        return Ok(());
+    }
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM holds
+                        WHERE environment_id = $1 AND endpoint_id IS NOT DISTINCT FROM $2
+                          AND os = $3 AND lower(match_pattern) = lower($4)
+                          AND ended_at IS NULL AND (expires_at IS NULL OR expires_at > now()))",
+    )
+    .bind(environment_id)
+    .bind(endpoint_id)
+    .bind(HoldOs::Winget as i32 as i16)
+    .bind(&winget_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if exists {
+        return Ok(());
+    }
+    let username: String = sqlx::query_scalar("SELECT username FROM operators WHERE id = $1")
+        .bind(operator_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    holds::insert(
+        tx,
+        environment_id,
+        endpoint_id,
+        HoldOs::Winget,
+        (
+            &winget_id,
+            &format!("After the pinned install of {winget_id} {version}"),
+        ),
+        None,
+        &username,
+    )
+    .await?;
+    Ok(())
+}
+
 /// Stores an Agent outcome. Only the Endpoint it was sent to can end it, and only once (a Lost
 /// record counts as unfinished): a resent outcome is ignored. A reboot-required result sets the
 /// Endpoint's Reboot required to yes, and the fresh Software updates are stored as the Agent's
@@ -635,10 +787,12 @@ pub async fn record_outcome(
     let results = merge_results(&ids, &held, results);
     // The finish time is the Agent's, but never in the future, so an install ages out of the
     // lookback of the application removed Alerts.
-    let stored = sqlx::query(
+    let mut tx = pool.begin().await?;
+    let stored: Option<(Option<Uuid>,)> = sqlx::query_as(
         "UPDATE software_installs SET status = $3, results = $4, finished_at = $5,
                 removed_ids = $8, reinstalled_ids = $9, package_manager = $10
-         WHERE id = $1 AND endpoint_id = $2 AND status IN ($6, $7)",
+         WHERE id = $1 AND endpoint_id = $2 AND status IN ($6, $7)
+         RETURNING hold_intent_id",
     )
     .bind(id)
     .bind(endpoint_id)
@@ -650,11 +804,17 @@ pub async fn record_outcome(
     .bind(&removed)
     .bind(&reinstalled)
     .bind(package_manager)
-    .execute(pool)
+    .fetch_optional(&mut *tx)
     .await?;
-    if stored.rows_affected() == 0 {
+    let Some((intent,)) = stored else {
         return Ok(());
+    };
+    // In the same transaction: if the Hold cannot be created the result is not stored, and the
+    // Agent's resend tries again.
+    if let Some(intent) = intent {
+        create_hold_if_due(&mut tx, intent).await?;
     }
+    tx.commit().await?;
     if linux {
         return Ok(());
     }
@@ -1029,6 +1189,7 @@ mod tests {
             action: SoftwareInstallAction::Install,
             allow_linux: false,
             version: None,
+            hold: HoldAfter::No,
         };
         let (id, held) = (Uuid::now_v7(), ["git".to_string()]);
         insert(&pool, id, &new, "a", &held, &held, S::Finished, None, None)
@@ -1215,6 +1376,7 @@ mod tests {
             action: SoftwareInstallAction::Install,
             allow_linux: false,
             version: None,
+            hold: HoldAfter::No,
         };
         let id = tokio::time::timeout(
             std::time::Duration::from_secs(10),
@@ -1283,6 +1445,7 @@ mod tests {
             action,
             allow_linux: false,
             version: Some(version.into()),
+            hold: HoldAfter::No,
         };
         let install = SoftwareInstallAction::Install;
         let invalid = [
@@ -1346,5 +1509,356 @@ mod tests {
             .unwrap();
         assert_eq!(before, after);
         assert!(crate::sessions::drain(&mut rx).is_empty());
+    }
+
+    use SoftwareInstallResultKind as K;
+
+    struct Hosts {
+        env: Uuid,
+        operator: Uuid,
+        eps: Vec<Uuid>,
+        sessions: Sessions,
+        _kept: Vec<(
+            crate::sessions::Registration,
+            tokio::sync::mpsc::Receiver<Result<ServerMessage, tonic::Status>>,
+        )>,
+    }
+
+    /// An Admin Operator and `n` Windows Endpoints of one Environment, online at protocol 9.
+    async fn hosts(pool: &PgPool, n: usize) -> Hosts {
+        let (env, operator) = (Uuid::now_v7(), Uuid::now_v7());
+        sqlx::query("INSERT INTO environments (id, name) VALUES ($1, 'e')")
+            .bind(env)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO operators (id, username, password_hash, is_admin)
+             VALUES ($1, 'alice', 'x', true)",
+        )
+        .bind(operator)
+        .execute(pool)
+        .await
+        .unwrap();
+        let inventory = Inventory {
+            os: Some(valencermm_proto::common::v1::OsInfo {
+                family: "windows".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let sessions = Sessions::default();
+        let (mut eps, mut kept) = (Vec::new(), Vec::new());
+        for i in 0..n {
+            let ep = Uuid::now_v7();
+            sqlx::query(
+                "INSERT INTO endpoints (id, environment_id, hostname, software_updates_state)
+                 VALUES ($1, $2, $3, $4)",
+            )
+            .bind(ep)
+            .bind(env)
+            .bind(format!("h{i}"))
+            .bind(SoftwareUpdatesState::Known as i32)
+            .execute(pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO inventories (endpoint_id, collected_at, received_at, inventory)
+                 VALUES ($1, now(), now(), $2)",
+            )
+            .bind(ep)
+            .bind(&inventory)
+            .execute(pool)
+            .await
+            .unwrap();
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            kept.push((sessions.register(ep, tx, PINNED_PROTOCOL_VERSION), rx));
+            eps.push(ep);
+        }
+        Hosts {
+            env,
+            operator,
+            eps,
+            sessions,
+            _kept: kept,
+        }
+    }
+
+    async fn pinned(pool: &PgPool, h: &Hosts, ep: Uuid, hold: HoldAfter) -> Uuid {
+        let new = NewSoftwareInstall {
+            endpoint_id: ep,
+            operator_username: "alice".into(),
+            ids: vec!["Git.Git".into()],
+            all: false,
+            action: SoftwareInstallAction::Install,
+            allow_linux: false,
+            version: Some("2.0".into()),
+            hold,
+        };
+        request(pool, &h.sessions, new).await.unwrap()
+    }
+
+    /// A fan-out's intent, as the handler stores it.
+    async fn intent(pool: &PgPool, h: &Hosts) -> Uuid {
+        let id = Uuid::now_v7();
+        store_hold_intent(
+            pool,
+            (id, h.env, None, h.operator),
+            ("Git.Git", "2.0"),
+            false,
+        )
+        .await
+        .unwrap();
+        id
+    }
+
+    async fn holds_now(pool: &PgPool) -> Vec<(Option<Uuid>, String, String, String, bool)> {
+        sqlx::query_as(
+            "SELECT endpoint_id, match_pattern, note, created_by, expires_at IS NULL
+             FROM holds WHERE os = $1 AND ended_at IS NULL",
+        )
+        .bind(HoldOs::Winget as i32 as i16)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    async fn hold_audits(pool: &PgPool) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action = $1 AND actor = 'alice'")
+            .bind(audit::CREATE_HOLD)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    async fn intents(pool: &PgPool) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM software_install_holds")
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    #[sqlx::test]
+    async fn a_pinned_install_holds_the_application_after_a_success(pool: PgPool) {
+        let h = hosts(&pool, 1).await;
+        for kind in [K::Installed, K::Upgraded, K::AlreadyInstalled] {
+            let id = pinned(&pool, &h, h.eps[0], HoldAfter::Own(h.operator)).await;
+            assert_eq!(intents(&pool).await, 1);
+            assert!(holds_now(&pool).await.is_empty());
+            record_outcome(&pool, h.eps[0], &outcome(id, kind))
+                .await
+                .unwrap();
+            assert_eq!(
+                holds_now(&pool).await,
+                [(
+                    Some(h.eps[0]),
+                    "Git.Git".to_string(),
+                    "After the pinned install of Git.Git 2.0".to_string(),
+                    "alice".to_string(),
+                    true
+                )]
+            );
+            assert_eq!(intents(&pool).await, 0);
+            sqlx::query("UPDATE holds SET ended_at = now()")
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        assert_eq!(hold_audits(&pool).await, 3);
+    }
+
+    #[sqlx::test]
+    async fn a_pinned_install_without_a_success_or_acceptance_holds_nothing(pool: PgPool) {
+        let h = hosts(&pool, 1).await;
+        for kind in [
+            K::Failed,
+            K::VersionNotFound,
+            K::RefusedOlder,
+            K::VersionNotComparable,
+            K::Cancelled,
+        ] {
+            let id = pinned(&pool, &h, h.eps[0], HoldAfter::Own(h.operator)).await;
+            record_outcome(&pool, h.eps[0], &outcome(id, kind))
+                .await
+                .unwrap();
+            assert!(holds_now(&pool).await.is_empty(), "{kind:?}");
+        }
+        // Offline: refused, so no intent.
+        let before = intents(&pool).await;
+        let off = Hosts {
+            sessions: Sessions::default(),
+            ..h
+        };
+        pinned(&pool, &off, off.eps[0], HoldAfter::Own(off.operator)).await;
+        assert_eq!(intents(&pool).await, before);
+    }
+
+    #[sqlx::test]
+    async fn a_fan_out_holds_the_environment_after_one_success(pool: PgPool) {
+        let h = hosts(&pool, 3).await;
+        let intent = intent(&pool, &h).await;
+        let mut ids = Vec::new();
+        for ep in &h.eps {
+            ids.push(pinned(&pool, &h, *ep, HoldAfter::Intent(intent)).await);
+        }
+        arm_hold_intent(&pool, intent).await.unwrap();
+        for (i, kind) in [(0, K::Failed), (1, K::Installed), (2, K::Installed)] {
+            record_outcome(&pool, h.eps[i], &outcome(ids[i], kind))
+                .await
+                .unwrap();
+            assert_eq!(holds_now(&pool).await.len(), usize::from(i > 0));
+        }
+        let holds = holds_now(&pool).await;
+        assert_eq!(holds.len(), 1);
+        assert_eq!(holds[0].0, None);
+        assert_eq!(hold_audits(&pool).await, 1);
+    }
+
+    #[sqlx::test]
+    async fn a_fan_out_without_a_success_holds_nothing(pool: PgPool) {
+        let h = hosts(&pool, 2).await;
+        let intent = intent(&pool, &h).await;
+        let a = pinned(&pool, &h, h.eps[0], HoldAfter::Intent(intent)).await;
+        let b = pinned(&pool, &h, h.eps[1], HoldAfter::Intent(intent)).await;
+        arm_hold_intent(&pool, intent).await.unwrap();
+        record_outcome(&pool, h.eps[0], &outcome(a, K::Failed))
+            .await
+            .unwrap();
+        record_outcome(&pool, h.eps[1], &outcome(b, K::NotFound))
+            .await
+            .unwrap();
+        assert!(holds_now(&pool).await.is_empty());
+    }
+
+    #[sqlx::test]
+    async fn a_fan_out_never_holds_its_own_install(pool: PgPool) {
+        let h = hosts(&pool, 2).await;
+        let intent = intent(&pool, &h).await;
+        let a = pinned(&pool, &h, h.eps[0], HoldAfter::Intent(intent)).await;
+        // The first Endpoint succeeds before the intent is armed: no Hold yet.
+        record_outcome(&pool, h.eps[0], &outcome(a, K::Installed))
+            .await
+            .unwrap();
+        assert!(holds_now(&pool).await.is_empty());
+        let b = pinned(&pool, &h, h.eps[1], HoldAfter::Intent(intent)).await;
+        assert_eq!(
+            status(&pool, b).await,
+            SoftwareInstallStatus::Running as i16
+        );
+        arm_hold_intent(&pool, intent).await.unwrap();
+        assert_eq!(holds_now(&pool).await.len(), 1);
+        assert_eq!(intents(&pool).await, 0);
+    }
+
+    #[sqlx::test]
+    async fn simultaneous_successes_create_one_hold(pool: PgPool) {
+        let h = hosts(&pool, 2).await;
+        let intent = intent(&pool, &h).await;
+        let a = pinned(&pool, &h, h.eps[0], HoldAfter::Intent(intent)).await;
+        let b = pinned(&pool, &h, h.eps[1], HoldAfter::Intent(intent)).await;
+        arm_hold_intent(&pool, intent).await.unwrap();
+        let (oa, ob) = (outcome(a, K::Installed), outcome(b, K::Installed));
+        let (x, y) = tokio::join!(
+            record_outcome(&pool, h.eps[0], &oa),
+            record_outcome(&pool, h.eps[1], &ob),
+        );
+        x.unwrap();
+        y.unwrap();
+        assert_eq!(holds_now(&pool).await.len(), 1);
+        assert_eq!(hold_audits(&pool).await, 1);
+    }
+
+    #[sqlx::test]
+    async fn a_repeated_outcome_or_a_lost_install_makes_no_hold_until_a_success(pool: PgPool) {
+        let h = hosts(&pool, 1).await;
+        let id = pinned(&pool, &h, h.eps[0], HoldAfter::Own(h.operator)).await;
+        sqlx::query("UPDATE software_installs SET status = $2 WHERE id = $1")
+            .bind(id)
+            .bind(SoftwareInstallStatus::Lost as i16)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(holds_now(&pool).await.is_empty());
+        record_outcome(&pool, h.eps[0], &outcome(id, K::Installed))
+            .await
+            .unwrap();
+        assert_eq!(holds_now(&pool).await.len(), 1);
+        sqlx::query("UPDATE holds SET ended_at = now()")
+            .execute(&pool)
+            .await
+            .unwrap();
+        record_outcome(&pool, h.eps[0], &outcome(id, K::Installed))
+            .await
+            .unwrap();
+        assert!(holds_now(&pool).await.is_empty());
+        assert_eq!(hold_audits(&pool).await, 1);
+    }
+
+    #[sqlx::test]
+    async fn an_equal_hold_is_not_made_twice(pool: PgPool) {
+        let h = hosts(&pool, 1).await;
+        let id = pinned(&pool, &h, h.eps[0], HoldAfter::Own(h.operator)).await;
+        sqlx::query(
+            "INSERT INTO holds (id, environment_id, endpoint_id, os, match_pattern, note, created_by)
+             VALUES ($1, $2, $3, $4, 'git.git', 'n', 'bob')",
+        )
+        .bind(Uuid::now_v7())
+        .bind(h.env)
+        .bind(h.eps[0])
+        .bind(HoldOs::Winget as i32 as i16)
+        .execute(&pool)
+        .await
+        .unwrap();
+        record_outcome(&pool, h.eps[0], &outcome(id, K::Installed))
+            .await
+            .unwrap();
+        assert_eq!(holds_now(&pool).await.len(), 1);
+        assert_eq!(hold_audits(&pool).await, 0);
+        assert_eq!(intents(&pool).await, 0);
+    }
+
+    #[sqlx::test]
+    async fn an_operator_who_lost_access_creates_no_hold_but_the_result_is_stored(pool: PgPool) {
+        let h = hosts(&pool, 1).await;
+        let id = pinned(&pool, &h, h.eps[0], HoldAfter::Own(h.operator)).await;
+        sqlx::query("UPDATE operators SET disabled_at = now()")
+            .execute(&pool)
+            .await
+            .unwrap();
+        record_outcome(&pool, h.eps[0], &outcome(id, K::Installed))
+            .await
+            .unwrap();
+        assert_eq!(
+            status(&pool, id).await,
+            SoftwareInstallStatus::Finished as i16
+        );
+        assert!(holds_now(&pool).await.is_empty());
+        assert_eq!(intents(&pool).await, 0);
+    }
+
+    #[sqlx::test]
+    async fn a_hold_needs_a_version(pool: PgPool) {
+        let h = hosts(&pool, 1).await;
+        for hold in [
+            HoldAfter::Own(h.operator),
+            HoldAfter::Intent(Uuid::now_v7()),
+        ] {
+            let new = NewSoftwareInstall {
+                endpoint_id: h.eps[0],
+                operator_username: "alice".into(),
+                ids: vec!["Git.Git".into()],
+                all: false,
+                action: SoftwareInstallAction::Install,
+                allow_linux: false,
+                version: None,
+                hold,
+            };
+            assert!(matches!(
+                request(&pool, &h.sessions, new).await,
+                Err(RequestError::Invalid(_))
+            ));
+        }
+        assert_eq!(intents(&pool).await, 0);
     }
 }

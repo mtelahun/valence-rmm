@@ -1,10 +1,58 @@
 //! Hold matching and validation: pure, the caller passes `now`.
 
 use chrono::{DateTime, Utc};
+use serde_json::json;
+use sqlx::PgConnection;
+use uuid::Uuid;
 use valencermm_proto::operator::v1::{Hold, HoldOs};
+
+use crate::audit;
 
 fn at(t: &Option<prost_types::Timestamp>) -> Option<(i64, i32)> {
     t.as_ref().map(|t| (t.seconds, t.nanos))
+}
+
+/// Stores a validated Hold and its `create_hold` Audit entry, in the caller's transaction.
+pub async fn insert(
+    tx: &mut PgConnection,
+    environment_id: Uuid,
+    endpoint_id: Option<Uuid>,
+    os: HoldOs,
+    (pattern, note): (&str, &str),
+    expires_at: Option<DateTime<Utc>>,
+    created_by: &str,
+) -> sqlx::Result<Uuid> {
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO holds (id, environment_id, endpoint_id, os, match_pattern, note, expires_at, created_by)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+    )
+    .bind(id)
+    .bind(environment_id)
+    .bind(endpoint_id)
+    .bind(os as i32 as i16)
+    .bind(pattern)
+    .bind(note)
+    .bind(expires_at)
+    .bind(created_by)
+    .execute(&mut *tx)
+    .await?;
+    audit::record(
+        &mut *tx,
+        audit::Entry {
+            actor: created_by,
+            action: audit::CREATE_HOLD,
+            environment_id: Some(environment_id),
+            target_id: Some(id),
+            target_name: pattern,
+            detail: match endpoint_id {
+                Some(ep) => json!({ "endpoint_id": ep.to_string() }),
+                None => json!({}),
+            },
+        },
+    )
+    .await?;
+    Ok(id)
 }
 
 /// Not ended and not expired.

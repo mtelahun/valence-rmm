@@ -63,7 +63,7 @@ valencermm env policy set "Home" --days tue,thu --start 02:00 --length 3 --off  
 
 A Hold keeps matching Updates from being installed, by hand or by the policy, on one Endpoint or a whole Environment, until it is removed or expires. Installs report held Updates as *held*, and Updates that would pull in a held package as *blocked by hold*; neither counts as a failure.
 
-Holds are managed from the CLI only:
+Holds are managed from the CLI, except that a pinned install can create one of a winget application once it succeeds (see [Install a pinned version](software.md#install-a-pinned-version)):
 
 ```sh
 valencermm updates hold add --environment "Home" --os apt --match 'linux-image-*' --note "kernel freeze until the 20th" --until 2026-12-20
