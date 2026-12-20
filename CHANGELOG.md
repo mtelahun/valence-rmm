@@ -18,6 +18,7 @@
   updates, unless held or excluded. An Endpoint excludes ids with
   `valencermm endpoint required-apps <endpoint> --exclude <id>`. A missing Required application
   makes an Endpoint Behind (reason *required application missing*).
+- The Environment's Overview tab shows how many Endpoints are missing a Required application.
 - Uninstall packages on Linux Endpoints with apt or dnf: `valencermm software uninstall <endpoint> <name>...`.
   Essential and protected packages end **refused: protected**, and an uninstall that would also
   remove or install other packages is refused and lists them. Linux installs and uninstalls report
