@@ -23,6 +23,10 @@
   remove or install other packages is refused and lists them. Linux installs and uninstalls report
   **reboot required** on the result and mark the Endpoint. The Agent never reboots.
 
+### Fixed
+
+- Update Installs on dnf no longer mark an Endpoint for reboot when the `needs-restarting` check fails (a missing plugin or unreachable repositories); only its "Reboot is required" answer does.
+
 ## 0.4.5 - 2026-12-18
 
 ### Upgrading
