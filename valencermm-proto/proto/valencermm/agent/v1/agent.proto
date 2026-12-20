@@ -69,6 +69,9 @@ message AgentMessage {
     valencermm.common.v1.SoftwareInstallOutcome software_install_outcome = 16;
     // Sent once per Session, right after Hello (protocol 7).
     InstallReport install_report = 17;
+    // The latest check of the Environment's Required applications (winget); sent with each
+    // Inventory check and on Check now, only when the list is not empty.
+    valencermm.common.v1.RequiredApplications required_applications = 18;
   }
 }
 
@@ -128,6 +131,8 @@ message HelloAck {
   // The Endpoint's watched services: systemd units on Linux, Windows services, launchd system
   // jobs on macOS. The Agent reports their state in each Sample.
   repeated string watched_services = 4;
+  // The Environment's Required applications (winget ids). The Agent checks each one and reports.
+  repeated string required_applications = 5;
 }
 
 message ProcessListRequest {

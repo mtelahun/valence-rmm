@@ -91,13 +91,32 @@ Without `--wait` the command prints the request and exits 0 if the Server accept
 
 The Server refuses, and the command exits non-zero, when the Endpoint is **skipped (offline)**, **not available** (not Windows, or no winget), **rejected (busy)** (a Software install or an Update Install is running there), or, with `--all`, there is **nothing to install**. **Skipped (offline)** also covers an Endpoint that is connected but is not taking messages. A refusal starts nothing and is shown in the history. Every accepted request is in the Audit log.
 
+### Install a pinned version
+
+To install exactly one version of one application, give a **Version**. On the Endpoint's **Software** tab, type one winget id into **Install application**, type the version into **Version (optional)** and click **Install**. On an Environment, use **Version (optional)** beside the ids under **Install software**. The form stops you when a Version goes with more than one id or with **Upgrade all**.
+
+```sh
+valencermm software install web-01 Git.Git --version 2.45.0
+valencermm software install --environment prod Git.Git --version 2.45.0
+```
+
+A version is 1 to 64 letters, digits, `.`, `_`, `+` or `-`, and does not start with `-`. A Version needs exactly one id, an install (not an uninstall) and no `--all`; the Server refuses it otherwise. The Agent reads the installed version with winget first and compares only the numeric dot parts, where a missing trailing part counts as 0 (1.2 equals 1.2.0). It never downgrades and never guesses. The result is one of:
+
+- **installed** or **upgraded**: the application was not installed, or an older version was, and the requested version is now installed.
+- **already installed**: that version is already there. Nothing ran.
+- **refused (older than installed)**: a newer version is installed. Nothing ran.
+- **version not comparable**: the requested or installed version is not purely numeric (such as `2.45.0-rc1`), or the installed version could not be read. Nothing ran.
+- **version not found**: winget has no such version. This is a failure.
+
+Already installed and the two refusals are not failures. An Endpoint whose Agent is too old for pinned installs is refused with "Agent too old for pinned installs": nothing is stored or sent. Across an Environment such an Endpoint gets no entry and the others still run. A [Hold](#held-applications) on the id works as for any install: the result is **held** and nothing is sent. The Version is in the Audit log and in `valencermm software installs`.
+
 ### Held applications
 
 A winget Hold (`valencermm updates hold add --winget-id <id> ...`, see [Hold packages back](patching.md#hold-packages-back)) keeps one application out of installs and upgrades on an Endpoint or a whole Environment. The Server checks the Holds when it accepts the request, by hand, with **Upgrade all** or across an Environment: a held id is not sent to the Endpoint and its result is **held**, which is not a failure. **Upgrade all** simply skips held applications. When every id is held, the request is Finished at once and nothing runs. With `--wait`, the command exits 0 when every result is a success or held. A Hold added after a request was accepted does not stop it, and Holds do not stop an uninstall.
 
 ## Linux
 
-On a Linux Endpoint with apt or dnf you can install packages by name from the repositories the Endpoint already uses. Only installing is supported: a package that is already installed is never upgraded (upgrades are Updates, see [Patching](patching.md)), and there is no uninstall yet. The Endpoint must be Online and its Agent at protocol version 8 or later. There is no web UI for it yet.
+On a Linux Endpoint with apt or dnf you can install packages by name from the repositories the Endpoint already uses. Only installing is supported: a package that is already installed is never upgraded (upgrades are Updates, see [Patching](patching.md)), and there is no uninstall yet. The Endpoint must be Online and its Agent at protocol version 9 or later. There is no web UI for it yet.
 
 ```sh
 valencermm software install web-01 htop curl
@@ -120,7 +139,7 @@ The Agent refreshes the package metadata (at most once a day), then runs `apt-ge
 
 A reboot is never done, and a needed one is not reported yet. The Server also refuses (**rejected (busy)**) while a Software install or an Update Install is running on the Endpoint. `--wait` exits 0 only if every name is installed or already installed. Environment-wide installs do not cover Linux Endpoints yet.
 
-dnf5 (Fedora 41 and later): the install uses `dnf install -y <name>`, which dnf5 accepts, but it was not run on a dnf5 host when this was written.
+dnf5 (Fedora 41 and later): checked on dnf5 5.2.17 (Fedora 41) and on dnf 4.14 (AlmaLinux 9): `dnf repoquery` accepts a plain package name only, `dnf install -y <name>` installs it, and an unknown name says `No match for argument`.
 
 ## Uninstall applications
 
@@ -173,6 +192,25 @@ The Server refuses, and the command exits non-zero with its message, when the in
 ## Lost installs
 
 Each time an Agent connects it reports the installs it knows. A Running Software install that the Agent does not list, and that was requested over an earlier connection, ends as **Lost**: the Agent has no record of it, so it never ran it (the request was dropped) or its outcome is unknown. Lost is never shown as finished or succeeded. It frees the Endpoint, so a new install is accepted. If the Agent later sends the real outcome, that replaces Lost and is stored once. The Server does not resend a lost install. Nothing else ends an install: not a timer, a restart, or the Endpoint going Offline. An Agent older than protocol 7 sends no report, so its installs are never ended this way; update the Agent to a version that reports, and an install stuck as Running ends the next time it connects.
+
+## Required applications
+
+An Environment can list winget ids that its Windows Endpoints should have. Today this only reports: nothing is installed.
+
+```sh
+valencermm env required-apps prod --app Git.Git --app 7zip.7zip
+valencermm env required-apps prod
+valencermm env required-apps prod --clear
+```
+
+With `--app` the command replaces the whole list and prints it; with neither `--app` nor `--clear` it only shows the list, and `--clear` empties it. You need access to the Environment. A list has at most 50 ids, each 1 to 128 characters of letters, digits, `.`, `_`, `+` and `-`, not starting with `-`; duplicates count once. A refused change stores nothing. Each change has an entry in the Audit log, and the stored state of an id you drop is deleted.
+
+The Agent learns the list when it connects, so a change applies once the Agent reconnects. A Windows Endpoint with winget checks each id at every Inventory check (hourly) and on **Check now**, and reports the answers; other Endpoints do not check. `valencermm endpoint show <endpoint>` lists each application with its state:
+
+- **present**: `winget list` shows the application.
+- **missing**: winget says nothing matches.
+- **unknown**: winget failed, timed out or printed something unexpected. Each id gets at most 1 minute, so one hung id does not hide the ones after it; the whole check stops after 5 minutes, and ids it did not reach keep their earlier state.
+- **not yet checked**: the id is on the list but the Endpoint has not reported it yet.
 
 ## Automatic Software updates
 

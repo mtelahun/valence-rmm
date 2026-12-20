@@ -90,6 +90,20 @@ pub fn watched_services_details(e: &Environment, json: bool) -> String {
     )
 }
 
+/// An Environment's Required applications as details.
+pub fn required_applications_details(e: &Environment, json: bool) -> String {
+    details(
+        &[
+            ("name", e.name.clone()),
+            (
+                "required applications",
+                e.required_winget_applications.join(", "),
+            ),
+        ],
+        json,
+    )
+}
+
 fn object(keys: &[&str], values: &[String]) -> Value {
     let map: Map<String, Value> = keys
         .iter()
@@ -423,6 +437,10 @@ pub fn software_install_result_text(r: &SoftwareInstallResult, linux: bool) -> S
         Ok(SoftwareInstallResultKind::NotInstalled) => "not installed",
         Ok(SoftwareInstallResultKind::Held) => "held",
         Ok(SoftwareInstallResultKind::Busy) => "busy",
+        Ok(SoftwareInstallResultKind::AlreadyInstalled) => "already installed",
+        Ok(SoftwareInstallResultKind::RefusedOlder) => "refused (older than installed)",
+        Ok(SoftwareInstallResultKind::VersionNotComparable) => "version not comparable",
+        Ok(SoftwareInstallResultKind::VersionNotFound) => "version not found",
         _ => "unknown",
     };
     let reboot = if r.reboot_required {
@@ -467,6 +485,9 @@ pub fn software_install_succeeded(r: &SoftwareInstallRecord) -> bool {
                 Ok(SoftwareInstallResultKind::Installed
                     | SoftwareInstallResultKind::Upgraded
                     | SoftwareInstallResultKind::AlreadyUpToDate
+                    | SoftwareInstallResultKind::AlreadyInstalled
+                    | SoftwareInstallResultKind::RefusedOlder
+                    | SoftwareInstallResultKind::VersionNotComparable
                     | SoftwareInstallResultKind::Uninstalled
                     | SoftwareInstallResultKind::NotInstalled
                     | SoftwareInstallResultKind::Held)
@@ -505,6 +526,7 @@ pub fn render_software_install(r: &SoftwareInstallRecord, json: bool) -> String 
         ("created", time(r.created_at.as_ref())),
         ("finished", time(r.finished_at.as_ref())),
         ("applications", safe(&r.ids.join(", "))),
+        ("version", r.version.as_deref().map_or("-".into(), safe)),
         ("results", software_install_results(r)),
         (
             "reboot required",
@@ -567,7 +589,9 @@ pub fn render_software_upgrade(winget_id: &str, r: &UpgradeSoftwareResponse, jso
 
 /// The history, newest first as given.
 pub fn render_software_installs(rs: &[SoftwareInstallRecord], json: bool) -> String {
-    let mut t = Table::new(&["id", "created", "operator", "action", "status", "results"]);
+    let mut t = Table::new(&[
+        "id", "created", "operator", "action", "version", "status", "results",
+    ]);
     for r in rs {
         t.row(vec![
             r.id.clone(),
@@ -579,6 +603,7 @@ pub fn render_software_installs(rs: &[SoftwareInstallRecord], json: bool) -> Str
                 "install"
             }
             .into(),
+            r.version.as_deref().map_or("-".into(), safe),
             match software_install_cancel_text(r) {
                 Some(cancel) => format!("{} ({cancel})", software_install_status_text(r.status)),
                 None => software_install_status_text(r.status).into(),
@@ -1015,6 +1040,24 @@ mod tests {
             software_install_result_text(&record(finished, &[K::Held]).results[0], false)
                 .contains("held")
         );
+        // Pinned installs: four new labels; failures stay failures.
+        for (kind, label) in [
+            (K::AlreadyInstalled, "already installed"),
+            (K::RefusedOlder, "refused (older than installed)"),
+            (K::VersionNotComparable, "version not comparable"),
+            (K::VersionNotFound, "version not found"),
+        ] {
+            let r = record(finished, &[kind]);
+            assert!(software_install_result_text(&r.results[0], false).contains(label));
+            assert_eq!(
+                software_install_succeeded(&r),
+                kind != K::VersionNotFound,
+                "{label}"
+            );
+        }
+        let mut pinned = record(finished, &[K::Installed]);
+        pinned.version = Some("2.45.0".into());
+        assert!(render_software_installs(&[pinned], false).contains("2.45.0"));
         let mut uninstall = record(finished, &[K::NotInstalled]);
         uninstall.action = SoftwareInstallAction::Uninstall as i32;
         let table =

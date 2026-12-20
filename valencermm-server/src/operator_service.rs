@@ -12,9 +12,9 @@ use tonic::metadata::MetadataValue;
 use tonic::{Request, Response, Status};
 use uuid::Uuid;
 use valencermm_proto::common::v1::{
-    CommandResult, DiskSample, InterfaceSample, Interpreter, Inventory, RebootPolicy, Sample,
-    ServiceState, SoftwareInstallAction, SoftwareItem, SoftwareUpdate, UpdateResult,
-    UpdateSelection, UpdateStatus,
+    CommandResult, DiskSample, InterfaceSample, Interpreter, Inventory, RebootPolicy,
+    RequiredApplication, Sample, ServiceState, SoftwareInstallAction, SoftwareItem, SoftwareUpdate,
+    UpdateResult, UpdateSelection, UpdateStatus,
 };
 use valencermm_proto::operator::v1::operator_service_server::OperatorService;
 use valencermm_proto::operator::v1::*;
@@ -202,6 +202,7 @@ impl OperatorService for OperatorApi {
             memory_threshold_percent: memory as u32,
             disk_threshold_percent: disk as u32,
             watched_services: Vec::new(),
+            required_winget_applications: Vec::new(),
         }))
     }
 
@@ -827,6 +828,23 @@ impl OperatorService for OperatorApi {
         .map(|(name, status)| ServiceState { name, status })
         .collect();
         self.fill_watched_services(&mut endpoint).await?;
+        endpoint.required_applications = sqlx::query_as(
+            "SELECT a.id, coalesce(s.state, 0)
+             FROM endpoints e
+             JOIN environment_required_applications r
+               ON r.environment_id = e.environment_id AND r.package_manager = 'winget'
+             CROSS JOIN LATERAL unnest(r.ids) AS a (id)
+             LEFT JOIN endpoint_required_applications s
+               ON s.endpoint_id = e.id AND s.winget_id = a.id
+             WHERE e.id = $1 ORDER BY a.id",
+        )
+        .bind(id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(internal)?
+        .into_iter()
+        .map(|(id, state)| RequiredApplication { id, state })
+        .collect();
         Ok(Response::new(endpoint))
     }
 
@@ -924,6 +942,85 @@ impl OperatorService for OperatorApi {
         self.fill_compliance(&mut endpoint).await?;
         let [endpoint] = endpoint;
         Ok(Response::new(endpoint))
+    }
+
+    async fn set_environment_required_applications(
+        &self,
+        req: Request<SetEnvironmentRequiredApplicationsRequest>,
+    ) -> Result<Response<Environment>, Status> {
+        let operator = authenticate(&self.pool, &req).await?;
+        let req = req.into_inner();
+        let id = parse_id(&req.environment_id, "environment_id")?;
+        self.require_environment(&operator, id).await?;
+        if req.package_manager != "winget" {
+            return Err(Status::invalid_argument(
+                "the package manager must be winget",
+            ));
+        }
+        // Sorted and without duplicates.
+        let ids: Vec<String> = req
+            .ids
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if ids.len() > MAX_REQUIRED_APPLICATIONS {
+            return Err(Status::invalid_argument(format!(
+                "an Environment has at most {MAX_REQUIRED_APPLICATIONS} Required applications"
+            )));
+        }
+        if !ids.iter().all(|i| software_installs::valid_id(i)) {
+            return Err(Status::invalid_argument(
+                "an id must be 1 to 128 characters of letters, digits, . _ + -, not starting with -",
+            ));
+        }
+        let mut tx = self.pool.begin().await.map_err(internal)?;
+        let name: String = sqlx::query_scalar("SELECT name FROM environments WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(internal)?
+            .ok_or_else(|| Status::not_found("no such Environment"))?;
+        sqlx::query(
+            "INSERT INTO environment_required_applications (environment_id, package_manager, ids)
+             VALUES ($1, 'winget', $2)
+             ON CONFLICT (environment_id, package_manager) DO UPDATE SET ids = EXCLUDED.ids",
+        )
+        .bind(id)
+        .bind(&ids)
+        .execute(&mut *tx)
+        .await
+        .map_err(internal)?;
+        sqlx::query(
+            "DELETE FROM endpoint_required_applications
+             WHERE winget_id <> ALL ($2)
+               AND endpoint_id IN (SELECT id FROM endpoints WHERE environment_id = $1)",
+        )
+        .bind(id)
+        .bind(&ids)
+        .execute(&mut *tx)
+        .await
+        .map_err(internal)?;
+        audit::record(
+            &mut *tx,
+            audit::Entry {
+                actor: &operator.username,
+                action: audit::SET_ENVIRONMENT_REQUIRED_APPLICATIONS,
+                environment_id: Some(id),
+                target_id: Some(id),
+                target_name: &name,
+                detail: json!({ "package_manager": "winget", "ids": ids }),
+            },
+        )
+        .await
+        .map_err(internal)?;
+        tx.commit().await.map_err(internal)?;
+        let row: EnvironmentRow = sqlx::query_as(&format!("{ENVIRONMENT_SELECT} WHERE e.id = $1"))
+            .bind(id)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(internal)?;
+        Ok(Response::new(environment(row)))
     }
 
     async fn set_endpoint_watched_services(
@@ -2260,10 +2357,14 @@ impl OperatorService for OperatorApi {
             ids: req.ids,
             all: req.all,
             allow_linux: true,
+            version: req.version.filter(|v| !v.is_empty()),
         };
         let id = match software_installs::request(&self.pool, &self.sessions, new).await {
             Ok(id) => id,
             Err(software_installs::RequestError::NotFound) => return Err(no_endpoint()),
+            Err(e @ software_installs::RequestError::AgentTooOld) => {
+                return Err(Status::failed_precondition(e.to_string()))
+            }
             Err(e @ software_installs::RequestError::Invalid(_)) => {
                 return Err(Status::invalid_argument(e.to_string()))
             }
@@ -2344,7 +2445,14 @@ impl OperatorService for OperatorApi {
             SoftwareInstallAction::Install
         };
         let (installs, access_lost_endpoint_ids) = self
-            .install_on_each(&operator, endpoints, &ids, req.all, action)
+            .install_on_each(
+                &operator,
+                endpoints,
+                &ids,
+                req.all,
+                action,
+                req.version.filter(|v| !v.is_empty()),
+            )
             .await?;
         Ok(Response::new(InstallSoftwareOnEnvironmentResponse {
             installs,
@@ -2406,6 +2514,7 @@ impl OperatorService for OperatorApi {
                 &ids,
                 false,
                 SoftwareInstallAction::Install,
+                None,
             )
             .await?;
         // Out of reach, unknown or deleted meanwhile: the same answer, and only the id.
@@ -3219,7 +3328,9 @@ const ENVIRONMENT_SELECT: &str =
               JOIN operators o ON o.id = r.operator_id
               WHERE r.environment_id = e.id ORDER BY o.username),
         ARRAY[e.cpu_threshold_percent, e.memory_threshold_percent, e.disk_threshold_percent],
-        e.watched_services
+        e.watched_services,
+        coalesce((SELECT r.ids FROM environment_required_applications r
+                  WHERE r.environment_id = e.id AND r.package_manager = 'winget'), '{}')
      FROM environments e";
 type EnvironmentRow = (
     Uuid,
@@ -3231,6 +3342,7 @@ type EnvironmentRow = (
     Vec<bool>,
     Vec<bool>,
     Vec<i32>,
+    Vec<String>,
     Vec<String>,
 );
 
@@ -3246,6 +3358,7 @@ fn environment(
         emails,
         percents,
         watched_services,
+        required_winget_applications,
     ): EnvironmentRow,
 ) -> Environment {
     let percent = |i: usize| percents.get(i).copied().unwrap_or(0) as u32;
@@ -3259,6 +3372,7 @@ fn environment(
         memory_threshold_percent: percent(1),
         disk_threshold_percent: percent(2),
         watched_services,
+        required_winget_applications,
         alert_recipients: usernames
             .into_iter()
             .zip(dashboards)
@@ -3527,6 +3641,8 @@ type NotificationRow = (
 
 /// Most Tags an Endpoint can have.
 const MAX_TAGS: i64 = 20;
+/// The most Required applications an Environment lists per package manager.
+const MAX_REQUIRED_APPLICATIONS: usize = 50;
 
 /// Endpoint columns, its alert settings and latest Inventory (encoded), if any.
 const ENDPOINT_SELECT: &str =
@@ -4376,6 +4492,7 @@ impl OperatorApi {
             watched_services_add: Vec::new(),
             watched_services_exclude: Vec::new(),
             watched_services: Vec::new(),
+            required_applications: Vec::new(),
         }
     }
 
@@ -4456,6 +4573,7 @@ impl OperatorApi {
         ids: &[String],
         all: bool,
         action: SoftwareInstallAction,
+        version: Option<String>,
     ) -> Result<(Vec<SoftwareInstallRecord>, Vec<String>), Status> {
         let mut installs = Vec::new();
         let mut endpoints = endpoints.into_iter();
@@ -4471,12 +4589,17 @@ impl OperatorApi {
                 all,
                 action,
                 allow_linux: false,
+                version: version.clone(),
             };
             match software_installs::request(&self.pool, &self.sessions, new).await {
                 Ok(id) => {
                     installs.push(self.software_install_row(id).await?.into_requested_record())
                 }
-                Err(software_installs::RequestError::NotFound) => {}
+                // An Agent too old for a pinned install gets no record; the others still run.
+                Err(
+                    software_installs::RequestError::NotFound
+                    | software_installs::RequestError::AgentTooOld,
+                ) => {}
                 Err(e @ software_installs::RequestError::Invalid(_)) => {
                     return Err(Status::invalid_argument(e.to_string()))
                 }
@@ -6001,6 +6124,7 @@ mod tests {
                     ids: if all { vec![] } else { vec!["Git.Git".into()] },
                     all,
                     action: 0,
+                    version: None,
                 },
                 &token,
             )
@@ -6138,6 +6262,7 @@ mod tests {
                 ids: ids.iter().map(|i| i.to_string()).collect(),
                 all,
                 action: 0,
+                version: None,
             },
             token,
         )
@@ -6151,7 +6276,7 @@ mod tests {
 
         // Protocol 8, no Software updates data.
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
-        let _reg = sessions.register(eps[0], tx, 8);
+        let _reg = sessions.register(eps[0], tx, 9);
         set_os_family(&pool, eps[0], "linux").await;
         let r = client
             .install_software(linux_install(
@@ -6237,9 +6362,9 @@ mod tests {
         assert_eq!(counts.1, 0);
         assert_eq!(counts.2, 0);
 
-        // An Agent older than protocol 8, another OS, an uninstall: not available, nothing sent.
+        // An Agent older than protocol 9 (8 is main's pinned installs), another OS, an uninstall: not available, nothing sent.
         let (tx, mut rx_old) = tokio::sync::mpsc::channel(8);
-        let _reg_old = sessions.register(eps[1], tx, 7);
+        let _reg_old = sessions.register(eps[1], tx, 8);
         set_os_family(&pool, eps[1], "linux").await;
         let (mut rx_mac, _reg_mac) = online(&sessions, eps[2]);
         set_os_family(&pool, eps[2], "macos").await;
@@ -6266,7 +6391,7 @@ mod tests {
 
         // A running Update Install.
         let (tx, mut rx_busy) = tokio::sync::mpsc::channel(8);
-        let _reg_busy = sessions.register(eps[4], tx, 8);
+        let _reg_busy = sessions.register(eps[4], tx, 9);
         set_os_family(&pool, eps[4], "linux").await;
         sqlx::query(
             "INSERT INTO update_installs (id, endpoint_id, endpoint_hostname, operator_username,
@@ -6294,7 +6419,7 @@ mod tests {
         let token = login(&mut client, "admin", PASSWORD).await.unwrap();
         let ep = env_and_endpoints(&pool, &["lin"]).await[0];
         let (tx, _rx) = tokio::sync::mpsc::channel(8);
-        let _reg = sessions.register(ep, tx, 8);
+        let _reg = sessions.register(ep, tx, 9);
         set_os_family(&pool, ep, "linux").await;
 
         let err = client
@@ -6367,6 +6492,7 @@ mod tests {
                     ids: vec!["A.A".into()],
                     all: false,
                     action: 0,
+                    version: None,
                 },
                 token,
             ))
@@ -6567,6 +6693,7 @@ mod tests {
                 ids: ids.iter().map(|i| i.to_string()).collect(),
                 all: false,
                 action: SoftwareInstallAction::Uninstall as i32,
+                version: None,
             },
             token,
         )
@@ -6679,6 +6806,7 @@ mod tests {
             ids: vec!["A.A".into()],
             all: false,
             action: 0,
+            version: None,
         };
         let r = client
             .install_software(authed(install, &token))
@@ -6705,6 +6833,7 @@ mod tests {
             ids: vec!["A.A".into()],
             all: false,
             action: 0,
+            version: None,
         };
         let started = client
             .install_software(authed(install, &token))
@@ -6777,6 +6906,7 @@ mod tests {
             all,
             action: 0,
             uninstall_ids: Vec::new(),
+            version: None,
         }
     }
 
@@ -7649,6 +7779,7 @@ mod tests {
                     ids,
                     all,
                     action: 0,
+                    version: None,
                 },
                 &token,
             )
@@ -7779,6 +7910,7 @@ mod tests {
             ids: ids.iter().map(|i| i.to_string()).collect(),
             all,
             action,
+            version: None,
         };
         let r = client
             .install_software(authed(
@@ -7885,6 +8017,93 @@ mod tests {
     }
 
     #[sqlx::test]
+    async fn a_pinned_install_goes_only_to_agents_that_know_it_and_respects_holds(pool: PgPool) {
+        let (mut client, pool, sessions) = start_with_sessions(pool).await;
+        let token = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let eps = env_and_endpoints(&pool, &["a", "b"]).await;
+        let env = env_of(&pool, eps[0]).await;
+        for ep in &eps {
+            windows_with_software_updates(&pool, *ep, &["A.A"]).await;
+        }
+        let (mut rx0, _r0) = online(&sessions, eps[0]); // Protocol 2: too old.
+        let (tx1, mut rx1) = tokio::sync::mpsc::channel(8);
+        let _r1 = sessions.register(eps[1], tx1, 8);
+        let request = |ids: &[&str], version: &str| InstallSoftwareOnEnvironmentRequest {
+            environment_id: env.to_string(),
+            ids: ids.iter().map(|i| i.to_string()).collect(),
+            version: Some(version.into()),
+            ..Default::default()
+        };
+        let r = client
+            .install_software_on_environment(authed(request(&["A.A"], "1.0"), &token))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(r.installs.len(), 1);
+        assert_eq!(r.installs[0].endpoint_id, eps[1].to_string());
+        assert_eq!(r.installs[0].version.as_deref(), Some("1.0"));
+        assert!(rx0.try_recv().is_err());
+        match rx1.try_recv().unwrap().unwrap().message {
+            Some(server_message::Message::SoftwareInstall(m)) => {
+                assert_eq!(
+                    (m.ids, m.version),
+                    (vec!["A.A".to_string()], Some("1.0".into()))
+                )
+            }
+            other => panic!("{other:?}"),
+        }
+        let old = client
+            .install_software(authed(
+                InstallSoftwareRequest {
+                    endpoint_id: eps[0].to_string(),
+                    ids: vec!["A.A".into()],
+                    version: Some("1.0".into()),
+                    ..Default::default()
+                },
+                &token,
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(old.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(old.message(), "Agent too old for pinned installs");
+        assert_eq!(software_install_count(&pool).await, 1);
+        // Two ids with a version is refused for the whole request.
+        let e = client
+            .install_software_on_environment(authed(request(&["A.A", "B.B"], "1.0"), &token))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), tonic::Code::InvalidArgument);
+        // A held id is not sent.
+        sqlx::query("UPDATE software_installs SET status = $1, finished_at = now()")
+            .bind(SoftwareInstallStatus::Finished as i16)
+            .execute(&pool)
+            .await
+            .unwrap();
+        add_hold(
+            &mut client,
+            &token,
+            Some(env),
+            None,
+            HoldOs::Winget,
+            "A.A",
+            "n",
+            None,
+        )
+        .await
+        .unwrap();
+        let held = client
+            .install_software_on_environment(authed(request(&["A.A"], "1.0"), &token))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            held.installs[0].status,
+            SoftwareInstallStatus::Finished as i32
+        );
+        assert!(rx1.try_recv().is_err());
+    }
+
+    #[sqlx::test]
     async fn software_install_outcome_is_stored_once_and_listed(pool: PgPool) {
         use valencermm_proto::common::v1::{
             SoftwareInstallOutcome, SoftwareInstallResult, SoftwareInstallResultKind,
@@ -7921,6 +8140,7 @@ mod tests {
                         ids: vec!["A.A".into()],
                         all: false,
                         action: 0,
+                        version: None,
                     },
                     &token,
                 ))
@@ -9587,6 +9807,7 @@ mod tests {
                                 ids: vec!["Git.Git".into()],
                                 all: false,
                                 action: 0,
+                                version: None,
                             },
                             token,
                         ))
@@ -14425,6 +14646,123 @@ mod tests {
         .await
         .unwrap();
         assert!(!details.contains(PASSWORD) && !details.contains("password"));
+    }
+
+    #[sqlx::test]
+    async fn required_applications_are_validated_replaced_audited_and_limited_to_members(
+        pool: PgPool,
+    ) {
+        let (mut client, pool) = start(pool).await;
+        let admin = login(&mut client, "admin", PASSWORD).await.unwrap();
+        for u in ["bob", "carol"] {
+            add_user(&mut client, &admin, u).await;
+        }
+        let bob = login(&mut client, "bob", PASSWORD).await.unwrap();
+        let carol = login(&mut client, "carol", PASSWORD).await.unwrap();
+        let ep = env_and_endpoints(&pool, &["a"]).await[0];
+        let env: Uuid = sqlx::query_scalar("SELECT environment_id FROM endpoints WHERE id = $1")
+            .bind(ep)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        client
+            .add_environment_member(authed(
+                EnvironmentMemberRequest {
+                    environment_id: env.to_string(),
+                    username: "bob".into(),
+                },
+                &admin,
+            ))
+            .await
+            .unwrap();
+        let set = |t: &str, manager: &str, ids: Vec<String>| {
+            authed(
+                SetEnvironmentRequiredApplicationsRequest {
+                    environment_id: env.to_string(),
+                    package_manager: manager.into(),
+                    ids,
+                },
+                t,
+            )
+        };
+        let ids = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let state_of = |token: &str| authed(GetEndpointRequest { id: ep.to_string() }, token);
+
+        // Refused calls change nothing and write no Audit entry.
+        let before = audit_count(&pool).await;
+        let too_many: Vec<String> = (0..51).map(|i| format!("A.App{i}")).collect();
+        for (token, manager, list) in [
+            (&bob, "winget", too_many),
+            (&bob, "winget", ids(&["-bad"])),
+            (&bob, "winget", ids(&["has space"])),
+            (&bob, "brew", ids(&["A.A"])),
+            (&carol, "winget", ids(&["A.A"])),
+        ] {
+            assert!(client
+                .set_environment_required_applications(set(token, manager, list))
+                .await
+                .is_err());
+        }
+        assert_eq!(audit_count(&pool).await, before);
+
+        // Duplicates collapse; the list is stored and shown as not yet checked.
+        let e = client
+            .set_environment_required_applications(set(&bob, "winget", ids(&["B.B", "A.A", "A.A"])))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(e.required_winget_applications, ["A.A", "B.B"]);
+        let got = client
+            .get_endpoint(state_of(&bob))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            got.required_applications
+                .iter()
+                .map(|a| (a.id.as_str(), a.state))
+                .collect::<Vec<_>>(),
+            [("A.A", 0), ("B.B", 0)]
+        );
+        let calls = audit_of(&pool, audit::SET_ENVIRONMENT_REQUIRED_APPLICATIONS).await;
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].4,
+            json!({ "package_manager": "winget", "ids": ["A.A", "B.B"] })
+        );
+        assert_eq!((calls[0].0.as_str(), calls[0].1), ("bob", Some(env)));
+
+        // Dropping an id removes its stored state; clearing empties the list.
+        sqlx::query(
+            "INSERT INTO endpoint_required_applications (endpoint_id, winget_id, state)
+             VALUES ($1, 'A.A', 1), ($1, 'B.B', 2)",
+        )
+        .bind(ep)
+        .execute(&pool)
+        .await
+        .unwrap();
+        client
+            .set_environment_required_applications(set(&bob, "winget", ids(&["A.A"])))
+            .await
+            .unwrap();
+        let rows: Vec<String> =
+            sqlx::query_scalar("SELECT winget_id FROM endpoint_required_applications")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(rows, ["A.A"]);
+        let e = client
+            .set_environment_required_applications(set(&bob, "winget", vec![]))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(e.required_winget_applications.is_empty());
+        assert_eq!(
+            audit_of(&pool, audit::SET_ENVIRONMENT_REQUIRED_APPLICATIONS)
+                .await
+                .len(),
+            3
+        );
     }
 
     #[sqlx::test]

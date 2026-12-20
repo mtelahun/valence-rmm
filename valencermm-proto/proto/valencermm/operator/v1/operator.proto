@@ -59,6 +59,12 @@ service OperatorService {
   // recipients must be Operators with access to the Environment (INVALID_ARGUMENT otherwise).
   rpc SetEnvironmentAlertSettings(SetEnvironmentAlertSettingsRequest) returns (Environment);
 
+  // Replaces the Environment's Required applications for a package manager; any Operator with
+  // access to the Environment may. Only "winget" is accepted, with at most 50 valid ids
+  // (INVALID_ARGUMENT otherwise); duplicates collapse and an empty list clears it. Takes effect
+  // when the Agent reconnects.
+  rpc SetEnvironmentRequiredApplications(SetEnvironmentRequiredApplicationsRequest) returns (Environment);
+
   // The Environment's Update policy; one never configured reads as the defaults (disabled).
   // NOT_FOUND (unknown id), PERMISSION_DENIED (not a member).
   rpc GetUpdatePolicy(GetUpdatePolicyRequest) returns (UpdatePolicy);
@@ -311,6 +317,8 @@ message Environment {
   // Services the Agents report on (systemd units on Linux, Windows services, launchd system jobs
   // on macOS); a watched service not running opens an Alert.
   repeated string watched_services = 10;
+  // The Required applications for winget (Windows Endpoints), sorted.
+  repeated string required_winget_applications = 11;
 }
 
 message AlertRecipient {
@@ -319,6 +327,12 @@ message AlertRecipient {
   bool dashboard = 2;
   // Emailed a digest; needs the Server's SMTP settings and the Operator's address.
   bool email = 3;
+}
+
+message SetEnvironmentRequiredApplicationsRequest {
+  string environment_id = 1;
+  string package_manager = 2;
+  repeated string ids = 3;
 }
 
 message SetEnvironmentAlertSettingsRequest {
@@ -521,6 +535,9 @@ message Endpoint {
   optional uint32 cpu_threshold_percent = 25;
   optional uint32 memory_threshold_percent = 26;
   optional uint32 disk_threshold_percent = 27;
+  // The state of each of the Environment's Required applications; only on GetEndpoint. An id on
+  // the list with no state yet has state UNSPECIFIED (not yet checked).
+  repeated valencermm.common.v1.RequiredApplication required_applications = 28;
 }
 
 message AddEndpointTagRequest {
@@ -1138,6 +1155,11 @@ message InstallSoftwareRequest {
   // Unspecified is an install. An uninstall needs exact `ids` (not `all`) and an Agent that
   // speaks protocol version 6 or later; otherwise the record is refused as not available.
   valencermm.common.v1.SoftwareInstallAction action = 4;
+  // A pinned install: 1 to 64 characters of A-Z a-z 0-9 . - _ +, not starting with -. Needs exactly
+  // one id, not `all`, and an install; a request for an Endpoint whose Agent speaks protocol
+  // version below 8 is refused (FailedPrecondition), and an Environment install leaves that
+  // Endpoint out.
+  optional string version = 5;
 }
 
 message InstallSoftwareOnEnvironmentRequest {
@@ -1155,6 +1177,11 @@ message InstallSoftwareOnEnvironmentRequest {
   // that does not know `action` drops this field too, sees no ids and refuses, instead of
   // installing the ids on every Endpoint.
   repeated string uninstall_ids = 5;
+  // A pinned install: 1 to 64 characters of A-Z a-z 0-9 . - _ +, not starting with -. Needs exactly
+  // one id, not `all`, and an install; a request for an Endpoint whose Agent speaks protocol
+  // version below 8 is refused (FailedPrecondition), and an Environment install leaves that
+  // Endpoint out.
+  optional string version = 6;
 }
 
 message InstallSoftwareOnEnvironmentResponse {
@@ -1203,7 +1230,7 @@ enum SoftwareInstallStatus {
   // The Endpoint had no live Session; nothing was sent.
   SOFTWARE_INSTALL_STATUS_SKIPPED_OFFLINE = 3;
   // The Endpoint is not Windows or Linux, its Software updates are not available (no winget), or
-  // on Linux its Agent is older than protocol version 8 or the request is an uninstall.
+  // on Linux its Agent is older than protocol version 9 or the request is an uninstall.
   SOFTWARE_INSTALL_STATUS_NOT_AVAILABLE = 4;
   // A Software install or an Update Install was unfinished on the Endpoint.
   SOFTWARE_INSTALL_STATUS_REJECTED_BUSY = 5;
@@ -1232,8 +1259,10 @@ message SoftwareInstallRecord {
   optional google.protobuf.Timestamp cancelled_at = 11;
   // Unspecified (records from before uninstall existed) is an install.
   valencermm.common.v1.SoftwareInstallAction action = 12;
+  // The pinned version; absent for an unpinned install.
+  optional string version = 13;
   // Linux only, once the outcome arrived: "apt" or "dnf".
-  optional string package_manager = 13;
+  optional string package_manager = 14;
 }
 
 message CancelSoftwareInstallRequest {

@@ -330,6 +330,7 @@ async fn software_step(
         all: true,
         action: SoftwareInstallAction::Install,
         allow_linux: false,
+        version: None,
     };
     let install = match software_installs::request(pool, sessions, new).await {
         Ok(install) => install,

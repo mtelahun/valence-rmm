@@ -620,6 +620,7 @@ mod tests {
             id: "0190d1a0-0000-7000-8000-000000000001".into(),
             ids: vec!["htop".into(), "-y".into()],
             uninstall: false,
+            version: None,
         };
         run_task(&host, dir.path(), &request).await.unwrap();
         assert_eq!(*host.refreshed.lock().unwrap(), 1);
@@ -646,6 +647,7 @@ mod tests {
             id: "0190d1a0-0000-7000-8000-000000000001".into(),
             ids: vec!["htop".into(), "curl".into()],
             uninstall: false,
+            version: None,
         };
         run_task(&host, dir.path(), &request).await.unwrap();
         assert!(host.ran.lock().unwrap().is_empty());

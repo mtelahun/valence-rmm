@@ -4,9 +4,14 @@
 use std::path::Path;
 
 const SPAWN: &str = "Command::new(";
-/// (file name, argument): `self_update.rs` runs the downloaded Agent by its own path, and
-/// `winget.rs` runs the `winget.exe` it resolved to an absolute path.
-const ALLOWED: &[(&str, &str)] = &[("self_update.rs", "new)"), ("winget.rs", "winget)")];
+/// (file name, argument): `self_update.rs` runs the downloaded Agent by its own path, and its
+/// test runs the test binary again; `winget.rs` runs the `winget.exe` it resolved to an absolute
+/// path.
+const ALLOWED: &[(&str, &str)] = &[
+    ("self_update.rs", "new)"),
+    ("self_update.rs", "std::env::current_exe()"),
+    ("winget.rs", "winget)"),
+];
 
 /// `<file>:<line>` of each spawn in `source` whose program doesn't come from `system_tool`.
 fn bare_spawns(file: &str, source: &str) -> Vec<String> {

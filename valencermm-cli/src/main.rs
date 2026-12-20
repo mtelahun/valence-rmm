@@ -8,8 +8,8 @@ use std::time::Duration;
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use tonic::Status;
 use valencermm_proto::common::v1::{
-    Interpreter, RebootPolicy, RebootRequired, SoftwareInstallAction, UpdateResultStatus,
-    UpdateSelection,
+    Interpreter, RebootPolicy, RebootRequired, RequiredApplication, RequiredApplicationState,
+    SoftwareInstallAction, UpdateResultStatus, UpdateSelection,
 };
 use valencermm_proto::operator::v1::upgrade_software_request::Selection;
 use valencermm_proto::operator::v1::*;
@@ -19,8 +19,9 @@ use output::{
     render_alerts, render_environment_software_installs, render_notifications, render_software,
     render_software_install, render_software_installs, render_software_matches,
     render_software_update_groups, render_software_update_matches, render_software_updates,
-    render_software_upgrade, render_software_versions, render_updates, safe,
-    software_install_accepted, software_install_succeeded, time, watched_services_details, Table,
+    render_software_upgrade, render_software_versions, render_updates,
+    required_applications_details, safe, software_install_accepted, software_install_succeeded,
+    time, watched_services_details, Table,
 };
 use session::{connect, server_url, Api, Saved};
 
@@ -241,12 +242,18 @@ enum SoftwareCmd {
         #[arg(long)]
         all: bool,
         /// Wait until it ends; exits 0 only if every application is installed, upgraded or
-        /// already up to date.
+        /// already up to date. A pinned install refused as older than installed, or as version
+        /// not comparable, also exits 0.
         #[arg(long)]
         wait: bool,
         /// Install on every Endpoint of this Environment (name or id).
         #[arg(long, conflicts_with = "wait")]
         environment: Option<String>,
+        /// Install exactly this version of the one id: it is installed, or upgraded to it when an
+        /// older one is there; an equal or newer one is left alone, never downgraded. Not with
+        /// --all or --upgrade.
+        #[arg(long, value_name = "VERSION", conflicts_with_all = ["all", "upgrade"])]
+        version: Option<String>,
         /// Upgrade this winget id (exact, including case) on every Endpoint that lists a Software
         /// update for it; needs --environment or --everywhere.
         #[arg(
@@ -426,6 +433,18 @@ enum EnvCmd {
         services: Vec<String>,
         /// Watch nothing.
         #[arg(long = "clear-watch-services", conflicts_with = "services")]
+        clear: bool,
+    },
+    /// Show an Environment's Required applications (winget ids), or replace them. Agents check
+    /// each one; nothing is installed. Changes apply when the Agent reconnects.
+    RequiredApps {
+        /// Environment name or id.
+        environment: String,
+        /// A winget id, e.g. Mozilla.Firefox; repeat for more (at most 50). Replaces the list.
+        #[arg(long = "app")]
+        apps: Vec<String>,
+        /// Empty the list.
+        #[arg(long, conflicts_with = "apps")]
         clear: bool,
     },
     /// The Environment's Update policy: when Updates may be installed.
@@ -1259,6 +1278,31 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     }
                     println!("{}", watched_services_details(&e, json));
                 }
+                EnvCmd::RequiredApps {
+                    environment,
+                    apps,
+                    clear,
+                } => {
+                    let mut e = environments(&mut api)
+                        .await?
+                        .into_iter()
+                        .find(|e| e.id == environment || e.name == environment)
+                        .ok_or_else(|| anyhow::anyhow!("no Environment named {environment:?}"))?;
+                    if clear || !apps.is_empty() {
+                        let req = api.req(SetEnvironmentRequiredApplicationsRequest {
+                            environment_id: e.id.clone(),
+                            package_manager: "winget".into(),
+                            ids: apps,
+                        });
+                        e = api
+                            .client
+                            .set_environment_required_applications(req)
+                            .await
+                            .map_err(status)?
+                            .into_inner();
+                    }
+                    println!("{}", required_applications_details(&e, json));
+                }
                 EnvCmd::Policy { command } => match command {
                     PolicyCmd::Show { environment } => {
                         let environment_id = environment_id(&mut api, &environment).await?;
@@ -1786,6 +1830,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     all,
                     wait,
                     environment,
+                    version,
                     upgrade,
                     everywhere,
                 },
@@ -1815,6 +1860,9 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     anyhow::bail!("give ids or --all, not both");
                 }
                 let ids: Vec<String> = endpoint.into_iter().chain(ids).collect();
+                if version.is_some() && ids.len() != 1 {
+                    anyhow::bail!("--version needs exactly one id");
+                }
                 let environment_id = environment_id(&mut api, &environment).await?;
                 let r = api
                     .client
@@ -1824,6 +1872,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                         all,
                         action: SoftwareInstallAction::Install as i32,
                         uninstall_ids: Vec::new(),
+                        version,
                     }))
                     .await
                     .map_err(status)?
@@ -1837,6 +1886,9 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             let Some(endpoint) = endpoint else {
                 anyhow::bail!("give an Endpoint or --environment");
             };
+            if version.is_some() && ids.len() != 1 {
+                anyhow::bail!("--version needs exactly one id");
+            }
             let endpoint_id = endpoint_by_ref(&mut api, &endpoint).await?.id;
             let r = api
                 .client
@@ -1845,6 +1897,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     ids,
                     all,
                     action: SoftwareInstallAction::Install as i32,
+                    version,
                 }))
                 .await
                 .map_err(status)?
@@ -1895,6 +1948,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     ids,
                     all: false,
                     action: SoftwareInstallAction::Uninstall as i32,
+                    version: None,
                 }))
                 .await
                 .map_err(status)?
@@ -3298,6 +3352,22 @@ fn scheduled_fields(sp: &ScheduledPatching) -> [(&'static str, String); 2] {
     [("next window", next), ("last scheduled result", last)]
 }
 
+/// Each Required application with its state, e.g. `A.A (present), B.B (not yet checked)`.
+fn required_applications_text(apps: &[RequiredApplication]) -> String {
+    apps.iter()
+        .map(|a| {
+            let state = match a.state() {
+                RequiredApplicationState::Present => "present",
+                RequiredApplicationState::Missing => "missing",
+                RequiredApplicationState::Unknown => "unknown",
+                RequiredApplicationState::Unspecified => "not yet checked",
+            };
+            format!("{} ({state})", a.id)
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn endpoint_fields(e: Endpoint) -> Vec<(&'static str, String)> {
     let state = compliance_state(&e);
     let compliance = e.compliance;
@@ -3380,6 +3450,12 @@ fn endpoint_fields(e: Endpoint) -> Vec<(&'static str, String)> {
             time(e.reboot_required_since.as_ref()),
         ),
     ];
+    if !e.required_applications.is_empty() {
+        fields.push((
+            "required applications",
+            required_applications_text(&e.required_applications),
+        ));
+    }
     if let Some(c) = &compliance {
         fields.push(("compliance", state));
         fields.push(("compliance reasons", compliance_reasons(c)));
@@ -3475,6 +3551,7 @@ fn uninstall_on_environment_request(
         all: false,
         action: SoftwareInstallAction::Uninstall as i32,
         uninstall_ids: ids,
+        version: None,
     }
 }
 
@@ -3645,6 +3722,14 @@ mod tests {
         assert!(parse(&["run", "h", "--script", "x", "-f", "y"]).is_err());
         assert!(parse(&["run", "h"]).is_err());
         assert!(parse(&["script", "add", "n", "--interpreter", "sh", "-c", "true"]).is_ok());
+    }
+
+    #[test]
+    fn required_apps_flags_parse() {
+        assert!(parse(&["env", "required-apps", "Home"]).is_ok());
+        assert!(parse(&["env", "required-apps", "Home", "--app", "A.A"]).is_ok());
+        assert!(parse(&["env", "required-apps", "Home", "--clear"]).is_ok());
+        assert!(parse(&["env", "required-apps", "Home", "--clear", "--app", "A.A"]).is_err());
     }
 
     #[test]
@@ -4029,6 +4114,26 @@ mod tests {
     }
 
     #[test]
+    fn required_applications_in_endpoint_fields() {
+        let app = |id: &str, state: RequiredApplicationState| RequiredApplication {
+            id: id.into(),
+            state: state as i32,
+        };
+        let f = endpoint_fields(Endpoint {
+            required_applications: vec![
+                app("A.A", RequiredApplicationState::Present),
+                app("B.B", RequiredApplicationState::Unspecified),
+            ],
+            ..Default::default()
+        });
+        let get = |k: &str| f.iter().find(|(n, _)| *n == k).unwrap().1.clone();
+        assert_eq!(
+            get("required applications"),
+            "A.A (present), B.B (not yet checked)"
+        );
+    }
+
+    #[test]
     fn compliance_in_endpoint_fields() {
         let none = Endpoint::default();
         assert_eq!(compliance_state(&none), "");
@@ -4173,6 +4278,20 @@ mod tests {
         };
         assert!(cancel(&["web-01", "0198c6d4"]));
         assert!(!cancel(&["web-01"]));
+    }
+
+    #[test]
+    fn software_install_takes_a_version_but_not_with_all_or_upgrade() {
+        let ok = |args: &[&str]| parse(&[&["software", "install"], args].concat()).is_ok();
+        assert!(ok(&["web-01", "Git.Git", "--version", "2.45.0"]));
+        assert!(ok(&[
+            "--environment",
+            "prod",
+            "Git.Git",
+            "--version",
+            "2.45.0"
+        ]));
+        assert!(!ok(&["web-01", "--all", "--version", "2.45.0"]));
     }
 
     #[test]

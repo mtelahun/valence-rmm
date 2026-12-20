@@ -340,13 +340,29 @@ impl SoftwareUpdatesSent {
     }
 }
 
+/// Checks the Required applications and sends the result, if there is one. False once the
+/// Session is closed.
+async fn report_required(tx: &mpsc::Sender<AgentMessage>, ids: &[String]) -> bool {
+    match crate::required_applications::check(ids).await {
+        Some(report) => tx
+            .send(message(agent_message::Message::RequiredApplications(
+                report,
+            )))
+            .await
+            .is_ok(),
+        None => true,
+    }
+}
+
 /// Sends the Inventory now, then every `every` if it changed (ignoring `collected_at`).
 /// The pending Updates and the installed software go in their own messages, also only when
-/// they changed; an unknown software list is not sent. On Windows the Software updates too.
+/// they changed; an unknown software list is not sent. On Windows the Software updates too, and
+/// the Required applications' state every time.
 pub async fn send_inventory(
     tx: mpsc::Sender<AgentMessage>,
     every: Duration,
     updates: SoftwareUpdatesSent,
+    required: Arc<[String]>,
 ) {
     let mut last: Option<Inventory> = None;
     let mut last_pending: Option<PendingUpdates> = None;
@@ -388,19 +404,21 @@ pub async fn send_inventory(
             }
             last_software = Some(items);
         }
-        if !updates.report(&tx).await {
+        if !updates.report(&tx).await || !report_required(&tx, &required).await {
             return; // Session closed.
         }
     }
 }
 
 /// Check now: refreshes metadata, re-checks, and sends Inventory and PendingUpdates if the
-/// check worked, re-checks the Software updates, then sends Done. Sent in this order on one
-/// Session, so the Server has stored the list before it sees Done.
+/// check worked, re-checks the Software updates, then sends Done, then the Required
+/// applications. Sent in this order on one Session, so the Server has stored the lists before it
+/// sees Done.
 pub async fn check_updates(
     tx: mpsc::Sender<AgentMessage>,
     request_id: String,
     updates: SoftwareUpdatesSent,
+    required: Arc<[String]>,
 ) {
     crate::updates::refresh().await;
     let ok = match inventory().await {
@@ -422,6 +440,8 @@ pub async fn check_updates(
     let _ = tx
         .send(message(agent_message::Message::CheckUpdatesDone(done)))
         .await;
+    // After Done, so a slow check can't hold up the Server's Check now wait.
+    report_required(&tx, &required).await;
 }
 
 fn same_apart_from_time(a: &Inventory, b: &Inventory) -> bool {

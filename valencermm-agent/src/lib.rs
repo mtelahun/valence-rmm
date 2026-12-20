@@ -2,6 +2,7 @@
 
 pub mod commands;
 pub mod pairing;
+pub mod required_applications;
 pub mod self_update;
 pub mod service;
 pub mod services;

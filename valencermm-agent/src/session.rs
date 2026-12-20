@@ -30,7 +30,9 @@ use crate::update_install::{self, Installer};
 /// 5: can cancel a Software install.
 /// 6: can uninstall applications with winget.
 /// 7: reports its installs once per Session.
-pub const PROTOCOL_VERSION: u32 = 8;
+/// 8: can install a pinned version of an application.
+/// 9: can install packages on Linux with apt or dnf.
+pub const PROTOCOL_VERSION: u32 = 9;
 /// Renew the certificate when it expires within this window.
 pub const RENEW_WITHIN: Duration = Duration::from_secs(30 * 86_400);
 const RENEW_CHECK_EVERY: Duration = Duration::from_secs(86_400);
@@ -153,10 +155,12 @@ pub async fn session_once(
         ack.watched_services,
     )));
     let software_updates = telemetry::SoftwareUpdatesSent::default();
+    let required: Arc<[String]> = ack.required_applications.into();
     let _inventory = AbortOnDrop(tokio::spawn(telemetry::send_inventory(
         tx.clone(),
         interval_or(ack.inventory_interval, 3600),
         software_updates.clone(),
+        required.clone(),
     )));
 
     let mut heartbeat = interval(heartbeat_every);
@@ -208,6 +212,7 @@ pub async fn session_once(
                             tx.clone(),
                             req.request_id,
                             software_updates.clone(),
+                            required.clone(),
                         ));
                     }
                     // Runs apart from the Session; the outcome is recorded and resent.

@@ -6,8 +6,8 @@ use serde_json::json;
 use sqlx::PgPool;
 use uuid::Uuid;
 use valencermm_proto::common::v1::{
-    InstalledSoftware, Inventory, PendingUpdates, Sample, ServiceState, ServiceStatus,
-    SoftwareUpdates, SoftwareUpdatesState,
+    InstalledSoftware, Inventory, PendingUpdates, RequiredApplicationState, RequiredApplications,
+    Sample, ServiceState, ServiceStatus, SoftwareUpdates, SoftwareUpdatesState,
 };
 use valencermm_proto::operator::v1::UpdateInstallRebootState;
 
@@ -153,6 +153,52 @@ pub async fn installed_software(
         .bind(endpoint_id)
         .execute(&mut *tx)
         .await?;
+    tx.commit().await
+}
+
+/// Replaces the Endpoint's stored Required application states with the report, keeping only the
+/// ids on its Environment's list now (the list row is locked, so a change waits for this).
+pub async fn required_applications(
+    pool: &PgPool,
+    endpoint_id: Uuid,
+    report: &RequiredApplications,
+) -> sqlx::Result<()> {
+    let mut tx = pool.begin().await?;
+    let listed: Vec<String> = sqlx::query_scalar(
+        "SELECT r.ids FROM endpoints e
+         JOIN environment_required_applications r
+           ON r.environment_id = e.environment_id AND r.package_manager = 'winget'
+         WHERE e.id = $1 FOR SHARE OF r",
+    )
+    .bind(endpoint_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .unwrap_or_default();
+    let (ids, states): (Vec<&str>, Vec<i32>) = report
+        .items
+        .iter()
+        .filter(|i| listed.contains(&i.id) && i.state() != RequiredApplicationState::Unspecified)
+        .map(|i| (i.id.as_str(), i.state))
+        .unzip();
+    // Ids the Agent did not reach keep their earlier state; ids off the list lose it.
+    sqlx::query(
+        "DELETE FROM endpoint_required_applications
+         WHERE endpoint_id = $1 AND winget_id <> ALL($2::text[])",
+    )
+    .bind(endpoint_id)
+    .bind(&listed)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO endpoint_required_applications (endpoint_id, winget_id, state)
+         SELECT DISTINCT ON (id) $1, id, state FROM UNNEST($2::text[], $3::int[]) AS u (id, state)
+         ON CONFLICT (endpoint_id, winget_id) DO UPDATE SET state = EXCLUDED.state, checked_at = now()",
+    )
+    .bind(endpoint_id)
+    .bind(&ids)
+    .bind(&states)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await
 }
 
@@ -537,6 +583,87 @@ mod tests {
         );
         installed_software(&pool, ep, &software(&[])).await.unwrap();
         assert!(software_rows(&pool, ep).await.is_empty());
+    }
+
+    #[sqlx::test]
+    async fn required_applications_report_replaces_state_for_listed_ids_only(pool: PgPool) {
+        use valencermm_proto::common::v1::RequiredApplication;
+        let ep = endpoint(&pool).await;
+        sqlx::query(
+            "INSERT INTO environment_required_applications (environment_id, package_manager, ids)
+             SELECT environment_id, 'winget', '{A.A,B.B}' FROM endpoints WHERE id = $1",
+        )
+        .bind(ep)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let report = |items: &[(&str, RequiredApplicationState)]| RequiredApplications {
+            items: items
+                .iter()
+                .map(|(id, s)| RequiredApplication {
+                    id: id.to_string(),
+                    state: *s as i32,
+                })
+                .collect(),
+        };
+        let stored = || async {
+            sqlx::query_as::<_, (String, i32)>(
+                "SELECT winget_id, state FROM endpoint_required_applications
+                 WHERE endpoint_id = $1 ORDER BY winget_id",
+            )
+            .bind(ep)
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+        };
+        required_applications(
+            &pool,
+            ep,
+            &report(&[
+                ("A.A", RequiredApplicationState::Present),
+                ("C.C", RequiredApplicationState::Missing),
+            ]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(stored().await, [("A.A".to_string(), 1)]);
+        required_applications(
+            &pool,
+            ep,
+            &report(&[("B.B", RequiredApplicationState::Unknown)]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            stored().await,
+            [("A.A".to_string(), 1), ("B.B".to_string(), 3)]
+        );
+        // An empty report (the limit cut everything off) keeps the earlier state.
+        required_applications(&pool, ep, &report(&[]))
+            .await
+            .unwrap();
+        assert_eq!(stored().await.len(), 2);
+        // A later report replaces an id's state.
+        required_applications(
+            &pool,
+            ep,
+            &report(&[("A.A", RequiredApplicationState::Missing)]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            stored().await,
+            [("A.A".to_string(), 2), ("B.B".to_string(), 3)]
+        );
+        // An id no longer on the list loses its state even when not reported.
+        sqlx::query("UPDATE environment_required_applications SET ids = '{B.B}'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        required_applications(&pool, ep, &report(&[]))
+            .await
+            .unwrap();
+        assert_eq!(stored().await, [("B.B".to_string(), 3)]);
     }
 
     fn updates(state: SoftwareUpdatesState, ids: &[&str]) -> SoftwareUpdates {
