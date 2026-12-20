@@ -4,7 +4,7 @@ use valencermm_proto::common::v1::{
     SoftwareInstallAction, SoftwareInstallResult, SoftwareInstallResultKind, SoftwareUpdatesState,
 };
 use valencermm_proto::operator::v1::{
-    Alert, Environment, InstalledSoftwareMatch, ListInstalledSoftwareResponse,
+    Alert, Endpoint, Environment, InstalledSoftwareMatch, ListInstalledSoftwareResponse,
     ListPendingUpdatesResponse, ListSoftwareUpdatesResponse, Notification, SoftwareInstallRecord,
     SoftwareInstallStatus, SoftwareUpdateGroup, SoftwareUpdateMatch, UpgradeSoftwareResponse,
     VersionCount,
@@ -98,6 +98,20 @@ pub fn required_applications_details(e: &Environment, json: bool) -> String {
             (
                 "required applications",
                 e.required_winget_applications.join(", "),
+            ),
+        ],
+        json,
+    )
+}
+
+/// An Endpoint's excluded Required applications as details.
+pub fn endpoint_required_applications_details(e: &Endpoint, json: bool) -> String {
+    details(
+        &[
+            ("hostname", e.hostname.clone()),
+            (
+                "required applications excluded",
+                e.required_applications_exclude.join(", "),
             ),
         ],
         json,
