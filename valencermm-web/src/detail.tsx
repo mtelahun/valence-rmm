@@ -965,9 +965,12 @@ function SoftwareUpdates({ id, result, idle, reload, installed, failed }: { id: 
           </label>
           <label>
             Version (optional){" "}
-            <input value={version} placeholder="install exactly this version" onInput={(e) => setVersion(e.currentTarget.value)} />
+            <input value={version} placeholder="install exactly this version" onInput={(e) => {
+              setVersion(e.currentTarget.value);
+              if (e.currentTarget.value.trim() === "") setHold(false);
+            }} />
           </label>
-          <label>
+          <label class="check">
             <input type="checkbox" checked={hold} disabled={version.trim() === ""} onChange={(e) => setHold(e.currentTarget.checked)} /> Hold this application afterwards
           </label>
           {pinError && <p class="error" role="alert">{pinError}</p>}

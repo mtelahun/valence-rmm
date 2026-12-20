@@ -531,6 +531,7 @@ export function InstallSoftwareOnEnvironment({ environment, failed }: { environm
                       placeholder="install exactly this version"
                       onInput={(e) => {
                         setVersion(e.currentTarget.value);
+                        if (e.currentTarget.value.trim() === "") setHold(false);
                       }}
                     />
                   </label>
