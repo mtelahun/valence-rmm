@@ -125,7 +125,11 @@ A winget Hold (`valencermm updates hold add --winget-id <id> ...`, see [Hold pac
 
 ## Linux
 
-On a Linux Endpoint with apt or dnf you can install and uninstall packages by name. Installs use the repositories the Endpoint already uses, and a package that is already installed is never upgraded (upgrades are Updates, see [Patching](patching.md)). The Endpoint must be Online and its Agent at protocol version 9 or later. There is no web UI for it yet.
+On a Linux Endpoint with apt or dnf you can install and uninstall packages by name. Installs use the repositories the Endpoint already uses, and a package that is already installed is never upgraded (upgrades are Updates, see [Patching](patching.md)). The Endpoint must be Online and its Agent at protocol version 9 or later.
+
+**Web:** a Linux Endpoint's **Software** tab has **Install application** and **Uninstall application** (package names such as `htop`, separated by spaces or commas) and the **Software installs** list. There is no Software updates panel, **Upgrade all**, version or Hold, or Required applications; a note says "upgrades are Updates; see Patching" and links to the Endpoint's Patching tab. Uninstall asks you to confirm. The Server's rules below apply, and its error is shown under the form.
+
+**CLI:**
 
 ```sh
 valencermm software install web-01 htop curl
@@ -135,7 +139,7 @@ valencermm software uninstall web-01 htop
 valencermm software cancel web-01 <install-id>
 ```
 
-A name is 1 to 128 lowercase letters, digits, `.`, `+`, `-` or `_`, and does not start or end with `-`; uppercase letters, `/`, `:`, `=`, spaces, URLs and file paths are refused. `--all` is refused with "upgrades are Updates; see Patching". `--upgrade` does not cover Linux Endpoints: with `--environment` or `--everywhere` it skips them as not available. Software updates do not need to be known for a Linux Endpoint.
+A name is 1 to 128 lowercase letters, digits, `.`, `+`, `-` or `_`, and does not start or end with `-`; uppercase letters, `/`, `:`, `=`, spaces, URLs and file paths are refused. `--all` is refused with "upgrades are Updates; see Patching". `--upgrade` does not cover Linux Endpoints (upgrades are Updates, see Patching): with `--environment` or `--everywhere` it skips them as not available. Software updates do not need to be known for a Linux Endpoint.
 
 The Agent refreshes the package metadata (at most once a day), then runs `apt-get install` or `dnf install` (`apt-get remove` or `dnf remove` for an uninstall) as root for one name at a time, in order, giving each 30 minutes. The record shows which package manager ran. Each name ends in one of these results:
 
@@ -189,6 +193,8 @@ valencermm software uninstall --environment prod Git.Git Notepad++.Notepad++
 ```
 
 This starts the same uninstall on every Endpoint of the Environment (name or id) and prints a table with each Endpoint's outcome: **started** with its install id, or the refusal (**skipped (offline)**, **not available**, **rejected (busy)**). Every positional is an id, and at least one is needed; the id rules above apply. There is no `--all` or `--wait`. The command exits 0 whenever the Server handled the request, even if some Endpoints were refused. To follow or cancel one Endpoint's uninstall, use `valencermm software installs <endpoint>` and `valencermm software cancel <endpoint> <install-id>` with the id from the table. Each started uninstall is in the Audit log.
+
+Linux Endpoints are included, by package name, as for an install across an Environment: an Online Linux Endpoint at protocol version 9 or later starts the uninstall, an older one shows **not available**, and a Windows Endpoint is unchanged.
 
 A Server too old to uninstall across an Environment refuses the command (invalid argument or unimplemented) and starts nothing on any Endpoint; the command then prints the Server's message and a hint to upgrade the Server. That is different from the one-Endpoint command above, where an older Server installs the ids.
 
@@ -277,6 +283,14 @@ valencermm software install --environment prod --all
 With `--environment` (a name or id) every argument is an id, so give ids or `--all`, not both. The same id rules and the 50-id limit apply, and are checked once before any Endpoint is touched: a bad id starts nothing. There is no `--wait`; follow a started install with `valencermm software installs <endpoint>`.
 
 Each Endpoint has its own outcome: **started**, **skipped (offline)**, **not available**, **rejected (busy)**, **held** (a Hold covers every id, so nothing was sent), or, with `--all`, **nothing to install**. The command prints a table with the Endpoint, its outcome and, for a started install, the install id. A refusal is not an error: the command exits 0 whenever the Server handled the request. Every started install has its own entry in the Audit log.
+
+Linux Endpoints are included, so an Environment can mix both. What each Endpoint shows:
+
+- **Linux, valid package names** (such as `htop`): **started** when Online, at protocol version 9 or later and not busy; **not available** with an older Agent, **skipped (offline)** when Offline, **rejected (busy)** while an Update Install runs.
+- **Linux, an id that is not a package name** (such as `Git.Git` or one with uppercase letters), **Upgrade all**, or a **Version** (with or without Hold): **not available**. The record is stored and nothing is sent; the other Endpoints still run. Upgrades are Updates, see [Patching](patching.md).
+- **Windows**: as above, whatever the ids. A Linux-style name such as `htop` is sent as a winget id, and the Agent reports it not found.
+
+Linux installs never read or create Required applications or Holds.
 
 ## Upgrade an application everywhere it is behind
 
