@@ -15,7 +15,9 @@ use valencermm_proto::operator::v1::{
 };
 
 use crate::sessions::Sessions;
-use crate::software_installs::{self, CancelError, NewSoftwareInstall, CANCEL_PROTOCOL_VERSION};
+use crate::software_installs::{
+    self, CancelError, HoldAfter, NewSoftwareInstall, CANCEL_PROTOCOL_VERSION,
+};
 use crate::update_installs::{self, NewUpdateInstall, RequestError};
 use crate::update_window::{next_window_unless, window_containing};
 
@@ -331,6 +333,7 @@ async fn software_step(
         action: SoftwareInstallAction::Install,
         allow_linux: false,
         version: None,
+        hold: HoldAfter::No,
     };
     let install = match software_installs::request(pool, sessions, new).await {
         Ok(install) => install,

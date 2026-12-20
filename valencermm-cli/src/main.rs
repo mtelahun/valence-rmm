@@ -254,6 +254,10 @@ enum SoftwareCmd {
         /// --all or --upgrade.
         #[arg(long, value_name = "VERSION", conflicts_with_all = ["all", "upgrade"])]
         version: Option<String>,
+        /// Create a winget Hold on the id once the pinned install succeeds (installed, upgraded
+        /// or already installed): on the Endpoint, or on the Environment with --environment.
+        #[arg(long, requires = "version")]
+        hold: bool,
         /// Upgrade this winget id (exact, including case) on every Endpoint that lists a Software
         /// update for it; needs --environment or --everywhere.
         #[arg(
@@ -1831,6 +1835,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     wait,
                     environment,
                     version,
+                    hold,
                     upgrade,
                     everywhere,
                 },
@@ -1873,6 +1878,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                         action: SoftwareInstallAction::Install as i32,
                         uninstall_ids: Vec::new(),
                         version,
+                        hold,
                     }))
                     .await
                     .map_err(status)?
@@ -1898,6 +1904,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     all,
                     action: SoftwareInstallAction::Install as i32,
                     version,
+                    hold,
                 }))
                 .await
                 .map_err(status)?
@@ -1949,6 +1956,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     all: false,
                     action: SoftwareInstallAction::Uninstall as i32,
                     version: None,
+                    hold: false,
                 }))
                 .await
                 .map_err(status)?
@@ -3552,6 +3560,7 @@ fn uninstall_on_environment_request(
         action: SoftwareInstallAction::Uninstall as i32,
         uninstall_ids: ids,
         version: None,
+        hold: false,
     }
 }
 
@@ -4292,6 +4301,22 @@ mod tests {
             "2.45.0"
         ]));
         assert!(!ok(&["web-01", "--all", "--version", "2.45.0"]));
+    }
+
+    #[test]
+    fn software_install_hold_needs_a_version() {
+        let ok = |args: &[&str]| parse(&[&["software", "install"], args].concat()).is_ok();
+        assert!(ok(&["web-01", "Git.Git", "--version", "2.45.0", "--hold"]));
+        assert!(ok(&[
+            "--environment",
+            "prod",
+            "Git.Git",
+            "--version",
+            "2.45.0",
+            "--hold"
+        ]));
+        assert!(!ok(&["web-01", "Git.Git", "--hold"]));
+        assert!(!ok(&["--environment", "prod", "Git.Git", "--hold"]));
     }
 
     #[test]

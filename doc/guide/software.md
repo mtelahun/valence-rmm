@@ -100,6 +100,15 @@ valencermm software install web-01 Git.Git --version 2.45.0
 valencermm software install --environment prod Git.Git --version 2.45.0
 ```
 
+To hold the application once the install succeeds, tick **Hold this application afterwards** (it needs a Version) or add `--hold`, on an Endpoint or with `--environment`:
+
+```sh
+valencermm software install web-01 Git.Git --version 2.45.0 --hold
+valencermm software install --environment prod Git.Git --version 2.45.0 --hold
+```
+
+The Hold is created when a result is **installed**, **upgraded** or **already installed**; no other result creates one. It holds the Endpoint for an install on one Endpoint and the whole Environment for an install across an Environment, matches the exact winget id, never expires, and has the note "After the pinned install of ID VERSION". It is made by you, appears in the Audit log as a created Hold, and is made once: with `--wait` it exists when the command returns. Across an Environment the Hold follows the first success after every Endpoint was asked, so it never holds part of its own install; installs already sent are not affected. A Hold that already exists at the same scope is kept and no second one is made, and none is made when you no longer have access to the Environment. Remove it like any [Hold](#held-applications) with `valencermm updates hold remove <id>`.
+
 A version is 1 to 64 letters, digits, `.`, `_`, `+` or `-`, and does not start with `-`. A Version needs exactly one id, an install (not an uninstall) and no `--all`; the Server refuses it otherwise. The Agent reads the installed version with winget first and compares only the numeric dot parts, where a missing trailing part counts as 0 (1.2 equals 1.2.0). It never downgrades and never guesses. The result is one of:
 
 - **installed** or **upgraded**: the application was not installed, or an older version was, and the requested version is now installed.
