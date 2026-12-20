@@ -1030,11 +1030,12 @@ impl Host for System {
                 apt_reboot_required(Path::new("/var/run/reboot-required").exists(), installed)
             }
             Manager::Dnf => {
-                let mut code = updates::output("dnf", &["needs-restarting", "-r"]).await;
-                if code.is_none() {
-                    code = updates::output("dnf5", &["needs-restarting"]).await;
-                }
-                dnf_reboot_required(code.map(|(c, _)| c))
+                let dnf = dnf_output("dnf", &["needs-restarting", "-r"]).await;
+                let dnf5 = match dnf {
+                    None => dnf_output("dnf5", &["needs-restarting"]).await,
+                    Some(_) => None,
+                };
+                dnf_reboot_required(dnf, dnf5)
             }
             Manager::Windows => crate::update_install_windows::read_reboot(record, dir),
         }
@@ -1051,12 +1052,35 @@ fn apt_reboot_required(flag_file: bool, notifier_installed: bool) -> RebootRequi
     }
 }
 
+/// Runs a dnf command in the C locale and returns (exit code, stdout then stderr), or None if it
+/// can't run or times out.
 #[cfg(not(windows))]
-/// `needs-restarting -r` exits 1 when a reboot is needed; None: the command could not run.
-fn dnf_reboot_required(exit: Option<i32>) -> RebootRequired {
-    match exit {
-        Some(1) => RebootRequired::Yes,
-        Some(0) => RebootRequired::No,
+async fn dnf_output(program: &str, args: &[&str]) -> Option<(i32, String)> {
+    let run = tokio::process::Command::new(system_tool(program))
+        .args(args)
+        .env("LC_ALL", "C")
+        .kill_on_drop(true)
+        .output();
+    let out = tokio::time::timeout(Duration::from_secs(300), run)
+        .await
+        .ok()?
+        .ok()?;
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Some((out.status.code().unwrap_or(-1), text))
+}
+
+#[cfg(not(windows))]
+/// `needs-restarting -r` exits 1 and says `Reboot is required` when a reboot is needed. Exit 1 is
+/// also what a plain error gives (a missing plugin: `No such command`), so that is unknown. dnf5's
+/// result (`needs-restarting`, no `-r`) counts only where `dnf` could not run.
+fn dnf_reboot_required(dnf: Option<(i32, String)>, dnf5: Option<(i32, String)>) -> RebootRequired {
+    match dnf.or(dnf5) {
+        Some((0, _)) => RebootRequired::No,
+        Some((1, out)) if out.contains("Reboot is required") => RebootRequired::Yes,
         _ => RebootRequired::Unknown,
     }
 }
@@ -1634,11 +1658,20 @@ mod tests {
 
     #[cfg(not(windows))]
     #[test]
-    fn dnf_signal_comes_from_the_exit_code() {
-        assert_eq!(dnf_reboot_required(Some(1)), RebootRequired::Yes);
-        assert_eq!(dnf_reboot_required(Some(0)), RebootRequired::No);
-        assert_eq!(dnf_reboot_required(None), RebootRequired::Unknown);
-        assert_eq!(dnf_reboot_required(Some(2)), RebootRequired::Unknown);
+    fn dnf_signal_comes_from_the_exit_code_and_sentence() {
+        let said = "\nReboot is required to fully utilize these updates.\n";
+        let ran = |code: i32, out: &str| Some((code, out.to_string()));
+        let check = |dnf, dnf5| dnf_reboot_required(dnf, dnf5);
+        assert_eq!(check(ran(0, ""), None), RebootRequired::No);
+        assert_eq!(check(ran(1, said), None), RebootRequired::Yes);
+        let missing = "No such command: needs-restarting";
+        assert_eq!(check(ran(1, missing), None), RebootRequired::Unknown);
+        assert_eq!(check(ran(2, said), None), RebootRequired::Unknown);
+        assert_eq!(check(None, None), RebootRequired::Unknown);
+        // dnf could not run: dnf5 decides.
+        assert_eq!(check(None, ran(1, said)), RebootRequired::Yes);
+        assert_eq!(check(None, ran(1, "error")), RebootRequired::Unknown);
+        assert_eq!(check(None, ran(0, "")), RebootRequired::No);
     }
 
     #[tokio::test]

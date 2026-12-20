@@ -272,8 +272,8 @@ pub fn refresh_due(last: Option<SystemTime>, now: SystemTime) -> bool {
 }
 
 /// `dnf needs-restarting -r` exits 1 and says `Reboot is required` when a reboot is needed; where
-/// `dnf` cannot run it, dnf5's `needs-restarting` (no `-r`) does the same, as in `update_install`
-/// (which does not read the sentence yet). Anything else says no.
+/// `dnf` cannot run it, dnf5's `needs-restarting` (no `-r`) does the same, as in `update_install`.
+/// Anything else says no.
 async fn dnf_reboot_required<H: Host>(host: &H) -> bool {
     let deadline = Instant::now() + Duration::from_secs(5 * 60);
     let command = |program, args: &[&str]| Command {

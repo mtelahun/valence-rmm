@@ -18,10 +18,15 @@
   updates, unless held or excluded. An Endpoint excludes ids with
   `valencermm endpoint required-apps <endpoint> --exclude <id>`. A missing Required application
   makes an Endpoint Behind (reason *required application missing*).
+- The Environment's Overview tab shows how many Endpoints are missing a Required application.
 - Uninstall packages on Linux Endpoints with apt or dnf: `valencermm software uninstall <endpoint> <name>...`.
   Essential and protected packages end **refused: protected**, and an uninstall that would also
   remove or install other packages is refused and lists them. Linux installs and uninstalls report
   **reboot required** on the result and mark the Endpoint. The Agent never reboots.
+
+### Fixed
+
+- Update Installs on dnf no longer mark an Endpoint for reboot when the `needs-restarting` check fails (a missing plugin or unreachable repositories); only its "Reboot is required" answer does.
 
 ## 0.4.5 - 2026-12-18
 
