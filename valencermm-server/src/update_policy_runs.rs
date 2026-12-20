@@ -310,9 +310,12 @@ async fn software_step(
         .and_then(|b| Inventory::decode(b.as_slice()).ok())
         .and_then(|i| i.os)
         .is_some_and(|os| os.family == "windows");
+    let wanted = !software_installs::wanted_required(pool, &[id])
+        .await?
+        .is_empty();
     let due = end - now >= SOFTWARE_MIN_LEFT
         && windows
-        && listed
+        && (listed || wanted)
         && state == Some(SoftwareUpdatesState::Known as i32)
         && sessions
             .protocol_version(id)
@@ -330,6 +333,7 @@ async fn software_step(
         operator_username: REQUESTER.into(),
         ids: Vec::new(),
         all: true,
+        required: true,
         action: SoftwareInstallAction::Install,
         allow_linux: false,
         version: None,
@@ -1359,6 +1363,175 @@ mod tests {
         tick(&pool, &sessions, "2026-06-03T02:31:00Z").await;
         assert_eq!(runs(&pool, ep).await[0].0, STARTED);
         assert_eq!(update_installs_of(&pool, ep).await, 1);
+    }
+
+    /// `list` is the Environment's Required applications; `states` are the Endpoint's reported
+    /// (id, state); `exclude` its exclusions.
+    async fn required(
+        pool: &PgPool,
+        env: Uuid,
+        ep: Uuid,
+        list: &[&str],
+        states: &[(&str, i16)],
+        exclude: &[&str],
+    ) {
+        let list: Vec<String> = list.iter().map(|s| s.to_string()).collect();
+        let exclude: Vec<String> = exclude.iter().map(|s| s.to_string()).collect();
+        sqlx::query(
+            "INSERT INTO environment_required_applications (environment_id, package_manager, ids)
+             VALUES ($1, 'winget', $2)",
+        )
+        .bind(env)
+        .bind(list)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO endpoint_required_application_exclusions (endpoint_id, package_manager, ids)
+             VALUES ($1, 'winget', $2)",
+        )
+        .bind(ep)
+        .bind(exclude)
+        .execute(pool)
+        .await
+        .unwrap();
+        for (id, state) in states {
+            sqlx::query(
+                "INSERT INTO endpoint_required_applications (endpoint_id, winget_id, state)
+                 VALUES ($1, $2, $3)",
+            )
+            .bind(ep)
+            .bind(id)
+            .bind(state)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+    }
+
+    #[sqlx::test]
+    async fn missing_required_applications_join_the_software_updates_in_one_install(pool: PgPool) {
+        let env = env_with_policy(&pool).await;
+        software_on(&pool, env, true).await;
+        let ep = windows_ep(&pool, env).await;
+        required(&pool, env, ep, &["C.C"], &[("C.C", 2)], &[]).await;
+        let sessions = Sessions::default();
+        let _on = online_v(&sessions, ep, 5);
+        tick(&pool, &sessions, OPEN).await;
+        let s = sw(&pool, ep).await;
+        assert_eq!((s.len(), s[0].1.as_str(), s[0].2), (1, "policy", RUNNING));
+        assert_eq!(s[0].3, ["A.A", "B.B", "C.C"]);
+        assert_eq!(update_installs_of(&pool, ep).await, 0);
+        finish(&pool, ep, s[0].0, SoftwareInstallResultKind::Upgraded).await;
+        tick(&pool, &sessions, "2026-06-03T03:01:00Z").await;
+        assert_eq!(update_installs_of(&pool, ep).await, 1);
+        assert_eq!(sw(&pool, ep).await.len(), 1);
+    }
+
+    #[sqlx::test]
+    async fn a_missing_required_application_alone_makes_the_install_due(pool: PgPool) {
+        let env = env_with_policy(&pool).await;
+        software_on(&pool, env, true).await;
+        let ep = windows_ep(&pool, env).await;
+        sqlx::query("DELETE FROM software_updates")
+            .execute(&pool)
+            .await
+            .unwrap();
+        required(&pool, env, ep, &["C.C"], &[("C.C", 2)], &[]).await;
+        let sessions = Sessions::default();
+        let (mut rx, _on) = online_v(&sessions, ep, 5);
+        tick(&pool, &sessions, OPEN).await;
+        let s = sw(&pool, ep).await;
+        assert_eq!((s.len(), s[0].2), (1, RUNNING));
+        assert_eq!(s[0].3, ["C.C"]);
+        let sent = rx.try_recv().unwrap().unwrap();
+        let Some(valencermm_proto::agent::v1::server_message::Message::SoftwareInstall(m)) =
+            sent.message
+        else {
+            panic!("not a Software install");
+        };
+        assert_eq!(m.ids, ["C.C"]);
+    }
+
+    #[sqlx::test]
+    async fn excluded_unknown_present_and_unchecked_ids_are_not_installed(pool: PgPool) {
+        let env = env_with_policy(&pool).await;
+        software_on(&pool, env, true).await;
+        let ep = windows_ep(&pool, env).await;
+        sqlx::query("DELETE FROM software_updates")
+            .execute(&pool)
+            .await
+            .unwrap();
+        required(
+            &pool,
+            env,
+            ep,
+            &["C.C", "D.D", "E.E", "F.F", "G.G"],
+            &[("C.C", 2), ("D.D", 3), ("E.E", 1), ("G.G", 2)],
+            &["c.c", "G.G"],
+        )
+        .await;
+        let sessions = Sessions::default();
+        let _on = online_v(&sessions, ep, 5);
+        tick(&pool, &sessions, OPEN).await;
+        assert!(sw(&pool, ep).await.is_empty());
+        assert_eq!(update_installs_of(&pool, ep).await, 1);
+    }
+
+    #[sqlx::test]
+    async fn missing_required_applications_wait_for_the_software_updates_setting(pool: PgPool) {
+        let env = env_with_policy(&pool).await;
+        let ep = windows_ep(&pool, env).await;
+        required(&pool, env, ep, &["C.C"], &[("C.C", 2)], &[]).await;
+        let sessions = Sessions::default();
+        let _on = online_v(&sessions, ep, 5);
+        tick(&pool, &sessions, OPEN).await;
+        assert!(sw(&pool, ep).await.is_empty());
+        assert_eq!(update_installs_of(&pool, ep).await, 1);
+    }
+
+    #[sqlx::test]
+    async fn a_held_required_application_is_not_sent(pool: PgPool) {
+        let env = env_with_policy(&pool).await;
+        software_on(&pool, env, true).await;
+        let ep = windows_ep(&pool, env).await;
+        sqlx::query("DELETE FROM software_updates")
+            .execute(&pool)
+            .await
+            .unwrap();
+        required(&pool, env, ep, &["C.C"], &[("C.C", 2)], &[]).await;
+        sqlx::query(
+            "INSERT INTO holds (id, environment_id, os, match_pattern, note, created_by)
+             VALUES (gen_random_uuid(), $1, 4, 'c.c', '', 'alice')",
+        )
+        .bind(env)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let sessions = Sessions::default();
+        let (mut rx, _on) = online_v(&sessions, ep, 5);
+        tick(&pool, &sessions, OPEN).await;
+        let s = sw(&pool, ep).await;
+        assert_eq!((s.len(), s[0].2), (1, FINISHED));
+        assert!(rx.try_recv().is_err(), "nothing was sent");
+        tick(&pool, &sessions, "2026-06-03T02:31:00Z").await;
+        assert_eq!(update_installs_of(&pool, ep).await, 1);
+    }
+
+    #[sqlx::test]
+    async fn more_than_50_combined_ids_go_in_one_install(pool: PgPool) {
+        let env = env_with_policy(&pool).await;
+        software_on(&pool, env, true).await;
+        let ep = windows_ep(&pool, env).await;
+        let ids: Vec<String> = (0..50).map(|i| format!("R.App{i:02}")).collect();
+        let list: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let states: Vec<(&str, i16)> = list.iter().map(|i| (*i, 2)).collect();
+        required(&pool, env, ep, &list, &states, &[]).await;
+        let sessions = Sessions::default();
+        let _on = online_v(&sessions, ep, 5);
+        tick(&pool, &sessions, OPEN).await;
+        let s = sw(&pool, ep).await;
+        assert_eq!((s.len(), s[0].2, s[0].3.len()), (1, RUNNING, 52));
     }
 
     #[sqlx::test]

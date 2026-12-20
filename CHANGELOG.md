@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### Upgrading
+
+- Environments that already have a saved Required applications list start installing the
+  missing applications at the next Update window where Software updates is on, and a *behind*
+  Alert for a missing application opens straight away, whatever the Software updates setting.
+
+### Added
+
+- Install missing Required applications in the Update window, together with the Software
+  updates, unless held or excluded. An Endpoint excludes ids with
+  `valencermm endpoint required-apps <endpoint> --exclude <id>`. A missing Required application
+  makes an Endpoint Behind (reason *required application missing*).
+
 ## 0.4.5 - 2026-12-18
 
 ### Upgrading

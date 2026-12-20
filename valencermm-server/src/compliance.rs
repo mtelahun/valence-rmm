@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 use crate::holds::{matching_hold, matching_winget_hold};
 use crate::operator_service::{hold_from_row, HoldRow, HOLD_SELECT};
+use crate::software_installs;
 
 /// The Environment's thresholds, in days.
 pub struct Thresholds {
@@ -36,6 +37,8 @@ pub struct Stored<'a> {
     pub pending: &'a [(String, Option<bool>, DateTime<Utc>)],
     /// Software updates as (winget id, first seen); only for an Endpoint that reports them.
     pub software: &'a [(String, DateTime<Utc>)],
+    /// Required applications wanted on the Endpoint (reported missing, not excluded).
+    pub required_missing: &'a [String],
 }
 
 pub fn compute(stored: &Stored, holds: &[Hold], t: &Thresholds, now: DateTime<Utc>) -> Compliance {
@@ -72,6 +75,13 @@ pub fn compute(stored: &Stored, holds: &[Hold], t: &Thresholds, now: DateTime<Ut
         })
     {
         reasons.push(BehindReason::SoftwareTooLong);
+    }
+    if stored
+        .required_missing
+        .iter()
+        .any(|id| matching_winget_hold(holds, id, now).is_none())
+    {
+        reasons.push(BehindReason::RequiredApplicationMissing);
     }
     let state = if !reasons.is_empty() {
         ComplianceState::Behind
@@ -144,6 +154,7 @@ pub async fn load(
     .bind(ids)
     .fetch_all(pool)
     .await?;
+    let required = software_installs::wanted_required(pool, ids).await?;
     let env_ids: Vec<Uuid> = stored.iter().map(|s| s.1).collect();
     let policies: Vec<(Uuid, i32, i32, i32, bool, i32)> = sqlx::query_as(
         "SELECT environment_id, behind_days, stale_days, behind_windows, enabled, software_behind_days FROM update_policies
@@ -199,6 +210,11 @@ pub async fn load(
                 .filter(|u| u.0 == *id)
                 .map(|u| (u.1.clone(), u.2))
                 .collect();
+            let required_missing: Vec<String> = required
+                .iter()
+                .filter(|r| r.0 == *id)
+                .map(|r| r.1.clone())
+                .collect();
             let holds: Vec<Hold> = holds
                 .iter()
                 .filter(|h| {
@@ -216,6 +232,7 @@ pub async fn load(
                     missed_in_a_row,
                     pending: &pending,
                     software: &software,
+                    required_missing: &required_missing,
                 },
                 &holds,
                 &Thresholds {
@@ -289,6 +306,7 @@ mod tests {
             missed_in_a_row: 0,
             pending: &pending,
             software: &[],
+            required_missing: &[],
         };
         compute(&stored, holds, &T, now())
     }
@@ -399,6 +417,7 @@ mod tests {
             missed_in_a_row: 0,
             pending: &pending,
             software: &[],
+            required_missing: &[],
         };
         let c = compute(&stored, &[hold("curl")], &T, now());
         assert_eq!(c.state, ComplianceState::Compliant as i32);
@@ -420,6 +439,7 @@ mod tests {
             missed_in_a_row: missed,
             pending: &[],
             software: &[],
+            required_missing: &[],
         };
         compute(&stored, &[], &T, now())
     }
@@ -457,6 +477,7 @@ mod tests {
             missed_in_a_row: 5,
             pending: &[],
             software: &[],
+            required_missing: &[],
         };
         let c = compute(&stored, &[], &t, now());
         assert_eq!(c.state, ComplianceState::Compliant as i32);
@@ -505,6 +526,7 @@ mod tests {
             missed_in_a_row: 0,
             pending: &[],
             software: &software,
+            required_missing: &[],
         };
         let t = Thresholds {
             software_behind_days: days,
@@ -593,6 +615,92 @@ mod tests {
         // Not known, never reported, or no rows: no reason.
         for (state, rows) in [(Some(1), true), (None, true), (Some(2), false)] {
             let c = load_software(&pool, state, rows, true).await;
+            assert_eq!(c.state, ComplianceState::Compliant as i32);
+        }
+    }
+
+    /// Compliance of an Endpoint whose list has `C.C` (state `state`, none: no row), with the
+    /// given exclusion and hold on `C.C`, winget state `winget` and Software updates setting `sw`.
+    async fn load_required(
+        pool: &PgPool,
+        state: Option<i16>,
+        exclude: bool,
+        hold: bool,
+        winget: Option<i32>,
+        sw: bool,
+    ) -> Compliance {
+        let (env, ep) = (Uuid::now_v7(), Uuid::now_v7());
+        sqlx::query("INSERT INTO environments (id, name) VALUES ($1, $1::text)")
+            .bind(env)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO endpoints (id, environment_id, hostname, update_metadata_refreshed_at, software_updates_state) VALUES ($1, $2, 'a', now(), $3)")
+            .bind(ep)
+            .bind(env)
+            .bind(winget)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO update_policies (environment_id, software_updates) VALUES ($1, $2)",
+        )
+        .bind(env)
+        .bind(sw)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO environment_required_applications (environment_id, package_manager, ids) VALUES ($1, 'winget', '{C.C}')")
+            .bind(env)
+            .execute(pool)
+            .await
+            .unwrap();
+        if let Some(state) = state {
+            sqlx::query("INSERT INTO endpoint_required_applications (endpoint_id, winget_id, state) VALUES ($1, 'C.C', $2)")
+                .bind(ep)
+                .bind(state)
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+        if exclude {
+            sqlx::query("INSERT INTO endpoint_required_application_exclusions (endpoint_id, package_manager, ids) VALUES ($1, 'winget', '{c.c}')")
+                .bind(ep)
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+        if hold {
+            sqlx::query("INSERT INTO holds (id, environment_id, os, match_pattern, note, created_by) VALUES (gen_random_uuid(), $1, 4, 'C.C', '', 'alice')")
+                .bind(env)
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+        load(pool, &[ep], Utc::now())
+            .await
+            .unwrap()
+            .remove(&ep)
+            .unwrap()
+    }
+
+    #[sqlx::test]
+    async fn load_required_application_reason(pool: PgPool) {
+        // Whatever the install setting says.
+        for sw in [true, false] {
+            let c = load_required(&pool, Some(2), false, false, Some(2), sw).await;
+            assert_eq!(c.state, ComplianceState::Behind as i32);
+            assert_eq!(reasons(&c), [BehindReason::RequiredApplicationMissing]);
+        }
+        for (state, exclude, hold, winget) in [
+            (Some(2), false, true, Some(2)),
+            (Some(2), true, false, Some(2)),
+            (Some(3), false, false, Some(2)),
+            (None, false, false, Some(2)),
+            (Some(2), false, false, Some(1)),
+            (Some(2), false, false, None),
+        ] {
+            let c = load_required(&pool, state, exclude, hold, winget, true).await;
             assert_eq!(c.state, ComplianceState::Compliant as i32);
         }
     }

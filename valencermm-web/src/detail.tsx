@@ -175,6 +175,8 @@ function Compliance({ endpoint }: { endpoint: Endpoint }) {
                   {r === BehindReason.LIST_STALE && `The Update list is more than ${c.staleDays} days old`}
                   {r === BehindReason.SOFTWARE_TOO_LONG &&
                     `A Software update has been pending for more than ${c.softwareBehindDays} days`}
+                  {r === BehindReason.REQUIRED_APPLICATION_MISSING &&
+                    'A Required application is missing'}
                 </li>
               ))}
             </ul>
