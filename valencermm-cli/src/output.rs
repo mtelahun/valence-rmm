@@ -90,6 +90,20 @@ pub fn watched_services_details(e: &Environment, json: bool) -> String {
     )
 }
 
+/// An Environment's Required applications as details.
+pub fn required_applications_details(e: &Environment, json: bool) -> String {
+    details(
+        &[
+            ("name", e.name.clone()),
+            (
+                "required applications",
+                e.required_winget_applications.join(", "),
+            ),
+        ],
+        json,
+    )
+}
+
 fn object(keys: &[&str], values: &[String]) -> Value {
     let map: Map<String, Value> = keys
         .iter()

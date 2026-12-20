@@ -12,9 +12,9 @@ use tonic::metadata::MetadataValue;
 use tonic::{Request, Response, Status};
 use uuid::Uuid;
 use valencermm_proto::common::v1::{
-    CommandResult, DiskSample, InterfaceSample, Interpreter, Inventory, RebootPolicy, Sample,
-    ServiceState, SoftwareInstallAction, SoftwareItem, SoftwareUpdate, UpdateResult,
-    UpdateSelection, UpdateStatus,
+    CommandResult, DiskSample, InterfaceSample, Interpreter, Inventory, RebootPolicy,
+    RequiredApplication, Sample, ServiceState, SoftwareInstallAction, SoftwareItem, SoftwareUpdate,
+    UpdateResult, UpdateSelection, UpdateStatus,
 };
 use valencermm_proto::operator::v1::operator_service_server::OperatorService;
 use valencermm_proto::operator::v1::*;
@@ -202,6 +202,7 @@ impl OperatorService for OperatorApi {
             memory_threshold_percent: memory as u32,
             disk_threshold_percent: disk as u32,
             watched_services: Vec::new(),
+            required_winget_applications: Vec::new(),
         }))
     }
 
@@ -827,6 +828,23 @@ impl OperatorService for OperatorApi {
         .map(|(name, status)| ServiceState { name, status })
         .collect();
         self.fill_watched_services(&mut endpoint).await?;
+        endpoint.required_applications = sqlx::query_as(
+            "SELECT a.id, coalesce(s.state, 0)
+             FROM endpoints e
+             JOIN environment_required_applications r
+               ON r.environment_id = e.environment_id AND r.package_manager = 'winget'
+             CROSS JOIN LATERAL unnest(r.ids) AS a (id)
+             LEFT JOIN endpoint_required_applications s
+               ON s.endpoint_id = e.id AND s.winget_id = a.id
+             WHERE e.id = $1 ORDER BY a.id",
+        )
+        .bind(id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(internal)?
+        .into_iter()
+        .map(|(id, state)| RequiredApplication { id, state })
+        .collect();
         Ok(Response::new(endpoint))
     }
 
@@ -924,6 +942,85 @@ impl OperatorService for OperatorApi {
         self.fill_compliance(&mut endpoint).await?;
         let [endpoint] = endpoint;
         Ok(Response::new(endpoint))
+    }
+
+    async fn set_environment_required_applications(
+        &self,
+        req: Request<SetEnvironmentRequiredApplicationsRequest>,
+    ) -> Result<Response<Environment>, Status> {
+        let operator = authenticate(&self.pool, &req).await?;
+        let req = req.into_inner();
+        let id = parse_id(&req.environment_id, "environment_id")?;
+        self.require_environment(&operator, id).await?;
+        if req.package_manager != "winget" {
+            return Err(Status::invalid_argument(
+                "the package manager must be winget",
+            ));
+        }
+        // Sorted and without duplicates.
+        let ids: Vec<String> = req
+            .ids
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if ids.len() > MAX_REQUIRED_APPLICATIONS {
+            return Err(Status::invalid_argument(format!(
+                "an Environment has at most {MAX_REQUIRED_APPLICATIONS} Required applications"
+            )));
+        }
+        if !ids.iter().all(|i| software_installs::valid_id(i)) {
+            return Err(Status::invalid_argument(
+                "an id must be 1 to 128 characters of letters, digits, . _ + -, not starting with -",
+            ));
+        }
+        let mut tx = self.pool.begin().await.map_err(internal)?;
+        let name: String = sqlx::query_scalar("SELECT name FROM environments WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(internal)?
+            .ok_or_else(|| Status::not_found("no such Environment"))?;
+        sqlx::query(
+            "INSERT INTO environment_required_applications (environment_id, package_manager, ids)
+             VALUES ($1, 'winget', $2)
+             ON CONFLICT (environment_id, package_manager) DO UPDATE SET ids = EXCLUDED.ids",
+        )
+        .bind(id)
+        .bind(&ids)
+        .execute(&mut *tx)
+        .await
+        .map_err(internal)?;
+        sqlx::query(
+            "DELETE FROM endpoint_required_applications
+             WHERE winget_id <> ALL ($2)
+               AND endpoint_id IN (SELECT id FROM endpoints WHERE environment_id = $1)",
+        )
+        .bind(id)
+        .bind(&ids)
+        .execute(&mut *tx)
+        .await
+        .map_err(internal)?;
+        audit::record(
+            &mut *tx,
+            audit::Entry {
+                actor: &operator.username,
+                action: audit::SET_ENVIRONMENT_REQUIRED_APPLICATIONS,
+                environment_id: Some(id),
+                target_id: Some(id),
+                target_name: &name,
+                detail: json!({ "package_manager": "winget", "ids": ids }),
+            },
+        )
+        .await
+        .map_err(internal)?;
+        tx.commit().await.map_err(internal)?;
+        let row: EnvironmentRow = sqlx::query_as(&format!("{ENVIRONMENT_SELECT} WHERE e.id = $1"))
+            .bind(id)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(internal)?;
+        Ok(Response::new(environment(row)))
     }
 
     async fn set_endpoint_watched_services(
@@ -3218,7 +3315,9 @@ const ENVIRONMENT_SELECT: &str =
               JOIN operators o ON o.id = r.operator_id
               WHERE r.environment_id = e.id ORDER BY o.username),
         ARRAY[e.cpu_threshold_percent, e.memory_threshold_percent, e.disk_threshold_percent],
-        e.watched_services
+        e.watched_services,
+        coalesce((SELECT r.ids FROM environment_required_applications r
+                  WHERE r.environment_id = e.id AND r.package_manager = 'winget'), '{}')
      FROM environments e";
 type EnvironmentRow = (
     Uuid,
@@ -3230,6 +3329,7 @@ type EnvironmentRow = (
     Vec<bool>,
     Vec<bool>,
     Vec<i32>,
+    Vec<String>,
     Vec<String>,
 );
 
@@ -3245,6 +3345,7 @@ fn environment(
         emails,
         percents,
         watched_services,
+        required_winget_applications,
     ): EnvironmentRow,
 ) -> Environment {
     let percent = |i: usize| percents.get(i).copied().unwrap_or(0) as u32;
@@ -3258,6 +3359,7 @@ fn environment(
         memory_threshold_percent: percent(1),
         disk_threshold_percent: percent(2),
         watched_services,
+        required_winget_applications,
         alert_recipients: usernames
             .into_iter()
             .zip(dashboards)
@@ -3526,6 +3628,8 @@ type NotificationRow = (
 
 /// Most Tags an Endpoint can have.
 const MAX_TAGS: i64 = 20;
+/// The most Required applications an Environment lists per package manager.
+const MAX_REQUIRED_APPLICATIONS: usize = 50;
 
 /// Endpoint columns, its alert settings and latest Inventory (encoded), if any.
 const ENDPOINT_SELECT: &str =
@@ -4375,6 +4479,7 @@ impl OperatorApi {
             watched_services_add: Vec::new(),
             watched_services_exclude: Vec::new(),
             watched_services: Vec::new(),
+            required_applications: Vec::new(),
         }
     }
 
@@ -14211,6 +14316,123 @@ mod tests {
         .await
         .unwrap();
         assert!(!details.contains(PASSWORD) && !details.contains("password"));
+    }
+
+    #[sqlx::test]
+    async fn required_applications_are_validated_replaced_audited_and_limited_to_members(
+        pool: PgPool,
+    ) {
+        let (mut client, pool) = start(pool).await;
+        let admin = login(&mut client, "admin", PASSWORD).await.unwrap();
+        for u in ["bob", "carol"] {
+            add_user(&mut client, &admin, u).await;
+        }
+        let bob = login(&mut client, "bob", PASSWORD).await.unwrap();
+        let carol = login(&mut client, "carol", PASSWORD).await.unwrap();
+        let ep = env_and_endpoints(&pool, &["a"]).await[0];
+        let env: Uuid = sqlx::query_scalar("SELECT environment_id FROM endpoints WHERE id = $1")
+            .bind(ep)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        client
+            .add_environment_member(authed(
+                EnvironmentMemberRequest {
+                    environment_id: env.to_string(),
+                    username: "bob".into(),
+                },
+                &admin,
+            ))
+            .await
+            .unwrap();
+        let set = |t: &str, manager: &str, ids: Vec<String>| {
+            authed(
+                SetEnvironmentRequiredApplicationsRequest {
+                    environment_id: env.to_string(),
+                    package_manager: manager.into(),
+                    ids,
+                },
+                t,
+            )
+        };
+        let ids = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let state_of = |token: &str| authed(GetEndpointRequest { id: ep.to_string() }, token);
+
+        // Refused calls change nothing and write no Audit entry.
+        let before = audit_count(&pool).await;
+        let too_many: Vec<String> = (0..51).map(|i| format!("A.App{i}")).collect();
+        for (token, manager, list) in [
+            (&bob, "winget", too_many),
+            (&bob, "winget", ids(&["-bad"])),
+            (&bob, "winget", ids(&["has space"])),
+            (&bob, "brew", ids(&["A.A"])),
+            (&carol, "winget", ids(&["A.A"])),
+        ] {
+            assert!(client
+                .set_environment_required_applications(set(token, manager, list))
+                .await
+                .is_err());
+        }
+        assert_eq!(audit_count(&pool).await, before);
+
+        // Duplicates collapse; the list is stored and shown as not yet checked.
+        let e = client
+            .set_environment_required_applications(set(&bob, "winget", ids(&["B.B", "A.A", "A.A"])))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(e.required_winget_applications, ["A.A", "B.B"]);
+        let got = client
+            .get_endpoint(state_of(&bob))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            got.required_applications
+                .iter()
+                .map(|a| (a.id.as_str(), a.state))
+                .collect::<Vec<_>>(),
+            [("A.A", 0), ("B.B", 0)]
+        );
+        let calls = audit_of(&pool, audit::SET_ENVIRONMENT_REQUIRED_APPLICATIONS).await;
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].4,
+            json!({ "package_manager": "winget", "ids": ["A.A", "B.B"] })
+        );
+        assert_eq!((calls[0].0.as_str(), calls[0].1), ("bob", Some(env)));
+
+        // Dropping an id removes its stored state; clearing empties the list.
+        sqlx::query(
+            "INSERT INTO endpoint_required_applications (endpoint_id, winget_id, state)
+             VALUES ($1, 'A.A', 1), ($1, 'B.B', 2)",
+        )
+        .bind(ep)
+        .execute(&pool)
+        .await
+        .unwrap();
+        client
+            .set_environment_required_applications(set(&bob, "winget", ids(&["A.A"])))
+            .await
+            .unwrap();
+        let rows: Vec<String> =
+            sqlx::query_scalar("SELECT winget_id FROM endpoint_required_applications")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(rows, ["A.A"]);
+        let e = client
+            .set_environment_required_applications(set(&bob, "winget", vec![]))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(e.required_winget_applications.is_empty());
+        assert_eq!(
+            audit_of(&pool, audit::SET_ENVIRONMENT_REQUIRED_APPLICATIONS)
+                .await
+                .len(),
+            3
+        );
     }
 
     #[sqlx::test]
