@@ -6354,7 +6354,7 @@ mod tests {
         assert_eq!(cancelled.cancelled_by.as_deref(), Some("admin"));
 
         // The outcome names the package manager and keeps the error lines; no Software updates,
-        // Update Install or Reboot required comes of it.
+        // Update Install comes of it, but a result that needs a reboot marks the Endpoint.
         use valencermm_proto::common::v1::SoftwareInstallResultKind as K;
         let result =
             |name: &str, kind: K, tail: &str| valencermm_proto::common::v1::SoftwareInstallResult {
@@ -6399,7 +6399,7 @@ mod tests {
         .unwrap();
         assert_eq!(counts.0, 0);
         assert_eq!(counts.1, 0);
-        assert_eq!(counts.2, 0);
+        assert_eq!(counts.2, 1);
 
         // An Agent older than protocol 9 (8 is main's pinned installs), another OS: not available, nothing sent.
         let (tx, mut rx_old) = tokio::sync::mpsc::channel(8);

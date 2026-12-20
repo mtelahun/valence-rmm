@@ -72,17 +72,27 @@ pub fn install_command(manager: Manager, name: &str) -> Command {
 }
 
 /// The uninstall command for one package: `remove`, never purge, never autoremove, never forced.
-/// dnf is told to keep the dependencies nothing else needs (its default removes them); apt-get
-/// and dnf both still remove the packages that depend on `name`.
+/// dnf is told to keep the dependencies nothing else needs (its default removes them). Both tools
+/// also remove the packages that depend on `name`, so `uninstall_one` simulates first.
 pub fn remove_command(manager: Manager, name: &str) -> Command {
-    let (program, args, env): (_, &[&str], _) = match manager {
-        Manager::Apt => (
+    remove(manager, name, false)
+}
+
+/// The same command that changes nothing and lists what it would remove: `-s` (apt), `--assumeno`
+/// (dnf, which then prints the transaction and exits 1 with `Operation aborted`).
+pub fn simulate_command(manager: Manager, name: &str) -> Command {
+    remove(manager, name, true)
+}
+
+fn remove(manager: Manager, name: &str, simulate: bool) -> Command {
+    let (program, args, env): (_, &[&str], _) = match (manager, simulate) {
+        (Manager::Apt, _) => (
             "apt-get",
             &["remove", "-y", "-o", "APT::Cmd::Pattern-Only=true", "--"],
             vec![("DEBIAN_FRONTEND", "noninteractive"), ("LC_ALL", "C")],
         ),
         // No `--`: dnf5 rejects it. The name never starts with `-`.
-        _ => (
+        (_, false) => (
             "dnf",
             &[
                 "remove",
@@ -91,12 +101,57 @@ pub fn remove_command(manager: Manager, name: &str) -> Command {
             ],
             vec![("LC_ALL", "C")],
         ),
+        (_, true) => (
+            "dnf",
+            &[
+                "remove",
+                "--assumeno",
+                "--setopt=clean_requirements_on_remove=False",
+            ],
+            vec![("LC_ALL", "C")],
+        ),
     };
-    let args = args.iter().map(|a| a.to_string()).chain([name.into()]);
-    Command {
-        program,
-        args: args.collect(),
-        env,
+    let mut args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+    if simulate && manager == Manager::Apt {
+        args.insert(1, "-s".into());
+    }
+    args.push(name.into());
+    Command { program, args, env }
+}
+
+/// The packages besides `name` that a simulated remove would remove, or None when the output
+/// cannot be read as a simulation (apt: no `Remv` line for `name`; dnf: no `Operation aborted`).
+/// dnf lists them under `Removing dependent packages:`, one per line, name first.
+pub fn dependents(manager: Manager, name: &str, out: &str) -> Option<Vec<String>> {
+    let others = |names: Vec<&str>| -> Vec<String> {
+        names
+            .into_iter()
+            .filter(|n| *n != name)
+            .map(String::from)
+            .collect()
+    };
+    match manager {
+        Manager::Apt => {
+            let removed: Vec<&str> = out
+                .lines()
+                .filter_map(|l| l.strip_prefix("Remv "))
+                .filter_map(|l| l.split_whitespace().next())
+                .collect();
+            removed.contains(&name).then(|| others(removed))
+        }
+        _ => {
+            if !out.contains("Operation aborted") {
+                return None;
+            }
+            let listed: Vec<&str> = out
+                .lines()
+                .skip_while(|l| l.trim() != "Removing dependent packages:")
+                .skip(1)
+                .take_while(|l| !l.trim().is_empty())
+                .filter_map(|l| l.split_whitespace().next())
+                .collect();
+            Some(others(listed))
+        }
     }
 }
 
@@ -186,6 +241,26 @@ pub fn tail(out: &str) -> String {
 /// Whether the metadata is due a refresh, given when it was last refreshed.
 pub fn refresh_due(last: Option<SystemTime>, now: SystemTime) -> bool {
     last.is_none_or(|t| now.duration_since(t).is_ok_and(|age| age >= REFRESH_EVERY))
+}
+
+/// `dnf needs-restarting -r` exits 1 when a reboot is needed; where `dnf` cannot run it, dnf5's
+/// `needs-restarting` (no `-r`) does the same, as in `update_install`. Anything else says no.
+async fn dnf_reboot_required<H: Host>(host: &H) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(5 * 60);
+    let command = |program, args: &[&str]| Command {
+        program,
+        args: args.iter().map(|a| a.to_string()).collect(),
+        env: vec![("LC_ALL", "C")],
+    };
+    let mut run = host
+        .run(&command("dnf", &["needs-restarting", "-r"]), deadline)
+        .await;
+    if matches!(run, Run::Failed) {
+        run = host
+            .run(&command("dnf5", &["needs-restarting"]), deadline)
+            .await;
+    }
+    matches!(run, Run::Exited(1, _))
 }
 
 /// What a package manager run came to.
@@ -302,6 +377,25 @@ async fn uninstall_one<H: Host>(host: &H, manager: Manager, name: &str) -> Softw
             Run::Exited(0, out) if removable(&out) => {}
             _ => return result(name, Kind::RefusedProtected, String::new()),
         }
+    }
+    // Nothing is removed that was not asked for: a simulation lists what else would go.
+    match host.run(&simulate_command(manager, name), deadline).await {
+        Run::Exited(_, out) if refused_protected(&out) => {
+            return result(name, Kind::RefusedProtected, String::new())
+        }
+        Run::Exited(code, out) => match dependents(manager, name, &out) {
+            Some(others) if others.is_empty() => {}
+            Some(others) => {
+                let list = format!("would also remove: {}", others.join(", "));
+                return result(name, Kind::RefusedDependents, tail(&list));
+            }
+            None => {
+                let error = format!("exit {code}\n{}", tail(&out));
+                return result(name, Kind::Failed, error);
+            }
+        },
+        Run::TimedOut => return result(name, Kind::TimedOut, String::new()),
+        Run::Failed => return result(name, Kind::Failed, "could not simulate the removal".into()),
     }
     let command = remove_command(manager, name);
     match host.run(&command, Instant::now() + PER_APP).await {
@@ -454,16 +548,10 @@ impl Host for System {
     }
 
     async fn reboot_required(&self, manager: Manager) -> bool {
-        if manager == Manager::Apt {
-            return Path::new("/var/run/reboot-required").exists();
+        match manager {
+            Manager::Apt => Path::new("/var/run/reboot-required").exists(),
+            _ => dnf_reboot_required(self).await,
         }
-        let command = Command {
-            program: "dnf",
-            args: ["needs-restarting", "-r"].map(String::from).into(),
-            env: vec![("LC_ALL", "C")],
-        };
-        let deadline = Instant::now() + Duration::from_secs(5 * 60);
-        matches!(self.run(&command, deadline).await, Run::Exited(1, _))
     }
 }
 
@@ -563,6 +651,10 @@ mod tests {
         busy: bool,
         installed: bool,
         reboot: bool,
+        /// The exit codes of `dnf needs-restarting -r` and `dnf5 needs-restarting`; None cannot run.
+        restart: [Option<i32>; 2],
+        /// What a simulated remove would remove besides the package.
+        dependents: Vec<&'static str>,
         /// What `dpkg-query` says of the Essential and Protected fields.
         protected: &'static str,
         install: Mutex<Option<Run>>,
@@ -577,6 +669,8 @@ mod tests {
                 busy: false,
                 installed: false,
                 reboot: false,
+                restart: [Some(0), None],
+                dependents: Vec::new(),
                 protected: "|",
                 install: Mutex::new(Some(Run::Exited(0, String::new()))),
                 ran: Mutex::new(Vec::new()),
@@ -593,8 +687,28 @@ mod tests {
             let ran = self.ran.lock().unwrap();
             ran.iter()
                 .filter(|(p, a)| matches!(*p, "apt-get" | "dnf") && a[0] == "remove")
+                .filter(|(_, a)| !a.iter().any(|x| x == "-s" || x == "--assumeno"))
                 .map(|(_, a)| a.clone())
                 .collect()
+        }
+
+        /// The output of a simulated remove of `name` (dnf: `Operation aborted`, exit 1).
+        fn simulation(&self, manager: Manager, name: &str) -> Run {
+            let all = std::iter::once(name).chain(self.dependents.iter().copied());
+            let mut out = String::new();
+            if manager == Manager::Apt {
+                all.for_each(|n| out += &format!("Remv {n} [1.0]\n"));
+                return Run::Exited(0, out);
+            }
+            out += &format!("Removing:\n {name}  x86_64  1.0  @repo  1 k\n");
+            if !self.dependents.is_empty() {
+                out += "Removing dependent packages:\n";
+                self.dependents
+                    .iter()
+                    .for_each(|n| out += &format!(" {n}  x86_64  1.0  @repo  1 k\n"));
+            }
+            out += "\nTransaction Summary\nOperation aborted.\n";
+            Run::Exited(1, out)
         }
 
         fn installs(&self) -> Vec<Vec<String>> {
@@ -621,6 +735,13 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((command.program, command.args.clone()));
+            if command.args.iter().any(|a| a == "-s" || a == "--assumeno") {
+                return self.simulation(self.manager.unwrap(), command.args.last().unwrap());
+            }
+            if command.args[0] == "needs-restarting" {
+                let code = self.restart[(command.program == "dnf5") as usize];
+                return code.map_or(Run::Failed, |c| Run::Exited(c, String::new()));
+            }
             if command.program == "dpkg-query" && command.args[1].contains("Essential") {
                 return Run::Exited(0, self.protected.into());
             }
@@ -753,6 +874,67 @@ mod tests {
         let mut host = Fake::new(Manager::Apt).installing(Run::TimedOut);
         host.installed = true;
         assert_eq!(gone(&host, "htop").await.kind, Kind::TimedOut as i32);
+    }
+
+    #[tokio::test]
+    async fn packages_that_would_go_with_it_refuse_the_uninstall_for_both_managers() {
+        for manager in [Manager::Apt, Manager::Dnf] {
+            let mut host = Fake::new(manager);
+            host.installed = true;
+            host.dependents = vec!["httpd", "mod_lua"];
+            let r = gone(&host, "apr").await;
+            assert_eq!(r.kind, Kind::RefusedDependents as i32);
+            assert_eq!(r.error_tail, "would also remove: httpd, mod_lua");
+            assert!(host.removes().is_empty());
+        }
+    }
+
+    #[test]
+    fn simulations_are_read_for_the_packages_besides_the_one_named() {
+        let apt = "Reading state...\nRemv curl [7.88]\nRemv libcurl4 [7.88]\n";
+        assert_eq!(
+            dependents(Manager::Apt, "libcurl4", apt),
+            Some(vec!["curl".into()])
+        );
+        assert_eq!(dependents(Manager::Apt, "wget", apt), None);
+        let dnf = "Removing:\n apr  x86_64  1.7\nRemoving dependent packages:\n httpd  x86_64  2.4\n mod_lua x86_64 2\n\nTransaction Summary\nOperation aborted.\n";
+        assert_eq!(
+            dependents(Manager::Dnf, "apr", dnf),
+            Some(vec!["httpd".into(), "mod_lua".into()])
+        );
+        let leaf = "Removing:\n mod_lua  x86_64\n\nOperation aborted.\n";
+        assert_eq!(dependents(Manager::Dnf, "mod_lua", leaf), Some(vec![]));
+        // dnf's text without the abort is not a simulation: refuse to go on.
+        assert_eq!(
+            dependents(Manager::Dnf, "mod_lua", "Removing:\n mod_lua"),
+            None
+        );
+        assert!(simulate_command(Manager::Apt, "x")
+            .args
+            .contains(&"-s".into()));
+        assert!(simulate_command(Manager::Dnf, "x")
+            .args
+            .contains(&"--assumeno".into()));
+        assert!(!simulate_command(Manager::Dnf, "x")
+            .args
+            .contains(&"-y".into()));
+    }
+
+    #[tokio::test]
+    async fn dnf_needs_restarting_says_yes_on_exit_1_and_falls_back_to_dnf5() {
+        let mut host = Fake::new(Manager::Dnf);
+        for (restart, want) in [
+            ([Some(1), None], true),
+            ([Some(0), None], false),
+            ([Some(2), None], false),
+            // `dnf` cannot run it: dnf5's own `needs-restarting`.
+            ([None, Some(1)], true),
+            ([None, Some(0)], false),
+            ([None, None], false),
+        ] {
+            host.restart = restart;
+            assert_eq!(dnf_reboot_required(&host).await, want, "{restart:?}");
+        }
     }
 
     #[tokio::test]

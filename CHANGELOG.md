@@ -5,8 +5,9 @@
 ### Added
 
 - Uninstall packages on Linux Endpoints with apt or dnf: `valencermm software uninstall <endpoint> <name>...`.
-  Essential and protected packages end **refused: protected**. Linux installs and uninstalls
-  report **reboot required** on the result. The Agent never reboots.
+  Essential and protected packages end **refused: protected**, and an uninstall that would also
+  remove other packages is refused and lists them. Linux installs and uninstalls report
+  **reboot required** on the result and mark the Endpoint. The Agent never reboots.
 
 ## 0.4.5 - 2026-12-18
 

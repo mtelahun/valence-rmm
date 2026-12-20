@@ -773,7 +773,7 @@ pub async fn record_outcome(
     let finished = crate::ingest::agent_time(outcome.finished_at.as_ref())
         .clamp(chrono::DateTime::UNIX_EPOCH, Utc::now());
     // A Linux outcome (it names its package manager) touches neither the application removed
-    // Alerts, nor Reboot required, nor the Software updates.
+    // Alerts nor the Software updates (it has none), but it does set Reboot required.
     let package_manager = outcome
         .package_manager
         .as_deref()
@@ -815,9 +815,6 @@ pub async fn record_outcome(
         create_hold_if_due(&mut tx, intent).await?;
     }
     tx.commit().await?;
-    if linux {
-        return Ok(());
-    }
     if reported.iter().any(|r| r.reboot_required) {
         sqlx::query(
             "UPDATE endpoints SET reboot_required = $1, reboot_required_since = now()

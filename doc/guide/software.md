@@ -147,15 +147,16 @@ The Agent refreshes the package metadata (at most once a day), then runs `apt-ge
 - **busy**: another package manager run holds the lock, or an Update Install is running; nothing ran for that name. Run it again later.
 - **cancelled**: it was never started because an Operator cancelled the install.
 
-An uninstall adds three results:
+An uninstall adds four results:
 
 - **uninstalled**: the package was removed.
 - **not installed**: it was not installed; nothing ran.
+- **refused: would remove other packages**: other packages depend on it and would go with it; they are listed and nothing was removed.
 - **refused: protected**: the package is essential or protected, so it was not removed. On apt the Agent reads the package's `Essential` and `Protected` fields first and refuses when either is `yes` or it cannot tell; on apt and dnf the package manager's own refusal also ends this way. It is never retried with a force flag, and `--wait` exits non-zero.
 
-An uninstall is `apt-get remove` or `dnf remove`: it never purges configuration files and never runs autoremove, and the Agent tells dnf to keep the dependencies nothing else needs. Both tools do remove the packages that depend on the one named (uninstalling a library takes the programs that need it with it), and this is not limited or confirmed: check what depends on a package before you uninstall it.
+An uninstall is `apt-get remove` or `dnf remove`: it never purges configuration files and never runs autoremove, and the Agent tells dnf to keep the dependencies nothing else needs. Both tools would also remove the packages that depend on the one named, so the Agent first simulates the removal (`apt-get remove -s`, or `dnf remove --assumeno`). If it would remove anything besides the named package, nothing is removed and the name ends **refused: would remove other packages**, with those packages listed under it; uninstall them by name too if that is what you want, dependents first. If the simulation cannot be read, the name ends **failed** and nothing is removed.
 
-After an install or uninstall that changed the Endpoint, the result says **reboot required** when `/var/run/reboot-required` exists (apt) or `dnf needs-restarting -r` says so (dnf). A reboot is never done. The Server also refuses (**rejected (busy)**) while a Software install or an Update Install is running on the Endpoint. `--wait` exits 0 only if every name is installed, already installed, uninstalled or not installed. Uninstalls take explicit names (never `--all`) and need the same Agent version as installs. Environment-wide installs and uninstalls do not cover Linux Endpoints yet.
+After an install or uninstall that changed the Endpoint, the result says **reboot required** when `/var/run/reboot-required` exists (apt) or `dnf needs-restarting -r` (dnf5: `dnf5 needs-restarting`) says so (dnf), and the Endpoint is marked as needing a reboot, as on Windows. A reboot is never done. The Server also refuses (**rejected (busy)**) while a Software install or an Update Install is running on the Endpoint. `--wait` exits 0 only if every name is installed, already installed, uninstalled or not installed. Uninstalls take explicit names (never `--all`) and need the same Agent version as installs. Environment-wide installs and uninstalls do not cover Linux Endpoints yet.
 
 dnf5 (Fedora 41 and later): checked on dnf5 5.2.17 (Fedora 41) and on dnf 4.14 (AlmaLinux 9): `dnf repoquery` accepts a plain package name only, `dnf install -y <name>` installs it, and an unknown name says `No match for argument`.
 
