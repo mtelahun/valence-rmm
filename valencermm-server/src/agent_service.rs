@@ -703,7 +703,8 @@ mod tests {
     use valencermm_proto::agent::v1::{Heartbeat, Hello};
     use valencermm_proto::common::v1::{InterfaceSample, Inventory, Sample};
 
-    const WAIT: Duration = Duration::from_secs(5);
+    // A ceiling for waits that pass at once when idle; a loaded Postgres can take seconds.
+    const WAIT: Duration = Duration::from_secs(20);
 
     fn msg(m: agent_message::Message) -> AgentMessage {
         AgentMessage { message: Some(m) }
@@ -909,6 +910,10 @@ mod tests {
 
         let pool = &h.pool;
         eventually(async || {
+            // Keeps the Session alive while a slow Postgres makes this wait long.
+            let _ = tx
+                .send(msg(agent_message::Message::Heartbeat(Heartbeat {})))
+                .await;
             let n: i64 = sqlx::query_scalar("SELECT count(*) FROM samples")
                 .fetch_one(pool)
                 .await
@@ -1080,6 +1085,10 @@ mod tests {
             .await
             .unwrap();
         eventually(async || {
+            // Keeps the Session alive while a slow Postgres makes this wait long.
+            let _ = tx
+                .send(msg(agent_message::Message::Heartbeat(Heartbeat {})))
+                .await;
             let n: i64 = sqlx::query_scalar("SELECT count(*) FROM samples")
                 .fetch_one(pool)
                 .await
@@ -1729,6 +1738,10 @@ mod tests {
         let (tx, resp) = open(h, identity.clone(), hello(1)).await;
         let mut stream = resp.unwrap();
         stream.message().await.unwrap(); // HelloAck
+
+        // Setup steps can each take seconds on a loaded machine: no silence meanwhile.
+        let beat_tx = tx.clone();
+        let beat = tokio::spawn(async move { heartbeats(&beat_tx, WAIT).await });
         let linux = Inventory {
             os: Some(OsInfo {
                 family: "linux".into(),
@@ -1754,6 +1767,7 @@ mod tests {
         .await
         .unwrap();
         flush(h, &tx).await;
+        beat.abort();
         (ep, id, tx, stream, identity)
     }
 
