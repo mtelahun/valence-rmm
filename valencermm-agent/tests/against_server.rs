@@ -91,8 +91,9 @@ impl Server {
     }
 }
 
+// A ceiling for a starved machine, not a fix for slow runs.
 async fn eventually(what: &str, mut cond: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(60);
     while !cond() {
         assert!(Instant::now() < deadline, "timed out waiting for: {what}");
         sleep(Duration::from_millis(20)).await;
@@ -155,7 +156,7 @@ async fn pair_refuses_a_server_whose_ca_does_not_match_the_pin(pool: PgPool) {
 async fn heartbeats_keep_the_session_alive(pool: PgPool) {
     let settings = Settings {
         heartbeat_interval: Duration::from_millis(200),
-        offline_after: Duration::from_millis(1000),
+        offline_after: Duration::from_millis(4000),
         ..Settings::default()
     };
     let server = start(pool, settings).await;
@@ -177,7 +178,7 @@ async fn heartbeats_keep_the_session_alive(pool: PgPool) {
     });
     eventually("Endpoint Online", || server.sessions.is_online(ep)).await;
     // Three times the offline timeout: without heartbeats the Server would have closed it.
-    sleep(Duration::from_secs(3)).await;
+    sleep(Duration::from_secs(12)).await;
     assert!(!session.is_finished(), "Session ended: {:?}", session.await);
     assert!(server.sessions.is_online(ep));
     session.abort();

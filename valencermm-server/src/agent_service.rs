@@ -703,7 +703,9 @@ mod tests {
     use valencermm_proto::agent::v1::{Heartbeat, Hello};
     use valencermm_proto::common::v1::{InterfaceSample, Inventory, Sample};
 
-    const WAIT: Duration = Duration::from_secs(5);
+    // A ceiling for waits that pass at once when idle, for a starved machine; it does not fix
+    // the failures themselves.
+    const WAIT: Duration = Duration::from_secs(20);
 
     fn msg(m: agent_message::Message) -> AgentMessage {
         AgentMessage { message: Some(m) }
@@ -839,8 +841,12 @@ mod tests {
     }
 
     /// Polls until `cond` holds or WAIT elapses.
-    async fn eventually(mut cond: impl AsyncFnMut() -> bool) {
-        let deadline = Instant::now() + WAIT;
+    async fn eventually(cond: impl AsyncFnMut() -> bool) {
+        eventually_within(WAIT, cond).await;
+    }
+
+    async fn eventually_within(limit: Duration, mut cond: impl AsyncFnMut() -> bool) {
+        let deadline = Instant::now() + limit;
         while !cond().await {
             assert!(Instant::now() < deadline, "condition not met in time");
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -848,7 +854,11 @@ mod tests {
     }
 
     async fn stream_ends(stream: &mut Streaming<ServerMessage>) {
-        let next = timeout(WAIT, stream.message())
+        stream_ends_within(WAIT, stream).await;
+    }
+
+    async fn stream_ends_within(limit: Duration, stream: &mut Streaming<ServerMessage>) {
+        let next = timeout(limit, stream.message())
             .await
             .expect("stream should end");
         assert!(
@@ -901,6 +911,10 @@ mod tests {
 
         let pool = &h.pool;
         eventually(async || {
+            // Keeps the Session alive while a slow Postgres makes this wait long.
+            let _ = tx
+                .send(msg(agent_message::Message::Heartbeat(Heartbeat {})))
+                .await;
             let n: i64 = sqlx::query_scalar("SELECT count(*) FROM samples")
                 .fetch_one(pool)
                 .await
@@ -969,18 +983,14 @@ mod tests {
 
     #[sqlx::test]
     async fn silent_session_goes_offline(pool: PgPool) {
-        let settings = Settings {
-            offline_after: Duration::from_millis(300),
-            ..Settings::default()
-        };
-        let h = start_with(pool, settings).await;
+        let h = start_with(pool, quick(2000)).await;
         let (ep, identity) = paired_endpoint(&h).await;
         let (_tx, resp) = open(&h, identity, hello(1)).await;
         let mut stream = resp.unwrap();
         stream.message().await.unwrap(); // HelloAck
         assert!(h.sessions.is_online(ep));
 
-        stream_ends(&mut stream).await;
+        stream_ends_within(patience(2000), &mut stream).await;
         assert!(!h.sessions.is_online(ep));
     }
 
@@ -1076,6 +1086,10 @@ mod tests {
             .await
             .unwrap();
         eventually(async || {
+            // Keeps the Session alive while a slow Postgres makes this wait long.
+            let _ = tx
+                .send(msg(agent_message::Message::Heartbeat(Heartbeat {})))
+                .await;
             let n: i64 = sqlx::query_scalar("SELECT count(*) FROM samples")
                 .fetch_one(pool)
                 .await
@@ -1659,9 +1673,16 @@ mod tests {
         }
     }
 
+    /// How long a test waits for a Session to end: twice `offline_after` (the deadline and a
+    /// check tick), and WAIT on top for a loaded machine.
+    fn patience(offline_after_ms: u64) -> Duration {
+        WAIT + Duration::from_millis(2 * offline_after_ms)
+    }
+
     /// Fills the Session's channel with messages too big for the transport to drain into its
-    /// window, until it stays full across a pause.
-    async fn stably_full(h: &Harness, ep: Uuid) {
+    /// window, until it stays full across a pause. Heartbeats go out meanwhile, so a slow fill
+    /// is less likely to end the Session by silence.
+    async fn stably_full(h: &Harness, ep: Uuid, tx: &mpsc::Sender<AgentMessage>) {
         let big = ServerMessage {
             message: Some(server_message::Message::HelloAck(HelloAck {
                 watched_services: vec!["x".repeat(16_000)],
@@ -1671,6 +1692,9 @@ mod tests {
         let outbound = h.sessions.sender(ep).unwrap();
         loop {
             while outbound.try_send(Ok(big.clone())).is_ok() {}
+            let _ = tx
+                .send(msg(agent_message::Message::Heartbeat(Heartbeat {})))
+                .await;
             tokio::time::sleep(Duration::from_millis(100)).await;
             if outbound.try_send(Ok(big.clone())).is_err() {
                 return;
@@ -1690,6 +1714,7 @@ mod tests {
         }
     }
 
+    /// Heartbeats every 100 ms, so tests keep `offline_after` at 2 s or more (20x).
     async fn heartbeats(tx: &mpsc::Sender<AgentMessage>, d: Duration) {
         let end = Instant::now() + d;
         while Instant::now() < end {
@@ -1714,6 +1739,11 @@ mod tests {
         let (tx, resp) = open(h, identity.clone(), hello(1)).await;
         let mut stream = resp.unwrap();
         stream.message().await.unwrap(); // HelloAck
+
+        // Setup steps can each take seconds on a loaded machine: heartbeats make silence less
+        // likely.
+        let beat_tx = tx.clone();
+        let beat = tokio::spawn(async move { heartbeats(&beat_tx, WAIT).await });
         let linux = Inventory {
             os: Some(OsInfo {
                 family: "linux".into(),
@@ -1739,6 +1769,7 @@ mod tests {
         .await
         .unwrap();
         flush(h, &tx).await;
+        beat.abort();
         (ep, id, tx, stream, identity)
     }
 
@@ -1752,21 +1783,23 @@ mod tests {
 
     #[sqlx::test]
     async fn silent_agent_with_a_full_channel_goes_offline_after_an_outcome(pool: PgPool) {
-        let h = start_with(pool, quick(2000)).await;
+        // Silence ends this Session `offline_after` after `finished`, which must arrive
+        // within `offline_after` of the last heartbeat: leave room for a loaded machine.
+        let h = start_with(pool, quick(4000)).await;
         let (ep, id, tx, _stream, _) = stuck_install(&h).await;
-        stably_full(&h, ep).await;
+        stably_full(&h, ep, &tx).await;
         tx.send(finished(id)).await.unwrap();
         eventually(async || install_status(&h, id).await == UpdateInstallStatus::Succeeded as i16)
             .await;
-        eventually(async || !h.sessions.is_online(ep)).await;
+        eventually_within(patience(4000), async || !h.sessions.is_online(ep)).await;
     }
 
     #[sqlx::test]
     async fn heartbeating_agent_with_a_full_channel_goes_offline(pool: PgPool) {
-        let h = start_with(pool, quick(400)).await;
+        let h = start_with(pool, quick(2000)).await;
         let (ep, tx, _stream) = online(&h).await;
-        stably_full(&h, ep).await;
-        let end = Instant::now() + WAIT;
+        stably_full(&h, ep, &tx).await;
+        let end = Instant::now() + patience(2000);
         while h.sessions.is_online(ep) {
             assert!(Instant::now() < end, "still online");
             heartbeats(&tx, Duration::from_millis(100)).await;
@@ -1775,12 +1808,13 @@ mod tests {
 
     #[sqlx::test]
     async fn a_session_ended_for_not_taking_messages_stores_the_mark(pool: PgPool) {
-        let h = start_with(pool, quick(1000)).await;
+        let h = start_with(pool, quick(2000)).await;
         let (ep, tx, _stream) = online(&h).await;
         // Heartbeats throughout, so only the full channel can end the Session.
-        let beat = tokio::spawn(async move { heartbeats(&tx, WAIT).await });
-        stably_full(&h, ep).await;
-        eventually(async || !h.sessions.is_online(ep)).await;
+        let beat_tx = tx.clone();
+        let beat = tokio::spawn(async move { heartbeats(&beat_tx, patience(2000)).await });
+        stably_full(&h, ep, &tx).await;
+        eventually_within(patience(2000), async || !h.sessions.is_online(ep)).await;
         beat.abort();
         let stored: bool = sqlx::query_scalar("SELECT not_taking FROM endpoints WHERE id = $1")
             .bind(ep)
@@ -1792,12 +1826,14 @@ mod tests {
 
     #[sqlx::test]
     async fn a_brief_full_channel_keeps_the_session_and_restarts_the_timer(pool: PgPool) {
-        let offline_after = 1500;
+        let offline_after = 2000;
         let h = start_with(pool, quick(offline_after)).await;
         let (ep, tx, mut stream) = online(&h).await;
         let first = Instant::now();
-        stably_full(&h, ep).await;
-        heartbeats(&tx, Duration::from_millis(100)).await;
+        stably_full(&h, ep, &tx).await;
+        // Full for more than a check tick (`offline_after / 2`) so a tick sees it, and for
+        // less than `offline_after` so the Session must survive it.
+        heartbeats(&tx, Duration::from_millis(offline_after * 3 / 4)).await;
         read_until_room(&h, ep, &mut stream).await;
         // Room is seen at a check, then the Session keeps going well past the first full period.
         heartbeats(&tx, Duration::from_millis(offline_after / 2 + 200)).await;
@@ -1805,13 +1841,15 @@ mod tests {
             heartbeats(&tx, Duration::from_millis(100)).await;
             assert!(h.sessions.is_online(ep));
         }
-        stably_full(&h, ep).await;
+        // Taken before the channel fills: with the timer restarted the Session cannot end
+        // before `offline_after` after this; without the restart it ends at the next check.
         let second = Instant::now();
+        stably_full(&h, ep, &tx).await;
         while second.elapsed() < Duration::from_millis(offline_after * 3 / 4) {
             heartbeats(&tx, Duration::from_millis(100)).await;
         }
         assert!(h.sessions.is_online(ep), "timer must have restarted");
-        let end = Instant::now() + WAIT;
+        let end = Instant::now() + patience(offline_after);
         while h.sessions.is_online(ep) {
             assert!(Instant::now() < end, "still online");
             heartbeats(&tx, Duration::from_millis(100)).await;
@@ -1822,7 +1860,7 @@ mod tests {
     async fn a_dropped_acknowledgement_is_sent_again_on_the_resend(pool: PgPool) {
         let h = start_with(pool, quick(5_000)).await;
         let (ep, id, tx, mut stream, _) = stuck_install(&h).await;
-        stably_full(&h, ep).await;
+        stably_full(&h, ep, &tx).await;
         tx.send(finished(id)).await.unwrap();
         eventually(async || install_status(&h, id).await == UpdateInstallStatus::Succeeded as i16)
             .await;
@@ -1855,7 +1893,7 @@ mod tests {
     async fn revoke_with_a_full_channel_ends_the_session_loop(pool: PgPool) {
         let h = start(pool).await;
         let (ep, id, tx, mut stream, _) = stuck_install(&h).await;
-        stably_full(&h, ep).await;
+        stably_full(&h, ep, &tx).await;
         tx.send(finished(id)).await.unwrap();
         eventually(async || install_status(&h, id).await == UpdateInstallStatus::Succeeded as i16)
             .await;
@@ -1874,7 +1912,7 @@ mod tests {
     async fn replacement_with_a_full_channel_ends_the_old_loop(pool: PgPool) {
         let h = start(pool).await;
         let (ep, id, tx, _stream, identity) = stuck_install(&h).await;
-        stably_full(&h, ep).await;
+        stably_full(&h, ep, &tx).await;
         tx.send(finished(id)).await.unwrap();
         eventually(async || install_status(&h, id).await == UpdateInstallStatus::Succeeded as i16)
             .await;
