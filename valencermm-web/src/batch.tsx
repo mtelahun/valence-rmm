@@ -363,6 +363,7 @@ export function InstallSoftwareOnEnvironment({ environment, failed }: { environm
   const [upgradeAll, setUpgradeAll] = useState(false);
   const [text, setText] = useState("");
   const [version, setVersion] = useState("");
+  const [hold, setHold] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -409,7 +410,7 @@ export function InstallSoftwareOnEnvironment({ environment, failed }: { environm
         await api.installSoftwareOnEnvironment(
           uninstall
             ? { environmentId: environment.id, action: SoftwareInstallAction.UNINSTALL, uninstallIds: ids }
-            : { environmentId: environment.id, ids: upgradeAll ? [] : ids, all: upgradeAll, version: pinned ? version.trim() : undefined },
+            : { environmentId: environment.id, ids: upgradeAll ? [] : ids, all: upgradeAll, version: pinned ? version.trim() : undefined, hold: pinned && hold },
         ),
       );
     } catch (err) {
@@ -441,6 +442,7 @@ export function InstallSoftwareOnEnvironment({ environment, failed }: { environm
                 setConfirming(false);
                 setText("");
                 setVersion("");
+                setHold(false);
               }}
             >
               {uninstall ? "Uninstall another" : "Install another"}
@@ -459,6 +461,7 @@ export function InstallSoftwareOnEnvironment({ environment, failed }: { environm
               <p>
                 {uninstall ? `Uninstall ${ids.join(", ")}` : upgradeAll ? "Upgrade all listed Software updates" : `Install ${ids.join(", ")}${pinned ? ` version ${version.trim()}` : ""}`} on {environment.name} ({count === 1 ? "1 Endpoint" : `${count} Endpoints`})?
               </p>
+              {pinned && hold && <p>{ids[0]} will be held on {environment.name} afterwards, once an install succeeds.</p>}
               <p class="muted">Offline Endpoints, and Endpoints without winget, are skipped, never queued.</p>
               <div>
                 <button type="button" class="danger" ref={confirmRef} aria-disabled={busy} onClick={() => void run()}>
@@ -530,6 +533,19 @@ export function InstallSoftwareOnEnvironment({ environment, failed }: { environm
                         setVersion(e.currentTarget.value);
                       }}
                     />
+                  </label>
+                )}
+                {!uninstall && (
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={hold}
+                      disabled={version.trim() === ""}
+                      onChange={(e) => {
+                        setHold(e.currentTarget.checked);
+                      }}
+                    />{" "}
+                    Hold this application afterwards
                   </label>
                 )}
                 {!uninstall && (

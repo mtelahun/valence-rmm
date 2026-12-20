@@ -85,6 +85,7 @@ Everything is in Postgres, except the Agent CA in the state directory.
 | Notifications | 30 days |
 | The not-taking-messages mark (one flag per Endpoint, set when the Server ends a Session because the Agent stopped taking messages) | until the Endpoint's next Session has lasted an hour, or it is Revoked or deleted |
 | Endpoints, installed software, Software updates (the latest list only), Required applications and their latest state per Endpoint, pending Updates, Update Installs, Software installs, Alerts, Holds, Pairing Token hashes | until deleted |
+| A request to hold an application after a pinned install (the Environment, Endpoint, Operator, winget id and version) | until the Hold is created, or the Environment or Operator is deleted; an install whose Endpoints never succeed leaves it stored |
 | Operators, password hashes, webhook URLs and secrets | until deleted |
 
 Command output can contain anything a script printed, including secrets. Treat the database and its backups as sensitive.
