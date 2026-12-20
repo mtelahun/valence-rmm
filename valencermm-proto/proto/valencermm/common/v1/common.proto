@@ -327,8 +327,8 @@ enum SoftwareInstallResultKind {
   SOFTWARE_INSTALL_RESULT_KIND_BUSY = 16;
   // Linux uninstalls only: an essential or protected package was not removed.
   SOFTWARE_INSTALL_RESULT_KIND_REFUSED_PROTECTED = 17;
-  // Linux uninstalls only: removing the package would also remove other packages, which the
-  // error tail lists. Nothing was removed.
+  // Linux uninstalls only: removing the package would also remove or install other packages,
+  // which the error tail lists. Nothing was removed.
   SOFTWARE_INSTALL_RESULT_KIND_REFUSED_DEPENDENTS = 18;
 }
 

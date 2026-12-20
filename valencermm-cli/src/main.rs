@@ -280,8 +280,8 @@ enum SoftwareCmd {
     /// Uninstall winget applications from one Windows Endpoint, one at a time, by exact winget
     /// id. The Endpoint must be Online and its Agent recent enough. Never reboots. On a Linux
     /// Endpoint it removes packages by name with apt-get remove or dnf remove (never purge or
-    /// autoremove; essential and protected packages, and a package whose removal would also remove
-    /// others, are refused). With --environment, do it on every Windows Endpoint of that Environment
+    /// autoremove; essential and protected packages are refused, and so is a removal that would
+    /// also remove or install other packages). With --environment, do it on every Windows Endpoint of that Environment
     /// instead: all the positionals are then ids, and a table shows each Endpoint's outcome
     /// (exit 0 even if some were refused). A Server too old to uninstall across an Environment refuses and starts nothing.
     Uninstall {

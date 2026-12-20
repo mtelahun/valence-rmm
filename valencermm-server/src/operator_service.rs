@@ -6451,8 +6451,8 @@ mod tests {
             .into_inner();
         assert_eq!(cancelled.cancelled_by.as_deref(), Some("admin"));
 
-        // The outcome names the package manager and keeps the error lines; no Software updates,
-        // Update Install comes of it, but a result that needs a reboot marks the Endpoint.
+        // The outcome names the package manager and keeps the error lines; no Software updates
+        // or Update Install come of it, but a result that needs a reboot marks the Endpoint.
         use valencermm_proto::common::v1::SoftwareInstallResultKind as K;
         let result =
             |name: &str, kind: K, tail: &str| valencermm_proto::common::v1::SoftwareInstallResult {

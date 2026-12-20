@@ -456,7 +456,7 @@ pub fn software_install_result_text(r: &SoftwareInstallResult, linux: bool) -> S
         Ok(SoftwareInstallResultKind::VersionNotComparable) => "version not comparable",
         Ok(SoftwareInstallResultKind::VersionNotFound) => "version not found",
         Ok(SoftwareInstallResultKind::RefusedProtected) => "refused: protected",
-        Ok(SoftwareInstallResultKind::RefusedDependents) => "refused: would remove other packages",
+        Ok(SoftwareInstallResultKind::RefusedDependents) => "refused: would change other packages",
         _ => "unknown",
     };
     let reboot = if r.reboot_required {
@@ -1159,7 +1159,7 @@ mod tests {
         assert!(text.contains("A.A: busy"), "{text}");
         assert!(text.contains("A.A: refused: protected"), "{text}");
         assert!(
-            text.contains("A.A: refused: would remove other packages"),
+            text.contains("A.A: refused: would change other packages"),
             "{text}"
         );
         assert!(text.contains("\n  E: bang"), "{text}");
