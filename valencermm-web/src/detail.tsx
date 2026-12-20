@@ -1,8 +1,8 @@
 import { Fragment } from "preact";
 import { useEffect, useState } from "preact/hooks";
 import { timestampDate, timestampFromDate, type Timestamp } from "@bufbuild/protobuf/wkt";
-import { Interpreter, RebootPolicy, RebootRequired, ServiceStatus, SoftwareInstallAction, SoftwareInstallResultKind, SoftwareUpdatesState, UpdateResultStatus, UpdateSelection, type ProcessInfo, type Sample, type SoftwareInstallResult, type SoftwareItem } from "./gen/valencermm/common/v1/common_pb";
-import { AgentUpdateStatus, BehindReason, CommandStatus, ComplianceState, ScheduledRunState, SoftwareInstallStatus, UpdateInstallRebootState, UpdateInstallStatus, type AgentRelease, type CommandRecord, type Endpoint, type Environment, type ScheduledWindow, type ListPendingUpdatesResponse, type ListSoftwareUpdatesResponse, type SoftwareInstallRecord, type UpdateInstallRecord } from "./gen/valencermm/operator/v1/operator_pb";
+import { Interpreter, RebootPolicy, RebootRequired, RequiredApplicationState, ServiceStatus, SoftwareInstallAction, SoftwareInstallResultKind, SoftwareUpdatesState, UpdateResultStatus, UpdateSelection, type ProcessInfo, type Sample, type SoftwareInstallResult, type SoftwareItem } from "./gen/valencermm/common/v1/common_pb";
+import { AgentUpdateStatus, BehindReason, CommandStatus, ComplianceState, HoldOs, ScheduledRunState, SoftwareInstallStatus, UpdateInstallRebootState, UpdateInstallStatus, type AgentRelease, type CommandRecord, type Endpoint, type Environment, type Hold, type ScheduledWindow, type ListPendingUpdatesResponse, type ListSoftwareUpdatesResponse, type SoftwareInstallRecord, type UpdateInstallRecord } from "./gen/valencermm/operator/v1/operator_pb";
 import { all, api, COMPLIANCE_LABELS, message, needsLogin, PERCENT_ERROR, SCHEDULED_RUN_LABELS, THRESHOLD_ERROR, thresholdMinutes, thresholdPercent, when } from "./api";
 
 const RANGES: [number, string][] = [
@@ -130,7 +130,7 @@ export function EndpointDetail({ id, tab = "overview", onSessionEnded }: { id: s
       ) : tab === "alerts" ? (
         <AlertSettings key={endpoint.id} endpoint={endpoint} saved={load} failed={failed} />
       ) : tab === "software" ? (
-        <Software id={id} windows={endpoint.inventory?.os?.family === "windows"} idle={endpoint.revoked || !endpoint.online} failed={failed} />
+        <Software endpoint={endpoint} setEndpoint={setEndpoint} windows={endpoint.inventory?.os?.family === "windows"} idle={endpoint.revoked || !endpoint.online} failed={failed} />
       ) : (
         <>
           <div class="columns">
@@ -831,7 +831,7 @@ function Inventory({ endpoint }: { endpoint: Endpoint }) {
 }
 
 // What winget reports as updatable on a Windows Endpoint, with the controls that install them.
-function SoftwareUpdates({ id, result, idle, reload, installed, failed }: { id: string; result: ListSoftwareUpdatesResponse | undefined; idle: boolean; reload: () => void; installed: () => void; failed: (e: unknown) => void }) {
+function SoftwareUpdates({ id, result, idle, required, reload, installed, failed }: { id: string; result: ListSoftwareUpdatesResponse | undefined; idle: boolean; required: string[]; reload: () => void; installed: () => void; failed: (e: unknown) => void }) {
   const [selected, setSelected] = useState<string[]>([]);
   const [apps, setApps] = useState("");
   const [version, setVersion] = useState("");
@@ -892,7 +892,9 @@ function SoftwareUpdates({ id, result, idle, reload, installed, failed }: { id: 
 
   function submitRemovals(e: Event) {
     e.preventDefault();
-    if (!confirm(`Uninstall ${removalIds.join(", ")} on this Endpoint?`)) return;
+    const listed = removalIds.filter((r) => required.some((a) => a.toLowerCase() === r.toLowerCase()));
+    const warning = listed.length > 0 ? ` ${listed.join(", ")} ${listed.length === 1 ? "is a Required application and will" : "are Required applications and will"} be reinstalled in the next window when Software updates is on.` : "";
+    if (!confirm(`Uninstall ${removalIds.join(", ")} on this Endpoint?${warning}`)) return;
     setRemoving(true);
     void request({ ids: removalIds, action: SoftwareInstallAction.UNINSTALL }, () => setRemovals("")).finally(() => setRemoving(false));
   }
@@ -990,6 +992,96 @@ function SoftwareUpdates({ id, result, idle, reload, installed, failed }: { id: 
       )}
       {known && checked && <p class="muted">{checked}</p>}
       {known && error && <p class="error" role="alert">{error}</p>}
+    </>
+  );
+}
+
+const REQUIRED_STATE: Record<number, string> = {
+  [RequiredApplicationState.PRESENT]: "present",
+  [RequiredApplicationState.MISSING]: "missing",
+  [RequiredApplicationState.UNKNOWN]: "unknown",
+  [RequiredApplicationState.UNSPECIFIED]: "not yet checked",
+};
+
+function parseIds(text: string) {
+  return [...new Set(text.split(/[\s,]+/).filter(Boolean))];
+}
+
+// The Environment's Required applications on a Windows Endpoint, with Install missing and the Endpoint's exclusions.
+function RequiredApplications({ endpoint, setEndpoint, idle, installed, failed }: { endpoint: Endpoint; setEndpoint: (e: Endpoint) => void; idle: boolean; installed: () => void; failed: (e: unknown) => void }) {
+  const [holds, setHolds] = useState<Hold[]>([]);
+  const [exclude, setExclude] = useState(endpoint.requiredApplicationsExclude.join(" "));
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    api
+      .listHolds({ endpointId: endpoint.id })
+      .then((r) => {
+        setHolds(r.holds);
+      })
+      .catch(failed);
+  }, [endpoint.id]);
+
+  const excluded = (id: string) => endpoint.requiredApplicationsExclude.some((x) => x.toLowerCase() === id.toLowerCase());
+  const held = (id: string) => holds.some((h) => h.os === HoldOs.WINGET && h.match === id && !h.endedAt && !(h.expiresAt && timestampDate(h.expiresAt).getTime() < Date.now()));
+  const missing = endpoint.requiredApplications.filter((a) => a.state === RequiredApplicationState.MISSING && !excluded(a.id) && !held(a.id)).map((a) => a.id);
+
+  async function run(call: () => Promise<void>) {
+    setBusy(true);
+    setError("");
+    try {
+      await call();
+    } catch (err) {
+      if (needsLogin(err)) failed(err);
+      else setError(message(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const installMissing = () => {
+    if (!confirm(`Install ${missing.join(", ")} on this Endpoint?`)) return;
+    void run(async () => {
+      await api.installSoftware({ endpointId: endpoint.id, ids: missing });
+      installed();
+    });
+  };
+
+  const saveExclusions = (e: Event) => {
+    e.preventDefault();
+    void run(async () => {
+      const r = await api.setEndpointRequiredApplicationExclusions({ endpointId: endpoint.id, packageManager: "winget", ids: parseIds(exclude) });
+      setEndpoint({ ...endpoint, requiredApplicationsExclude: r.requiredApplicationsExclude });
+      setExclude(r.requiredApplicationsExclude.join(" "));
+    });
+  };
+
+  return (
+    <>
+      <h3>Required applications</h3>
+      <ul>
+        {endpoint.requiredApplications.map((a) => (
+          <li key={a.id}>
+            {a.id}: {REQUIRED_STATE[a.state] ?? "unknown"}
+            {excluded(a.id) && ", excluded"}
+            {held(a.id) && ", held"}
+          </li>
+        ))}
+      </ul>
+      <div class="toolbar" style="justify-content: flex-start">
+        <button onClick={installMissing} disabled={busy || idle || missing.length === 0}>
+          Install missing
+        </button>
+      </div>
+      <form class="stack" onSubmit={saveExclusions}>
+        <label>
+          Excluded applications{" "}
+          <input value={exclude} placeholder="winget ids, separated by spaces or commas" onInput={(e) => setExclude(e.currentTarget.value)} />
+        </label>
+        <button type="submit" disabled={busy}>Save</button>
+      </form>
+      {error && <p class="error" role="alert">{error}</p>}
     </>
   );
 }
@@ -1149,7 +1241,9 @@ function SoftwareInstalls({ id, reloads, installed, failed }: { id: string; relo
   );
 }
 
-function Software({ id, windows, idle, failed }: { id: string; windows: boolean; idle: boolean; failed: (e: unknown) => void }) {
+function Software({ endpoint, setEndpoint, windows, idle, failed }: { endpoint: Endpoint; setEndpoint: (e: Endpoint) => void; windows: boolean; idle: boolean; failed: (e: unknown) => void }) {
+  const id = endpoint.id;
+  const [required, setRequired] = useState<string[]>([]); // The Environment's Required applications, for the uninstall warning.
   const [result, setResult] = useState<{ items: SoftwareItem[]; at: Timestamp | undefined } | undefined>(undefined);
   const [filter, setFilter] = useState("");
   const [updates, setUpdates] = useState<ListSoftwareUpdatesResponse | undefined>(undefined);
@@ -1160,6 +1254,18 @@ function Software({ id, windows, idle, failed }: { id: string; windows: boolean;
     if (!windows) return;
     api.listSoftwareUpdates({ endpointId: id }).then(setUpdates).catch(failed);
   }, [id, windows, updateLoads]);
+
+  useEffect(() => {
+    if (!windows) return;
+    all(async (pageToken) => {
+      const r = await api.listEnvironments({ pageToken });
+      return { items: r.environments, next: r.nextPageToken };
+    })
+      .then((list) => {
+        setRequired(list.find((e) => e.id === endpoint.environmentId)?.requiredWingetApplications ?? []);
+      })
+      .catch(failed);
+  }, [id, windows, endpoint.environmentId]);
 
   useEffect(() => {
     api
@@ -1175,7 +1281,8 @@ function Software({ id, windows, idle, failed }: { id: string; windows: boolean;
 
   return (
     <section>
-      {windows && <SoftwareUpdates id={id} result={updates} idle={idle} reload={() => setUpdateLoads((n) => n + 1)} installed={() => setInstallLoads((n) => n + 1)} failed={failed} />}
+      {windows && <SoftwareUpdates id={id} result={updates} idle={idle} required={required} reload={() => setUpdateLoads((n) => n + 1)} installed={() => setInstallLoads((n) => n + 1)} failed={failed} />}
+      {windows && endpoint.requiredApplications.length > 0 && <RequiredApplications endpoint={endpoint} setEndpoint={setEndpoint} idle={idle} installed={() => setInstallLoads((n) => n + 1)} failed={failed} />}
       <div class="toolbar">
         <h3>Installed software</h3>
         {result && result.items.length > 0 && (
