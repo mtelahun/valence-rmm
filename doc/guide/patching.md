@@ -19,6 +19,8 @@ On Windows, Check now also re-checks the Software updates ([Software](software.m
 
 ## Install Updates on one Endpoint
 
+Installing a package by name on a Linux Endpoint is a Software install, not an Update; see [Linux](software.md#linux).
+
 **Web UI:** on the **Updates** tab, click **Install**, choose **All pending Updates** or **Security Updates only**, and a reboot choice:
 
 - **Don't reboot**

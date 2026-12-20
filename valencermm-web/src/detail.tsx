@@ -831,7 +831,7 @@ function Inventory({ endpoint }: { endpoint: Endpoint }) {
 }
 
 // What winget reports as updatable on a Windows Endpoint, with the controls that install them.
-function SoftwareUpdates({ id, result, idle, required, reload, installed, failed }: { id: string; result: ListSoftwareUpdatesResponse | undefined; idle: boolean; required: string[]; reload: () => void; installed: () => void; failed: (e: unknown) => void }) {
+function SoftwareUpdates({ id, linux, result, idle, required, reload, installed, failed }: { id: string; linux: boolean; result: ListSoftwareUpdatesResponse | undefined; idle: boolean; required: string[]; reload: () => void; installed: () => void; failed: (e: unknown) => void }) {
   const [selected, setSelected] = useState<string[]>([]);
   const [apps, setApps] = useState("");
   const [version, setVersion] = useState("");
@@ -903,16 +903,22 @@ function SoftwareUpdates({ id, result, idle, required, reload, installed, failed
   const pinError = version.trim() && appIds.length > 1 ? "A version needs exactly one winget id." : "";
   const removalIds = removals.split(/[\s,]+/).filter(Boolean);
 
-  if (!result || result.state === SoftwareUpdatesState.UNSPECIFIED) {
+  // A Linux Endpoint needs no Software updates state: it has no panel, only the two forms.
+  if (!linux && (!result || result.state === SoftwareUpdatesState.UNSPECIFIED)) {
     return null; // Loading, or not reported yet.
   }
-  const known = result.state === SoftwareUpdatesState.KNOWN;
+  const known = linux || result?.state === SoftwareUpdatesState.KNOWN;
   return (
     <>
-      <h3>Software updates</h3>
-      {result.state === SoftwareUpdatesState.NOT_AVAILABLE && <p class="muted">winget not available on this Endpoint</p>}
-      {known && result.items.length === 0 && <p class="muted">No Software updates, as reported {ago(result.collectedAt!)}.</p>}
-      {known && result.items.length > 0 && (
+      {!linux && <h3>Software updates</h3>}
+      {linux && (
+        <p class="muted">
+          Install and uninstall packages by name; upgrades are Updates; see <a href={`#/endpoints/${id}/patching`}>Patching</a>.
+        </p>
+      )}
+      {result?.state === SoftwareUpdatesState.NOT_AVAILABLE && <p class="muted">winget not available on this Endpoint</p>}
+      {result && known && result.items.length === 0 && <p class="muted">No Software updates, as reported {ago(result.collectedAt!)}.</p>}
+      {result && known && result.items.length > 0 && (
         <>
           <p class="muted">
             {result.items.length} available, as reported {ago(result.collectedAt!)}
@@ -965,8 +971,10 @@ function SoftwareUpdates({ id, result, idle, required, reload, installed, failed
         <form class="stack" onSubmit={submitApps}>
           <label>
             Install application{" "}
-            <input value={apps} placeholder="winget ids, separated by spaces or commas" onInput={(e) => setApps(e.currentTarget.value)} />
+            <input value={apps} placeholder={linux ? "package names such as htop, separated by spaces or commas" : "winget ids, separated by spaces or commas"} onInput={(e) => setApps(e.currentTarget.value)} />
           </label>
+          {!linux && (
+            <>
           <label>
             Version (optional){" "}
             <input value={version} placeholder="install exactly this version" onInput={(e) => {
@@ -977,6 +985,8 @@ function SoftwareUpdates({ id, result, idle, required, reload, installed, failed
           <label class="check">
             <input type="checkbox" checked={hold} disabled={version.trim() === ""} onChange={(e) => setHold(e.currentTarget.checked)} /> Hold this application afterwards
           </label>
+            </>
+          )}
           {pinError && <p class="error" role="alert">{pinError}</p>}
           <button type="submit" disabled={busy || appIds.length === 0 || !!pinError}>{busy && !removing ? "Installing…" : "Install"}</button>
         </form>
@@ -985,7 +995,7 @@ function SoftwareUpdates({ id, result, idle, required, reload, installed, failed
         <form class="stack" onSubmit={submitRemovals}>
           <label>
             Uninstall application{" "}
-            <input value={removals} placeholder="winget ids, separated by spaces or commas" onInput={(e) => setRemovals(e.currentTarget.value)} />
+            <input value={removals} placeholder={linux ? "package names such as htop, separated by spaces or commas" : "winget ids, separated by spaces or commas"} onInput={(e) => setRemovals(e.currentTarget.value)} />
           </label>
           <button type="submit" disabled={busy || removalIds.length === 0}>{busy && removing ? "Uninstalling…" : "Uninstall"}</button>
         </form>
@@ -1252,6 +1262,7 @@ function SoftwareInstalls({ id, reloads, installed, failed }: { id: string; relo
 
 function Software({ endpoint, setEndpoint, windows, idle, failed }: { endpoint: Endpoint; setEndpoint: (e: Endpoint) => void; windows: boolean; idle: boolean; failed: (e: unknown) => void }) {
   const id = endpoint.id;
+  const linux = endpoint.inventory?.os?.family === "linux";
   const [required, setRequired] = useState<string[]>([]); // The Environment's Required applications, for the uninstall warning.
   const [result, setResult] = useState<{ items: SoftwareItem[]; at: Timestamp | undefined } | undefined>(undefined);
   const [filter, setFilter] = useState("");
@@ -1290,7 +1301,7 @@ function Software({ endpoint, setEndpoint, windows, idle, failed }: { endpoint: 
 
   return (
     <section>
-      {windows && <SoftwareUpdates id={id} result={updates} idle={idle} required={required} reload={() => setUpdateLoads((n) => n + 1)} installed={() => setInstallLoads((n) => n + 1)} failed={failed} />}
+      {(windows || linux) && <SoftwareUpdates id={id} linux={linux} result={updates} idle={idle} required={required} reload={() => setUpdateLoads((n) => n + 1)} installed={() => setInstallLoads((n) => n + 1)} failed={failed} />}
       {windows && endpoint.requiredApplications.length > 0 && <RequiredApplications endpoint={endpoint} setEndpoint={setEndpoint} idle={idle} installed={() => setInstallLoads((n) => n + 1)} failed={failed} />}
       <div class="toolbar">
         <h3>Installed software</h3>
@@ -1339,7 +1350,7 @@ function Software({ endpoint, setEndpoint, windows, idle, failed }: { endpoint: 
           )}
         </>
       )}
-      {windows && updates?.state === SoftwareUpdatesState.KNOWN && <SoftwareInstalls id={id} reloads={installLoads} installed={() => setInstallLoads((n) => n + 1)} failed={failed} />}
+      {(linux || (windows && updates?.state === SoftwareUpdatesState.KNOWN)) && <SoftwareInstalls id={id} reloads={installLoads} installed={() => setInstallLoads((n) => n + 1)} failed={failed} />}
     </section>
   );
 }

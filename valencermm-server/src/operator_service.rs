@@ -2435,6 +2435,7 @@ impl OperatorService for OperatorApi {
             all: req.all,
             required: false,
             allow_linux: true,
+            fan_out: false,
             version: req.version.filter(|v| !v.is_empty()),
             hold: if req.hold {
                 HoldAfter::Own(operator.id)
@@ -4722,7 +4723,8 @@ impl OperatorApi {
                 all,
                 action,
                 required: false,
-                allow_linux: false,
+                allow_linux: true,
+                fan_out: true,
                 version: version.clone(),
                 hold,
             };
@@ -7226,6 +7228,96 @@ mod tests {
         ));
         // One Audit entry, for the one that started.
         assert_eq!(software_install_audits(&pool).await, 1);
+    }
+
+    #[sqlx::test]
+    async fn a_fan_out_includes_linux_and_refuses_what_only_windows_can_do_there(pool: PgPool) {
+        use SoftwareInstallStatus as S;
+        let (mut client, pool, sessions) = start_with_sessions(pool).await;
+        let token = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let eps = env_and_endpoints(&pool, &["a-lin9", "b-lin8", "c-win", "d-linoff"]).await;
+        let env = env_of(&pool, eps[0]).await;
+        let mut rxs = Vec::new();
+        let mut regs = Vec::new();
+        for (ep, version) in [(eps[0], 9), (eps[1], 8), (eps[2], 8)] {
+            let (tx, rx) = tokio::sync::mpsc::channel(8);
+            regs.push(sessions.register(ep, tx, version));
+            rxs.push(rx);
+        }
+        for ep in [eps[0], eps[1], eps[3]] {
+            set_os_family(&pool, ep, "linux").await;
+        }
+        windows_with_software_updates(&pool, eps[2], &["A.A"]).await;
+        let run = |req: InstallSoftwareOnEnvironmentRequest| {
+            let (mut client, token) = (client.clone(), token.clone());
+            async move {
+                let r = client
+                    .install_software_on_environment(authed(req, &token))
+                    .await
+                    .unwrap()
+                    .into_inner();
+                r.installs.iter().map(|i| i.status).collect::<Vec<_>>()
+            }
+        };
+
+        // Valid names: started on Linux at protocol 9, not available at 8, skipped offline.
+        let got = run(install_on_env(env, &["htop"], false)).await;
+        assert_eq!(
+            got,
+            [S::Running, S::NotAvailable, S::Running, S::SkippedOffline].map(|s| s as i32)
+        );
+        for rx in &mut rxs {
+            let Some(server_message::Message::SoftwareInstall(m)) =
+                rx.try_recv().ok().and_then(|m| m.unwrap().message)
+            else {
+                continue;
+            };
+            assert_eq!(m.ids, ["htop"]);
+        }
+        // Nothing wanted or held was created for the Linux install.
+        let rows: i64 = sqlx::query_scalar(
+            "SELECT (SELECT count(*) FROM software_install_holds)
+                  + (SELECT count(*) FROM holds)
+                  + (SELECT count(*) FROM endpoint_required_applications)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(rows, 0);
+        sqlx::query("DELETE FROM software_installs")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // Linux-only refusals are stored for the Linux Endpoints; Windows still runs.
+        let upgrade_all = install_on_env(env, &[], true);
+        let pinned = InstallSoftwareOnEnvironmentRequest {
+            version: Some("1.0".into()),
+            ..install_on_env(env, &["htop"], false)
+        };
+        let held = InstallSoftwareOnEnvironmentRequest {
+            hold: true,
+            ..pinned.clone()
+        };
+        let winget_id = install_on_env(env, &["Git.Git"], false);
+        for req in [upgrade_all, pinned, held, winget_id] {
+            let got = run(req).await;
+            assert_eq!(got[..2], [S::NotAvailable as i32; 2]);
+            assert_eq!(got[3], S::NotAvailable as i32);
+            assert_eq!(got.len(), 4);
+        }
+
+        // An uninstall by name starts on Linux at protocol 9.
+        let got = run(uninstall_on_env(env, &["htop"])).await;
+        assert_eq!(got[0], S::Running as i32);
+        assert_eq!(got[1], S::NotAvailable as i32);
+
+        // A single Endpoint's install still errors for Upgrade all.
+        let mut single = linux_install(eps[0], &[], true, &token);
+        single.get_mut().all = true;
+        let err = client.install_software(single).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        assert!(err.message().contains("upgrades are Updates; see Patching"));
     }
 
     #[sqlx::test]
