@@ -6362,18 +6362,15 @@ mod tests {
         assert_eq!(counts.1, 0);
         assert_eq!(counts.2, 0);
 
-        // An Agent older than protocol 9 (8 is main's pinned installs), another OS, an uninstall: not available, nothing sent.
+        // An Agent older than protocol 9 (8 is main's pinned installs), another OS: not available, nothing sent.
         let (tx, mut rx_old) = tokio::sync::mpsc::channel(8);
         let _reg_old = sessions.register(eps[1], tx, 8);
         set_os_family(&pool, eps[1], "linux").await;
         let (mut rx_mac, _reg_mac) = online(&sessions, eps[2]);
         set_os_family(&pool, eps[2], "macos").await;
-        let mut uninstall = linux_install(eps[0], &["htop"], false, &token);
-        uninstall.get_mut().action = SoftwareInstallAction::Uninstall as i32;
         for req in [
             linux_install(eps[1], &["htop"], false, &token),
             linux_install(eps[2], &["htop"], false, &token),
-            uninstall,
         ] {
             let r = client.install_software(req).await.unwrap().into_inner();
             assert_eq!(r.status, SoftwareInstallStatus::NotAvailable as i32);
@@ -6458,6 +6455,46 @@ mod tests {
         assert_eq!(r.status, SoftwareInstallStatus::Running as i32);
         // Only the accepted request made a record.
         assert_eq!(software_install_count(&pool).await, 1);
+    }
+
+    #[sqlx::test]
+    async fn a_linux_uninstall_is_queued_by_name_and_refuses_all_and_bad_names(pool: PgPool) {
+        let (mut client, pool, sessions) = start_with_sessions(pool).await;
+        let token = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let ep = env_and_endpoints(&pool, &["lin"]).await[0];
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let _reg = sessions.register(ep, tx, 9);
+        set_os_family(&pool, ep, "linux").await;
+        let uninstall = |ids: &[&str], all| {
+            let mut req = linux_install(ep, ids, all, &token);
+            req.get_mut().action = SoftwareInstallAction::Uninstall as i32;
+            req
+        };
+
+        for req in [
+            uninstall(&[], true),
+            uninstall(&["Htop"], false),
+            uninstall(&["-y"], false),
+        ] {
+            let err = client.install_software(req).await.unwrap_err();
+            assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        }
+        assert_eq!(software_install_count(&pool).await, 0);
+
+        let r = client
+            .install_software(uninstall(&["htop"], false))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(r.status, SoftwareInstallStatus::Running as i32);
+        assert_eq!(r.action, SoftwareInstallAction::Uninstall as i32);
+        match rx.try_recv().unwrap().unwrap().message {
+            Some(server_message::Message::SoftwareInstall(m)) => {
+                assert_eq!(m.ids, ["htop"]);
+                assert_eq!(m.action, SoftwareInstallAction::Uninstall as i32);
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     async fn cancel_audits(pool: &PgPool) -> i64 {
@@ -6727,12 +6764,12 @@ mod tests {
             .unwrap();
         refused(r.into_inner(), SoftwareInstallStatus::NotAvailable);
 
-        // Not Windows, and Windows without winget.
+        // Linux below protocol version 9, and Windows without winget.
         let (tx, mut rx2) = tokio::sync::mpsc::channel(8);
         let _reg2 = sessions.register(eps[2], tx, 6);
         set_os_family(&pool, eps[2], "linux").await;
         let r = client
-            .install_software(uninstall_req(eps[2], &["Git.Git"], &token))
+            .install_software(uninstall_req(eps[2], &["git"], &token))
             .await
             .unwrap();
         refused(r.into_inner(), SoftwareInstallStatus::NotAvailable);

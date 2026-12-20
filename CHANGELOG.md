@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Uninstall packages on Linux Endpoints with apt or dnf: `valencermm software uninstall <endpoint> <name>...`.
+  Essential and protected packages end **refused: protected**. Linux installs and uninstalls
+  report **reboot required** on the result. The Agent never reboots.
+
 ## 0.4.5 - 2026-12-18
 
 ### Upgrading

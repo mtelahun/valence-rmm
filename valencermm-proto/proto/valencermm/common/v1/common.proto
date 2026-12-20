@@ -325,6 +325,8 @@ enum SoftwareInstallResultKind {
   // Linux only: the package manager's lock was held by something else, or an Update Install was
   // running. Nothing ran for this name.
   SOFTWARE_INSTALL_RESULT_KIND_BUSY = 16;
+  // Linux uninstalls only: an essential or protected package was not removed.
+  SOFTWARE_INSTALL_RESULT_KIND_REFUSED_PROTECTED = 17;
 }
 
 message SoftwareInstallResult {

@@ -674,8 +674,7 @@ impl SoftwareInstaller {
         if cancelled && valid && written.is_ok() {
             write_cancel_marker(&dir);
         }
-        // Linux installs only install: an uninstall is recorded as failed.
-        let can_run = cfg!(windows) || (cfg!(target_os = "linux") && !request.uninstall);
+        let can_run = cfg!(windows) || cfg!(target_os = "linux");
         let started = valid && written.is_ok() && can_run && self.start(&req.id).await;
         if !started {
             let _ = std::fs::create_dir_all(&dir);

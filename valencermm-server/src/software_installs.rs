@@ -156,7 +156,7 @@ fn checked(
 /// refusal (Offline, not available, busy, nothing to install) is stored as a record in that
 /// status, sent nowhere and not audited. An install skips the ids a winget Hold holds, read now:
 /// they are stored as held and not sent, and when all are held the record is Finished at once. An uninstall also needs a Session at protocol version 6
-/// or later (not available otherwise) and exact ids. Returns the record's id.
+/// or later (9 on Linux; not available otherwise) and exact ids. Returns the record's id.
 pub async fn request(
     pool: &PgPool,
     sessions: &Sessions,
@@ -186,7 +186,7 @@ pub async fn request(
     let windows = family.as_deref() == Some("windows");
     let linux = new.allow_linux && family.as_deref() == Some("linux");
     // Explicit ids are not even checked when `all` is set.
-    let explicit = if linux && !uninstall {
+    let explicit = if linux {
         if new.all {
             return Err(RequestError::Invalid("upgrades are Updates; see Patching"));
         }
@@ -224,7 +224,7 @@ pub async fn request(
     }
     let old_agent = uninstall && protocol.is_none_or(|v| v < UNINSTALL_PROTOCOL_VERSION);
     let available = if linux {
-        !uninstall && protocol.is_some_and(|v| v >= LINUX_INSTALL_PROTOCOL_VERSION)
+        protocol.is_some_and(|v| v >= LINUX_INSTALL_PROTOCOL_VERSION)
     } else {
         windows && state == Some(SoftwareUpdatesState::Known as i32) && !old_agent
     };

@@ -56,7 +56,7 @@ Webhook URLs must be `https`. Before each post the Server resolves the host and 
 | See Endpoints, Inventory, software, Samples, Alerts | all Environments | yes |
 | Run Commands (as root or SYSTEM) | yes | yes |
 | Install Updates, set the Update policy and Holds | yes | yes |
-| Install Software: start and cancel Software installs, and uninstalls, of winget applications (Windows), and package installs on Linux | yes | yes |
+| Install Software: start and cancel Software installs, and uninstalls, of winget applications (Windows), and package installs and uninstalls on Linux | yes | yes |
 | Create and revoke Pairing Tokens | yes | yes |
 | Update Agents, revoke and delete Endpoints | yes | yes |
 | Resolve, snooze and annotate Alerts | yes | yes |
@@ -110,6 +110,6 @@ Stated plainly, so you can decide whether they matter for you:
 - **The Pairing Token is on the command line.** The install one-liner contains it, so it can stay in shell history and be seen in the process list while it runs.
 - **The CA key is unencrypted on disk**, protected only by file permissions.
 - **Software updates are partial.** Only machine-wide applications from the winget source are covered, and Microsoft does not support running the winget CLI as SYSTEM, which the Agent does. Software installs run the winget installers as SYSTEM, and a failed upgrade can leave the application removed.
-- **Linux Software installs run apt or dnf as root.** The package name is checked by the Server and again by the Agent (lowercase letters, digits, `.`, `+`, `-`, `_`, never led by `-`) and passed to the package manager as one argument, never through a shell. Packages come from the repositories the Endpoint already has, and their install scripts run as root.
+- **Linux Software installs and uninstalls run apt or dnf as root.** The package name is checked by the Server and again by the Agent (lowercase letters, digits, `.`, `+`, `-`, `_`, never led by `-`) and passed to the package manager as one argument, never through a shell. Packages come from the repositories the Endpoint already has, and their install scripts run as root. An uninstall is `apt-get remove` or `dnf remove`, never purge, autoremove or a force flag, and packages that depend on the named one are removed with it. Essential and protected packages are refused.
 - **Webhook signatures have no timestamp**, so a captured post can be replayed. Receivers should ignore digests they have already processed.
 - **Logs go to standard error** (the systemd journal) without structured fields.

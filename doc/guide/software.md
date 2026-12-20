@@ -116,18 +116,19 @@ A winget Hold (`valencermm updates hold add --winget-id <id> ...`, see [Hold pac
 
 ## Linux
 
-On a Linux Endpoint with apt or dnf you can install packages by name from the repositories the Endpoint already uses. Only installing is supported: a package that is already installed is never upgraded (upgrades are Updates, see [Patching](patching.md)), and there is no uninstall yet. The Endpoint must be Online and its Agent at protocol version 9 or later. There is no web UI for it yet.
+On a Linux Endpoint with apt or dnf you can install and uninstall packages by name. Installs use the repositories the Endpoint already uses, and a package that is already installed is never upgraded (upgrades are Updates, see [Patching](patching.md)). The Endpoint must be Online and its Agent at protocol version 9 or later. There is no web UI for it yet.
 
 ```sh
 valencermm software install web-01 htop curl
 valencermm software install web-01 htop --wait
 valencermm software installs web-01                # the history, newest first
+valencermm software uninstall web-01 htop
 valencermm software cancel web-01 <install-id>
 ```
 
 A name is 1 to 128 lowercase letters, digits, `.`, `+`, `-` or `_`, and does not start or end with `-`; uppercase letters, `/`, `:`, `=`, spaces, URLs and file paths are refused. `--all` is refused with "upgrades are Updates; see Patching". `--upgrade` does not cover Linux Endpoints: with `--environment` or `--everywhere` it skips them as not available. Software updates do not need to be known for a Linux Endpoint.
 
-The Agent refreshes the package metadata (at most once a day), then runs `apt-get install` or `dnf install` as root for one name at a time, in order, giving each 30 minutes. The record shows which package manager ran. Each name ends in one of these results:
+The Agent refreshes the package metadata (at most once a day), then runs `apt-get install` or `dnf install` (`apt-get remove` or `dnf remove` for an uninstall) as root for one name at a time, in order, giving each 30 minutes. The record shows which package manager ran. Each name ends in one of these results:
 
 - **installed**: it was installed.
 - **already installed**: it was installed before; nothing ran.
@@ -137,7 +138,15 @@ The Agent refreshes the package metadata (at most once a day), then runs `apt-ge
 - **busy**: another package manager run holds the lock, or an Update Install is running; nothing ran for that name. Run it again later.
 - **cancelled**: it was never started because an Operator cancelled the install.
 
-A reboot is never done, and a needed one is not reported yet. The Server also refuses (**rejected (busy)**) while a Software install or an Update Install is running on the Endpoint. `--wait` exits 0 only if every name is installed or already installed. Environment-wide installs do not cover Linux Endpoints yet.
+An uninstall adds three results:
+
+- **uninstalled**: the package was removed.
+- **not installed**: it was not installed; nothing ran.
+- **refused: protected**: the package is essential or protected, so it was not removed. On apt the Agent reads the package's `Essential` and `Protected` fields first and refuses when either is `yes` or it cannot tell; on apt and dnf the package manager's own refusal also ends this way. It is never retried with a force flag, and `--wait` exits non-zero.
+
+An uninstall is `apt-get remove` or `dnf remove`: it never purges configuration files and never runs autoremove, and the Agent tells dnf to keep the dependencies nothing else needs. Both tools do remove the packages that depend on the one named (uninstalling a library takes the programs that need it with it), and this is not limited or confirmed: check what depends on a package before you uninstall it.
+
+After an install or uninstall that changed the Endpoint, the result says **reboot required** when `/var/run/reboot-required` exists (apt) or `dnf needs-restarting -r` says so (dnf). A reboot is never done. The Server also refuses (**rejected (busy)**) while a Software install or an Update Install is running on the Endpoint. `--wait` exits 0 only if every name is installed, already installed, uninstalled or not installed. Uninstalls take explicit names (never `--all`) and need the same Agent version as installs. Environment-wide installs and uninstalls do not cover Linux Endpoints yet.
 
 dnf5 (Fedora 41 and later): checked on dnf5 5.2.17 (Fedora 41) and on dnf 4.14 (AlmaLinux 9): `dnf repoquery` accepts a plain package name only, `dnf install -y <name>` installs it, and an unknown name says `No match for argument`.
 

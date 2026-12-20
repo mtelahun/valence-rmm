@@ -1,7 +1,7 @@
 //! Software installs on Linux: apt or dnf installs packages one at a time, by name. The task is
 //! this Agent's own `software-install-run <id>` command in a transient systemd unit, apart from the
-//! Session and the Agent service, so an Agent restart never stops it. Install only: an already
-//! installed package is never upgraded. The command lines and the output parsing are plain logic;
+//! Session and the Agent service, so an Agent restart never stops it. An install never upgrades an
+//! already installed package; an uninstall never purges, autoremoves or forces. The command lines and the output parsing are plain logic;
 //! the `Host` is what the tests replace.
 
 use std::path::Path;
@@ -69,6 +69,64 @@ pub fn install_command(manager: Manager, name: &str) -> Command {
         args: args.collect(),
         env,
     }
+}
+
+/// The uninstall command for one package: `remove`, never purge, never autoremove, never forced.
+/// dnf is told to keep the dependencies nothing else needs (its default removes them); apt-get
+/// and dnf both still remove the packages that depend on `name`.
+pub fn remove_command(manager: Manager, name: &str) -> Command {
+    let (program, args, env): (_, &[&str], _) = match manager {
+        Manager::Apt => (
+            "apt-get",
+            &["remove", "-y", "-o", "APT::Cmd::Pattern-Only=true", "--"],
+            vec![("DEBIAN_FRONTEND", "noninteractive"), ("LC_ALL", "C")],
+        ),
+        // No `--`: dnf5 rejects it. The name never starts with `-`.
+        _ => (
+            "dnf",
+            &[
+                "remove",
+                "-y",
+                "--setopt=clean_requirements_on_remove=False",
+            ],
+            vec![("LC_ALL", "C")],
+        ),
+    };
+    let args = args.iter().map(|a| a.to_string()).chain([name.into()]);
+    Command {
+        program,
+        args: args.collect(),
+        env,
+    }
+}
+
+/// apt only: prints `<Essential>|<Protected>` for an installed package.
+pub fn protected_command(name: &str) -> Command {
+    Command {
+        program: "dpkg-query",
+        args: ["-W", "-f=${Essential}|${Protected}", name]
+            .map(String::from)
+            .into(),
+        env: Vec::new(),
+    }
+}
+
+/// Whether the output of `protected_command` allows a removal: both fields are `no` or unset.
+/// Anything else, `yes` or unparseable, is protected.
+pub fn removable(out: &str) -> bool {
+    let mut fields = out.trim().split('|');
+    let (a, b) = (fields.next(), fields.next());
+    fields.next().is_none()
+        && [a, b]
+            .iter()
+            .all(|f| matches!(f.map(str::trim), Some("" | "no")))
+}
+
+/// Whether a failed remove was the package manager refusing to remove an essential or protected
+/// package. apt says `essential` or `protected`; dnf4 and dnf5 say `protected packages`.
+pub fn refused_protected(out: &str) -> bool {
+    let out = out.to_lowercase();
+    out.contains("essential") || out.contains("protected")
 }
 
 /// dnf only: lists the names of the packages `name` matches. dnf reads `openssl-3.5.10` as a
@@ -149,12 +207,37 @@ pub trait Host {
     /// Refreshes the package metadata, at most once a day.
     async fn refresh(&self, manager: Manager);
     async fn run(&self, command: &Command, deadline: Instant) -> Run;
+    /// Whether the machine now needs a reboot: `/var/run/reboot-required` (apt) or
+    /// `dnf needs-restarting -r` exiting 1. A check that cannot tell says no.
+    async fn reboot_required(&self, manager: Manager) -> bool;
 }
 
 fn result(name: &str, kind: Kind, error_tail: String) -> SoftwareInstallResult {
     SoftwareInstallResult {
         error_tail,
         ..unrun(name, kind)
+    }
+}
+
+/// Whether `name` is installed. dpkg-query also exits 0 for a package that is only known
+/// (removed, config files left).
+async fn installed<H: Host>(host: &H, manager: Manager, name: &str, deadline: Instant) -> bool {
+    match host.run(&installed_command(manager, name), deadline).await {
+        Run::Exited(0, out) => manager != Manager::Apt || out.lines().next() == Some("installed"),
+        _ => false,
+    }
+}
+
+/// `kind`, with whether the machine now needs a reboot.
+async fn changed<H: Host>(
+    host: &H,
+    manager: Manager,
+    name: &str,
+    kind: Kind,
+) -> SoftwareInstallResult {
+    SoftwareInstallResult {
+        reboot_required: host.reboot_required(manager).await,
+        ..result(name, kind, String::new())
     }
 }
 
@@ -168,11 +251,8 @@ async fn install_one<H: Host>(host: &H, manager: Manager, name: &str) -> Softwar
         return result(name, Kind::Busy, String::new());
     }
     let deadline = Instant::now() + Duration::from_secs(5 * 60);
-    if let Run::Exited(0, out) = host.run(&installed_command(manager, name), deadline).await {
-        // dpkg-query also exits 0 for a package that is only known (removed, config files left).
-        if manager != Manager::Apt || out.lines().next() == Some("installed") {
-            return result(name, Kind::AlreadyUpToDate, String::new());
-        }
+    if installed(host, manager, name, deadline).await {
+        return result(name, Kind::AlreadyUpToDate, String::new());
     }
     if manager == Manager::Dnf {
         let command = repoquery_command(name);
@@ -188,7 +268,7 @@ async fn install_one<H: Host>(host: &H, manager: Manager, name: &str) -> Softwar
     }
     let command = install_command(manager, name);
     match host.run(&command, Instant::now() + PER_APP).await {
-        Run::Exited(0, _) => result(name, Kind::Installed, String::new()),
+        Run::Exited(0, _) => changed(host, manager, name, Kind::Installed).await,
         Run::Exited(_, out) if not_found(manager, &out) => {
             result(name, Kind::NotFound, String::new())
         }
@@ -204,8 +284,45 @@ async fn install_one<H: Host>(host: &H, manager: Manager, name: &str) -> Softwar
     }
 }
 
-/// The task's work: refreshes the metadata once, then installs the requested names in order, and
-/// writes the outcome.
+/// One package: busy, not installed, protected, or uninstalled.
+async fn uninstall_one<H: Host>(host: &H, manager: Manager, name: &str) -> SoftwareInstallResult {
+    if !valid_name(name) {
+        return result(name, Kind::Failed, "not a valid package name".into());
+    }
+    if host.busy(manager).await {
+        return result(name, Kind::Busy, String::new());
+    }
+    let deadline = Instant::now() + Duration::from_secs(5 * 60);
+    if !installed(host, manager, name, deadline).await {
+        return result(name, Kind::NotInstalled, String::new());
+    }
+    // dnf has no cheap check: its own refusal is mapped below. Where apt cannot tell, it refuses.
+    if manager == Manager::Apt {
+        match host.run(&protected_command(name), deadline).await {
+            Run::Exited(0, out) if removable(&out) => {}
+            _ => return result(name, Kind::RefusedProtected, String::new()),
+        }
+    }
+    let command = remove_command(manager, name);
+    match host.run(&command, Instant::now() + PER_APP).await {
+        Run::Exited(0, _) => changed(host, manager, name, Kind::Uninstalled).await,
+        Run::Exited(_, out) if refused_protected(&out) => {
+            result(name, Kind::RefusedProtected, String::new())
+        }
+        Run::Exited(code, out) => {
+            result(name, Kind::Failed, format!("exit {code}\n{}", tail(&out)))
+        }
+        Run::TimedOut => result(name, Kind::TimedOut, String::new()),
+        Run::Failed => result(
+            name,
+            Kind::Failed,
+            format!("could not run {}", command.program),
+        ),
+    }
+}
+
+/// The task's work: refreshes the metadata once, then installs or uninstalls the requested names
+/// in order, and writes the outcome.
 pub async fn run_task<H: Host>(host: &H, task_dir: &Path, request: &Request) -> anyhow::Result<()> {
     let manager = host.manager();
     if let Some(manager) = manager {
@@ -218,8 +335,10 @@ pub async fn run_task<H: Host>(host: &H, task_dir: &Path, request: &Request) -> 
         Some(_) => Some("dnf"),
         None => None,
     };
+    let uninstall = request.uninstall;
     run_ids(task_dir, request, name, |_, package| async move {
         match manager {
+            Some(manager) if uninstall => uninstall_one(host, manager, &package).await,
             Some(manager) => install_one(host, manager, &package).await,
             None => result(&package, Kind::Failed, "no apt-get or dnf found".into()),
         }
@@ -333,6 +452,19 @@ impl Host for System {
             Err(_) => Run::TimedOut,
         }
     }
+
+    async fn reboot_required(&self, manager: Manager) -> bool {
+        if manager == Manager::Apt {
+            return Path::new("/var/run/reboot-required").exists();
+        }
+        let command = Command {
+            program: "dnf",
+            args: ["needs-restarting", "-r"].map(String::from).into(),
+            env: vec![("LC_ALL", "C")],
+        };
+        let deadline = Instant::now() + Duration::from_secs(5 * 60);
+        matches!(self.run(&command, deadline).await, Run::Exited(1, _))
+    }
 }
 
 #[cfg(test)]
@@ -430,6 +562,9 @@ mod tests {
         manager: Option<Manager>,
         busy: bool,
         installed: bool,
+        reboot: bool,
+        /// What `dpkg-query` says of the Essential and Protected fields.
+        protected: &'static str,
         install: Mutex<Option<Run>>,
         ran: Mutex<Vec<(&'static str, Vec<String>)>>,
         refreshed: Mutex<u32>,
@@ -441,6 +576,8 @@ mod tests {
                 manager: Some(manager),
                 busy: false,
                 installed: false,
+                reboot: false,
+                protected: "|",
                 install: Mutex::new(Some(Run::Exited(0, String::new()))),
                 ran: Mutex::new(Vec::new()),
                 refreshed: Mutex::new(0),
@@ -450,6 +587,14 @@ mod tests {
         fn installing(self, run: Run) -> Self {
             *self.install.lock().unwrap() = Some(run);
             self
+        }
+
+        fn removes(&self) -> Vec<Vec<String>> {
+            let ran = self.ran.lock().unwrap();
+            ran.iter()
+                .filter(|(p, a)| matches!(*p, "apt-get" | "dnf") && a[0] == "remove")
+                .map(|(_, a)| a.clone())
+                .collect()
         }
 
         fn installs(&self) -> Vec<Vec<String>> {
@@ -476,6 +621,9 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((command.program, command.args.clone()));
+            if command.program == "dpkg-query" && command.args[1].contains("Essential") {
+                return Run::Exited(0, self.protected.into());
+            }
             if matches!(command.program, "dpkg-query" | "rpm") {
                 let state = if self.installed {
                     "installed"
@@ -494,6 +642,9 @@ mod tests {
             assert!(deadline > Instant::now() + PER_APP - Duration::from_secs(60));
             self.install.lock().unwrap().take().unwrap_or(Run::Failed)
         }
+        async fn reboot_required(&self, _: Manager) -> bool {
+            self.reboot
+        }
     }
 
     async fn one(host: &Fake, name: &str) -> SoftwareInstallResult {
@@ -508,6 +659,109 @@ mod tests {
             assert_eq!(r.kind, Kind::Installed as i32);
             assert_eq!(host.installs(), [install_command(manager, "htop").args]);
         }
+    }
+
+    async fn gone(host: &Fake, name: &str) -> SoftwareInstallResult {
+        uninstall_one(host, host.manager.unwrap(), name).await
+    }
+
+    #[test]
+    fn remove_commands_never_purge_autoremove_or_force() {
+        for manager in [Manager::Apt, Manager::Dnf] {
+            let c = remove_command(manager, "htop");
+            assert_eq!(c.args[0], "remove");
+            assert_eq!(c.args.last().unwrap(), "htop");
+            for a in &c.args {
+                assert!(
+                    !a.contains("purge") && !a.contains("auto") && !a.contains("force"),
+                    "{a}"
+                );
+            }
+        }
+        assert!(remove_command(Manager::Apt, "htop")
+            .args
+            .ends_with(&["--".into(), "htop".into()]));
+        assert!(remove_command(Manager::Dnf, "htop")
+            .args
+            .contains(&"--setopt=clean_requirements_on_remove=False".to_owned()));
+    }
+
+    #[test]
+    fn only_an_unmarked_package_is_removable_and_refusals_are_read() {
+        assert!(removable("|") && removable("no|no") && removable("|no\n"));
+        for bad in ["yes|", "|yes", "yes|yes", "", "no", "a|b|c", "maybe|"] {
+            assert!(!removable(bad), "{bad}");
+        }
+        assert!(refused_protected(
+            "E: Removing essential system-critical packages is not permitted"
+        ));
+        assert!(refused_protected(
+            "Problem: The operation would result in removing the following protected packages: systemd"
+        ));
+        assert!(!refused_protected(
+            "E: Unable to lock the administration directory"
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_installed_package_is_uninstalled_and_a_reboot_is_reported() {
+        for manager in [Manager::Apt, Manager::Dnf] {
+            let mut host = Fake::new(manager).installing(Run::Exited(0, String::new()));
+            host.installed = true;
+            host.reboot = true;
+            let r = gone(&host, "htop").await;
+            assert_eq!(r.kind, Kind::Uninstalled as i32);
+            assert!(r.reboot_required);
+            assert_eq!(host.removes(), [remove_command(manager, "htop").args]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_package_that_is_not_installed_or_a_busy_machine_runs_no_remove() {
+        let host = Fake::new(Manager::Dnf);
+        assert_eq!(gone(&host, "htop").await.kind, Kind::NotInstalled as i32);
+        let mut host = Fake::new(Manager::Apt);
+        host.busy = true;
+        assert_eq!(gone(&host, "htop").await.kind, Kind::Busy as i32);
+        assert_eq!(gone(&host, "-y").await.kind, Kind::Failed as i32);
+        assert!(host.removes().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_essential_or_unreadable_apt_package_is_refused_without_a_remove() {
+        for protected in ["yes|", "|yes", "garbage"] {
+            let mut host = Fake::new(Manager::Apt);
+            host.installed = true;
+            host.protected = protected;
+            assert_eq!(
+                gone(&host, "bash").await.kind,
+                Kind::RefusedProtected as i32
+            );
+            assert!(host.removes().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn the_managers_own_refusal_is_protected_and_other_failures_are_failed() {
+        let refusal =
+            "Problem: The operation would result in removing the following protected packages: dnf";
+        for (out, kind) in [(refusal, Kind::RefusedProtected), ("boom", Kind::Failed)] {
+            let mut host = Fake::new(Manager::Dnf).installing(Run::Exited(1, out.into()));
+            host.installed = true;
+            assert_eq!(gone(&host, "dnf").await.kind, kind as i32);
+        }
+        let mut host = Fake::new(Manager::Apt).installing(Run::TimedOut);
+        host.installed = true;
+        assert_eq!(gone(&host, "htop").await.kind, Kind::TimedOut as i32);
+    }
+
+    #[tokio::test]
+    async fn a_reboot_is_reported_after_an_install_only() {
+        let mut host = Fake::new(Manager::Apt);
+        host.reboot = true;
+        assert!(one(&host, "htop").await.reboot_required);
+        host.installed = true;
+        assert!(!one(&host, "htop").await.reboot_required);
     }
 
     #[tokio::test]
@@ -538,6 +792,9 @@ mod tests {
                     return Run::Exited(0, "config-files\n".into());
                 }
                 self.0.run(c, d).await
+            }
+            async fn reboot_required(&self, m: Manager) -> bool {
+                self.0.reboot_required(m).await
             }
         }
         let host = Removed(Fake::new(Manager::Apt));
