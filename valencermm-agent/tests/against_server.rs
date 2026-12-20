@@ -91,6 +91,7 @@ impl Server {
     }
 }
 
+// A ceiling for a starved machine, not a fix for slow runs.
 async fn eventually(what: &str, mut cond: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(60);
     while !cond() {

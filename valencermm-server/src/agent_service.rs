@@ -703,7 +703,8 @@ mod tests {
     use valencermm_proto::agent::v1::{Heartbeat, Hello};
     use valencermm_proto::common::v1::{InterfaceSample, Inventory, Sample};
 
-    // A ceiling for waits that pass at once when idle; a loaded Postgres can take seconds.
+    // A ceiling for waits that pass at once when idle, for a starved machine; it does not fix
+    // the failures themselves.
     const WAIT: Duration = Duration::from_secs(20);
 
     fn msg(m: agent_message::Message) -> AgentMessage {
@@ -1672,15 +1673,15 @@ mod tests {
         }
     }
 
-    /// How long a test waits for a Session to end: the silence or full-channel deadline plus
-    /// a check tick, and WAIT on top for a loaded machine.
+    /// How long a test waits for a Session to end: twice `offline_after` (the deadline and a
+    /// check tick), and WAIT on top for a loaded machine.
     fn patience(offline_after_ms: u64) -> Duration {
         WAIT + Duration::from_millis(2 * offline_after_ms)
     }
 
     /// Fills the Session's channel with messages too big for the transport to drain into its
     /// window, until it stays full across a pause. Heartbeats go out meanwhile, so a slow fill
-    /// cannot end the Session by silence.
+    /// is less likely to end the Session by silence.
     async fn stably_full(h: &Harness, ep: Uuid, tx: &mpsc::Sender<AgentMessage>) {
         let big = ServerMessage {
             message: Some(server_message::Message::HelloAck(HelloAck {
@@ -1739,7 +1740,8 @@ mod tests {
         let mut stream = resp.unwrap();
         stream.message().await.unwrap(); // HelloAck
 
-        // Setup steps can each take seconds on a loaded machine: no silence meanwhile.
+        // Setup steps can each take seconds on a loaded machine: heartbeats make silence less
+        // likely.
         let beat_tx = tx.clone();
         let beat = tokio::spawn(async move { heartbeats(&beat_tx, WAIT).await });
         let linux = Inventory {
@@ -1781,8 +1783,8 @@ mod tests {
 
     #[sqlx::test]
     async fn silent_agent_with_a_full_channel_goes_offline_after_an_outcome(pool: PgPool) {
-        // The setup sends no heartbeats until `stably_full`, and the outcome must arrive
-        // within `offline_after` of the last message: leave room for a loaded machine.
+        // Silence ends this Session `offline_after` after `finished`, which must arrive
+        // within `offline_after` of the last heartbeat: leave room for a loaded machine.
         let h = start_with(pool, quick(4000)).await;
         let (ep, id, tx, _stream, _) = stuck_install(&h).await;
         stably_full(&h, ep, &tx).await;
@@ -1829,7 +1831,9 @@ mod tests {
         let (ep, tx, mut stream) = online(&h).await;
         let first = Instant::now();
         stably_full(&h, ep, &tx).await;
-        heartbeats(&tx, Duration::from_millis(100)).await;
+        // Full for more than a check tick (`offline_after / 2`) so a tick sees it, and for
+        // less than `offline_after` so the Session must survive it.
+        heartbeats(&tx, Duration::from_millis(offline_after * 3 / 4)).await;
         read_until_room(&h, ep, &mut stream).await;
         // Room is seen at a check, then the Session keeps going well past the first full period.
         heartbeats(&tx, Duration::from_millis(offline_after / 2 + 200)).await;
@@ -1837,11 +1841,11 @@ mod tests {
             heartbeats(&tx, Duration::from_millis(100)).await;
             assert!(h.sessions.is_online(ep));
         }
-        // Taken before the channel fills: the Session cannot end before `offline_after` after
-        // that, and half of it leaves a loaded machine room before the assertion below.
+        // Taken before the channel fills: with the timer restarted the Session cannot end
+        // before `offline_after` after this; without the restart it ends at the next check.
         let second = Instant::now();
         stably_full(&h, ep, &tx).await;
-        while second.elapsed() < Duration::from_millis(offline_after / 2) {
+        while second.elapsed() < Duration::from_millis(offline_after * 3 / 4) {
             heartbeats(&tx, Duration::from_millis(100)).await;
         }
         assert!(h.sessions.is_online(ep), "timer must have restarted");
