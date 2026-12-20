@@ -27,7 +27,11 @@ use crate::update_installs::busy_with_update_install;
 pub const CANCEL_PROTOCOL_VERSION: u32 = 5;
 /// The first Agent protocol version that knows uninstall; an older one would install the ids.
 pub const UNINSTALL_PROTOCOL_VERSION: u32 = 6;
+/// The first Agent protocol version that knows pinned installs; an older one would ignore the
+/// version and install whatever winget picks.
+pub const PINNED_PROTOCOL_VERSION: u32 = 8;
 const MAX_IDS: usize = 50;
+const MAX_VERSION_LEN: usize = 64;
 const MAX_ID_LEN: usize = 128;
 /// Most REMOVED ids kept per install for the application removed Alerts.
 const MAX_REMOVED_IDS: usize = 50;
@@ -40,6 +44,8 @@ pub enum RequestError {
     NotFound,
     #[error("{0}")]
     Invalid(&'static str),
+    #[error("Agent too old for pinned installs")]
+    AgentTooOld,
     #[error(transparent)]
     Db(#[from] sqlx::Error),
 }
@@ -60,6 +66,8 @@ pub struct NewSoftwareInstall {
     pub ids: Vec<String>,
     pub all: bool,
     pub action: SoftwareInstallAction,
+    /// A pinned install: never empty when set.
+    pub version: Option<String>,
 }
 
 /// Whether `id` is a winget id that is safe to put on a command line (never led by `-`, which
@@ -68,6 +76,16 @@ pub fn valid_id(id: &str) -> bool {
     !id.starts_with('-')
         && (1..=MAX_ID_LEN).contains(&id.len())
         && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
+}
+
+/// Whether `version` is safe to put on a command line (never led by `-`, which winget could read
+/// as an option).
+pub fn valid_version(version: &str) -> bool {
+    !version.starts_with('-')
+        && (1..=MAX_VERSION_LEN).contains(&version.len())
+        && version
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
 }
@@ -112,6 +130,18 @@ pub async fn request(
     } else {
         checked_ids(new.ids.clone())?
     };
+    if let Some(version) = &new.version {
+        if uninstall || new.all || explicit.len() != 1 {
+            return Err(RequestError::Invalid(
+                "a pinned install needs exactly one id, not all, and an install",
+            ));
+        }
+        if !valid_version(version) {
+            return Err(RequestError::Invalid(
+                "a version must be 1 to 64 characters of letters, digits, . _ + -, not starting with -",
+            ));
+        }
+    }
     let (environment_id, hostname, state, inventory): (Uuid, String, Option<i32>, Option<Vec<u8>>) =
         sqlx::query_as(
             "SELECT e.environment_id, e.hostname, e.software_updates_state,
@@ -137,10 +167,11 @@ pub async fn request(
     let Some((outbound, token)) = sessions.sender_with_token(new.endpoint_id) else {
         return refuse(SoftwareInstallStatus::SkippedOffline).await;
     };
-    let old_agent = uninstall
-        && sessions
-            .protocol_version(new.endpoint_id)
-            .is_none_or(|v| v < UNINSTALL_PROTOCOL_VERSION);
+    let protocol = sessions.protocol_version(new.endpoint_id);
+    if new.version.is_some() && protocol.is_none_or(|v| v < PINNED_PROTOCOL_VERSION) {
+        return Err(RequestError::AgentTooOld);
+    }
+    let old_agent = uninstall && protocol.is_none_or(|v| v < UNINSTALL_PROTOCOL_VERSION);
     if !windows || state != Some(SoftwareUpdatesState::Known as i32) || old_agent {
         return refuse(SoftwareInstallStatus::NotAvailable).await;
     }
@@ -211,6 +242,7 @@ pub async fn request(
                 id: id.to_string(),
                 ids: sent,
                 action: new.action as i32,
+                version: new.version.clone(),
             },
         )),
     };
@@ -252,8 +284,8 @@ async fn insert(
     sqlx::query(
         "INSERT INTO software_installs (id, endpoint_id, endpoint_hostname, operator_username,
                                         status, ids, action, held_ids, results, finished_at,
-                                        session_token)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, CASE WHEN $10 THEN now() END, $11)",
+                                        session_token, version)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, CASE WHEN $10 THEN now() END, $11, $12)",
     )
     .bind(id)
     .bind(new.endpoint_id)
@@ -266,6 +298,7 @@ async fn insert(
     .bind(serde_json::Value::Array(results))
     .bind(finished)
     .bind(session_token)
+    .bind(&new.version)
     .execute(&mut *tx)
     .await?;
     if environment_id.is_some() {
@@ -281,6 +314,7 @@ async fn insert(
                     "software_install_id": id.to_string(),
                     "ids": ids,
                     "held_ids": held,
+                    "version": new.version,
                     "action": if new.action == SoftwareInstallAction::Uninstall {
                         "uninstall"
                     } else {
@@ -681,11 +715,12 @@ pub struct Row {
     cancelled_at: Option<chrono::DateTime<Utc>>,
     action: i16,
     held_ids: Vec<String>,
+    version: Option<String>,
 }
 
 pub const SELECT: &str = "SELECT id, endpoint_id, endpoint_hostname, operator_username, status,
         created_at, finished_at, ids, results, cancelled_by, cancelled_at, action,
-        held_ids FROM software_installs";
+        held_ids, version FROM software_installs";
 
 impl Row {
     /// The record as it was just after its request: one the Agent already ended (or lost) is
@@ -721,6 +756,7 @@ impl Row {
             cancelled_by: self.cancelled_by,
             cancelled_at: self.cancelled_at.map(ts),
             action: self.action.into(),
+            version: self.version,
             results: results
                 .iter()
                 .map(|r| valencermm_proto::common::v1::SoftwareInstallResult {
@@ -918,6 +954,7 @@ mod tests {
             ids: vec!["git".into()],
             all: false,
             action: SoftwareInstallAction::Install,
+            version: None,
         };
         let (id, held) = (Uuid::now_v7(), ["git".to_string()]);
         insert(&pool, id, &new, "a", &held, &held, S::Finished, None, None)
@@ -1102,6 +1139,7 @@ mod tests {
             ids: vec!["git".into()],
             all: false,
             action: SoftwareInstallAction::Install,
+            version: None,
         };
         let id = tokio::time::timeout(
             std::time::Duration::from_secs(10),
@@ -1122,5 +1160,115 @@ mod tests {
             SoftwareInstallStatus::Running as i16
         );
         assert_eq!(crate::sessions::drain(&mut rx).len(), 1);
+    }
+
+    #[test]
+    fn versions_are_checked_like_the_agents() {
+        for ok in ["1.2.3", "2.45.0.windows.1", "1_0+b-2", &"1".repeat(64)] {
+            assert!(valid_version(ok), "{ok}");
+        }
+        for bad in ["", "1.0 --force", "-1", "1 0", "1;2", &"1".repeat(65)] {
+            assert!(!valid_version(bad), "{bad}");
+        }
+    }
+
+    #[sqlx::test]
+    async fn a_pinned_install_is_sent_stored_and_audited_or_refused(pool: PgPool) {
+        let ep = endpoint(&pool).await;
+        let inventory = Inventory {
+            os: Some(valencermm_proto::common::v1::OsInfo {
+                family: "windows".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        sqlx::query(
+            "INSERT INTO inventories (endpoint_id, collected_at, received_at, inventory)
+             VALUES ($1, now(), now(), $2)",
+        )
+        .bind(ep)
+        .bind(inventory.encode_to_vec())
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE endpoints SET software_updates_state = $2 WHERE id = $1")
+            .bind(ep)
+            .bind(SoftwareUpdatesState::Known as i32)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let sessions = Sessions::default();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        sessions.register(ep, tx, PINNED_PROTOCOL_VERSION);
+        let new = |ids: &[&str], all, action, version: &str| NewSoftwareInstall {
+            endpoint_id: ep,
+            operator_username: "alice".into(),
+            ids: ids.iter().map(|i| i.to_string()).collect(),
+            all,
+            action,
+            version: Some(version.into()),
+        };
+        let install = SoftwareInstallAction::Install;
+        let invalid = [
+            new(&["a", "b"], false, install, "1.0"),
+            new(&["a"], true, install, "1.0"),
+            new(&["a"], false, SoftwareInstallAction::Uninstall, "1.0"),
+            new(&["a"], false, install, "1.0 --force"),
+            new(&["a"], false, install, "-1"),
+            new(&["a"], false, install, &"1".repeat(65)),
+        ];
+        for n in invalid {
+            assert!(matches!(
+                request(&pool, &sessions, n).await,
+                Err(RequestError::Invalid(_))
+            ));
+        }
+        // Duplicates collapse to one id.
+        let id = request(&pool, &sessions, new(&["a", "a"], false, install, "1.0"))
+            .await
+            .unwrap();
+        assert_eq!(
+            status(&pool, id).await,
+            SoftwareInstallStatus::Running as i16
+        );
+        match crate::sessions::drain(&mut rx).as_slice() {
+            [server_message::Message::SoftwareInstall(r)] => {
+                assert_eq!(
+                    (r.ids.as_slice(), r.version.as_deref()),
+                    (&["a".to_string()][..], Some("1.0"))
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        let stored: Option<String> =
+            sqlx::query_scalar("SELECT version FROM software_installs WHERE id = $1")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(stored.as_deref(), Some("1.0"));
+        let audited: Option<String> =
+            sqlx::query_scalar("SELECT detail->>'version' FROM audit_log WHERE action = $1")
+                .bind(audit::INSTALL_SOFTWARE)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(audited.as_deref(), Some("1.0"));
+
+        // An older Agent: nothing stored or sent.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        sessions.register(ep, tx, PINNED_PROTOCOL_VERSION - 1);
+        let before: i64 = sqlx::query_scalar("SELECT count(*) FROM software_installs")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let refused = request(&pool, &sessions, new(&["a"], false, install, "1.0")).await;
+        assert!(matches!(refused, Err(RequestError::AgentTooOld)));
+        let after: i64 = sqlx::query_scalar("SELECT count(*) FROM software_installs")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(before, after);
+        assert!(crate::sessions::drain(&mut rx).is_empty());
     }
 }

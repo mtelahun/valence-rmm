@@ -1153,6 +1153,11 @@ message InstallSoftwareRequest {
   // Unspecified is an install. An uninstall needs exact `ids` (not `all`) and an Agent that
   // speaks protocol version 6 or later; otherwise the record is refused as not available.
   valencermm.common.v1.SoftwareInstallAction action = 4;
+  // A pinned install: 1 to 64 characters of A-Z a-z 0-9 . - _ +, not starting with -. Needs exactly
+  // one id, not `all`, and an install; a request for an Endpoint whose Agent speaks protocol
+  // version below 8 is refused (FailedPrecondition), and an Environment install leaves that
+  // Endpoint out.
+  optional string version = 5;
 }
 
 message InstallSoftwareOnEnvironmentRequest {
@@ -1170,6 +1175,11 @@ message InstallSoftwareOnEnvironmentRequest {
   // that does not know `action` drops this field too, sees no ids and refuses, instead of
   // installing the ids on every Endpoint.
   repeated string uninstall_ids = 5;
+  // A pinned install: 1 to 64 characters of A-Z a-z 0-9 . - _ +, not starting with -. Needs exactly
+  // one id, not `all`, and an install; a request for an Endpoint whose Agent speaks protocol
+  // version below 8 is refused (FailedPrecondition), and an Environment install leaves that
+  // Endpoint out.
+  optional string version = 6;
 }
 
 message InstallSoftwareOnEnvironmentResponse {
@@ -1246,6 +1256,8 @@ message SoftwareInstallRecord {
   optional google.protobuf.Timestamp cancelled_at = 11;
   // Unspecified (records from before uninstall existed) is an install.
   valencermm.common.v1.SoftwareInstallAction action = 12;
+  // The pinned version; absent for an unpinned install.
+  optional string version = 13;
 }
 
 message CancelSoftwareInstallRequest {

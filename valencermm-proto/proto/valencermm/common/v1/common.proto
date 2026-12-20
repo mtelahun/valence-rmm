@@ -276,6 +276,8 @@ message SoftwareInstallRequest {
   repeated string ids = 2;
   // Unspecified is an install, so an Agent or record that never heard of it installs.
   SoftwareInstallAction action = 3;
+  // A pinned install: the one version of the one id to install. Absent for every other request.
+  optional string version = 4;
 }
 
 enum SoftwareInstallAction {
@@ -308,6 +310,17 @@ enum SoftwareInstallResultKind {
   // Set by the Server, never the Agent: a winget Hold kept the application out of the request.
   // Not a failure.
   SOFTWARE_INSTALL_RESULT_KIND_HELD = 11;
+  // Pinned installs only: the installed version is already the requested one. Nothing ran. Not a
+  // failure.
+  SOFTWARE_INSTALL_RESULT_KIND_ALREADY_INSTALLED = 12;
+  // Pinned installs only: the installed version is newer than the requested one. The Agent never
+  // downgrades; nothing ran. A refusal, not a failure.
+  SOFTWARE_INSTALL_RESULT_KIND_REFUSED_OLDER = 13;
+  // Pinned installs only: the requested or installed version is not purely numeric dot-separated,
+  // or the installed version could not be read. Nothing ran. A refusal, not a failure.
+  SOFTWARE_INSTALL_RESULT_KIND_VERSION_NOT_COMPARABLE = 14;
+  // Pinned installs only: winget has no such version of the application. A failure.
+  SOFTWARE_INSTALL_RESULT_KIND_VERSION_NOT_FOUND = 15;
 }
 
 message SoftwareInstallResult {

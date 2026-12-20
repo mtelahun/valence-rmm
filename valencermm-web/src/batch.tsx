@@ -362,6 +362,7 @@ export function InstallSoftwareOnEnvironment({ environment, failed }: { environm
   const [uninstall, setUninstall] = useState(false);
   const [upgradeAll, setUpgradeAll] = useState(false);
   const [text, setText] = useState("");
+  const [version, setVersion] = useState("");
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -397,6 +398,8 @@ export function InstallSoftwareOnEnvironment({ environment, failed }: { environm
   }, [environment.id]);
 
   const ids = text.split(/[\s,]+/).filter((i) => i);
+  const pinned = !uninstall && version.trim() !== "";
+  const pinError = pinned && (upgradeAll || new Set(ids).size > 1) ? "A version needs exactly one winget id, not Upgrade all." : "";
 
   const run = async () => {
     if (busy) return;
@@ -406,7 +409,7 @@ export function InstallSoftwareOnEnvironment({ environment, failed }: { environm
         await api.installSoftwareOnEnvironment(
           uninstall
             ? { environmentId: environment.id, action: SoftwareInstallAction.UNINSTALL, uninstallIds: ids }
-            : { environmentId: environment.id, ids: upgradeAll ? [] : ids, all: upgradeAll },
+            : { environmentId: environment.id, ids: upgradeAll ? [] : ids, all: upgradeAll, version: pinned ? version.trim() : undefined },
         ),
       );
     } catch (err) {
@@ -437,6 +440,7 @@ export function InstallSoftwareOnEnvironment({ environment, failed }: { environm
                 setResult(undefined);
                 setConfirming(false);
                 setText("");
+                setVersion("");
               }}
             >
               {uninstall ? "Uninstall another" : "Install another"}
@@ -453,7 +457,7 @@ export function InstallSoftwareOnEnvironment({ environment, failed }: { environm
           {confirming ? (
             <div class="stack">
               <p>
-                {uninstall ? `Uninstall ${ids.join(", ")}` : upgradeAll ? "Upgrade all listed Software updates" : `Install ${ids.join(", ")}`} on {environment.name} ({count === 1 ? "1 Endpoint" : `${count} Endpoints`})?
+                {uninstall ? `Uninstall ${ids.join(", ")}` : upgradeAll ? "Upgrade all listed Software updates" : `Install ${ids.join(", ")}${pinned ? ` version ${version.trim()}` : ""}`} on {environment.name} ({count === 1 ? "1 Endpoint" : `${count} Endpoints`})?
               </p>
               <p class="muted">Offline Endpoints, and Endpoints without winget, are skipped, never queued.</p>
               <div>
@@ -518,6 +522,18 @@ export function InstallSoftwareOnEnvironment({ environment, failed }: { environm
                 </label>
                 {!uninstall && (
                   <label>
+                    Version (optional){" "}
+                    <input
+                      value={version}
+                      placeholder="install exactly this version"
+                      onInput={(e) => {
+                        setVersion(e.currentTarget.value);
+                      }}
+                    />
+                  </label>
+                )}
+                {!uninstall && (
+                  <label>
                     <input
                       type="checkbox"
                       checked={upgradeAll}
@@ -528,10 +544,15 @@ export function InstallSoftwareOnEnvironment({ environment, failed }: { environm
                     Upgrade all
                   </label>
                 )}
-                <button type="submit" ref={submitRef} disabled={count === undefined || count === 0 || (!upgradeAll && ids.length === 0)}>
+                <button type="submit" ref={submitRef} disabled={count === undefined || count === 0 || (!upgradeAll && ids.length === 0) || !!pinError}>
                   {uninstall ? "Uninstall…" : "Install…"}
                 </button>
               </div>
+              {pinError && (
+                <p class="error" role="alert">
+                  {pinError}
+                </p>
+              )}
             </form>
           )}
         </>

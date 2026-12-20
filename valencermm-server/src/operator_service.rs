@@ -2356,10 +2356,14 @@ impl OperatorService for OperatorApi {
             },
             ids: req.ids,
             all: req.all,
+            version: req.version.filter(|v| !v.is_empty()),
         };
         let id = match software_installs::request(&self.pool, &self.sessions, new).await {
             Ok(id) => id,
             Err(software_installs::RequestError::NotFound) => return Err(no_endpoint()),
+            Err(e @ software_installs::RequestError::AgentTooOld) => {
+                return Err(Status::failed_precondition(e.to_string()))
+            }
             Err(e @ software_installs::RequestError::Invalid(_)) => {
                 return Err(Status::invalid_argument(e.to_string()))
             }
@@ -2440,7 +2444,14 @@ impl OperatorService for OperatorApi {
             SoftwareInstallAction::Install
         };
         let (installs, access_lost_endpoint_ids) = self
-            .install_on_each(&operator, endpoints, &ids, req.all, action)
+            .install_on_each(
+                &operator,
+                endpoints,
+                &ids,
+                req.all,
+                action,
+                req.version.filter(|v| !v.is_empty()),
+            )
             .await?;
         Ok(Response::new(InstallSoftwareOnEnvironmentResponse {
             installs,
@@ -2502,6 +2513,7 @@ impl OperatorService for OperatorApi {
                 &ids,
                 false,
                 SoftwareInstallAction::Install,
+                None,
             )
             .await?;
         // Out of reach, unknown or deleted meanwhile: the same answer, and only the id.
@@ -4560,6 +4572,7 @@ impl OperatorApi {
         ids: &[String],
         all: bool,
         action: SoftwareInstallAction,
+        version: Option<String>,
     ) -> Result<(Vec<SoftwareInstallRecord>, Vec<String>), Status> {
         let mut installs = Vec::new();
         let mut endpoints = endpoints.into_iter();
@@ -4574,12 +4587,17 @@ impl OperatorApi {
                 ids: ids.to_vec(),
                 all,
                 action,
+                version: version.clone(),
             };
             match software_installs::request(&self.pool, &self.sessions, new).await {
                 Ok(id) => {
                     installs.push(self.software_install_row(id).await?.into_requested_record())
                 }
-                Err(software_installs::RequestError::NotFound) => {}
+                // An Agent too old for a pinned install gets no record; the others still run.
+                Err(
+                    software_installs::RequestError::NotFound
+                    | software_installs::RequestError::AgentTooOld,
+                ) => {}
                 Err(e @ software_installs::RequestError::Invalid(_)) => {
                     return Err(Status::invalid_argument(e.to_string()))
                 }
@@ -6104,6 +6122,7 @@ mod tests {
                     ids: if all { vec![] } else { vec!["Git.Git".into()] },
                     all,
                     action: 0,
+                    version: None,
                 },
                 &token,
             )
@@ -6261,6 +6280,7 @@ mod tests {
                     ids: vec!["A.A".into()],
                     all: false,
                     action: 0,
+                    version: None,
                 },
                 token,
             ))
@@ -6460,6 +6480,7 @@ mod tests {
                 ids: ids.iter().map(|i| i.to_string()).collect(),
                 all: false,
                 action: SoftwareInstallAction::Uninstall as i32,
+                version: None,
             },
             token,
         )
@@ -6572,6 +6593,7 @@ mod tests {
             ids: vec!["A.A".into()],
             all: false,
             action: 0,
+            version: None,
         };
         let r = client
             .install_software(authed(install, &token))
@@ -6598,6 +6620,7 @@ mod tests {
             ids: vec!["A.A".into()],
             all: false,
             action: 0,
+            version: None,
         };
         let started = client
             .install_software(authed(install, &token))
@@ -6670,6 +6693,7 @@ mod tests {
             all,
             action: 0,
             uninstall_ids: Vec::new(),
+            version: None,
         }
     }
 
@@ -7542,6 +7566,7 @@ mod tests {
                     ids,
                     all,
                     action: 0,
+                    version: None,
                 },
                 &token,
             )
@@ -7672,6 +7697,7 @@ mod tests {
             ids: ids.iter().map(|i| i.to_string()).collect(),
             all,
             action,
+            version: None,
         };
         let r = client
             .install_software(authed(
@@ -7777,6 +7803,93 @@ mod tests {
     }
 
     #[sqlx::test]
+    async fn a_pinned_install_goes_only_to_agents_that_know_it_and_respects_holds(pool: PgPool) {
+        let (mut client, pool, sessions) = start_with_sessions(pool).await;
+        let token = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let eps = env_and_endpoints(&pool, &["a", "b"]).await;
+        let env = env_of(&pool, eps[0]).await;
+        for ep in &eps {
+            windows_with_software_updates(&pool, *ep, &["A.A"]).await;
+        }
+        let (mut rx0, _r0) = online(&sessions, eps[0]); // Protocol 2: too old.
+        let (tx1, mut rx1) = tokio::sync::mpsc::channel(8);
+        let _r1 = sessions.register(eps[1], tx1, 8);
+        let request = |ids: &[&str], version: &str| InstallSoftwareOnEnvironmentRequest {
+            environment_id: env.to_string(),
+            ids: ids.iter().map(|i| i.to_string()).collect(),
+            version: Some(version.into()),
+            ..Default::default()
+        };
+        let r = client
+            .install_software_on_environment(authed(request(&["A.A"], "1.0"), &token))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(r.installs.len(), 1);
+        assert_eq!(r.installs[0].endpoint_id, eps[1].to_string());
+        assert_eq!(r.installs[0].version.as_deref(), Some("1.0"));
+        assert!(rx0.try_recv().is_err());
+        match rx1.try_recv().unwrap().unwrap().message {
+            Some(server_message::Message::SoftwareInstall(m)) => {
+                assert_eq!(
+                    (m.ids, m.version),
+                    (vec!["A.A".to_string()], Some("1.0".into()))
+                )
+            }
+            other => panic!("{other:?}"),
+        }
+        let old = client
+            .install_software(authed(
+                InstallSoftwareRequest {
+                    endpoint_id: eps[0].to_string(),
+                    ids: vec!["A.A".into()],
+                    version: Some("1.0".into()),
+                    ..Default::default()
+                },
+                &token,
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(old.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(old.message(), "Agent too old for pinned installs");
+        assert_eq!(software_install_count(&pool).await, 1);
+        // Two ids with a version is refused for the whole request.
+        let e = client
+            .install_software_on_environment(authed(request(&["A.A", "B.B"], "1.0"), &token))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), tonic::Code::InvalidArgument);
+        // A held id is not sent.
+        sqlx::query("UPDATE software_installs SET status = $1, finished_at = now()")
+            .bind(SoftwareInstallStatus::Finished as i16)
+            .execute(&pool)
+            .await
+            .unwrap();
+        add_hold(
+            &mut client,
+            &token,
+            Some(env),
+            None,
+            HoldOs::Winget,
+            "A.A",
+            "n",
+            None,
+        )
+        .await
+        .unwrap();
+        let held = client
+            .install_software_on_environment(authed(request(&["A.A"], "1.0"), &token))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            held.installs[0].status,
+            SoftwareInstallStatus::Finished as i32
+        );
+        assert!(rx1.try_recv().is_err());
+    }
+
+    #[sqlx::test]
     async fn software_install_outcome_is_stored_once_and_listed(pool: PgPool) {
         use valencermm_proto::common::v1::{
             SoftwareInstallOutcome, SoftwareInstallResult, SoftwareInstallResultKind,
@@ -7812,6 +7925,7 @@ mod tests {
                         ids: vec!["A.A".into()],
                         all: false,
                         action: 0,
+                        version: None,
                     },
                     &token,
                 ))
@@ -9478,6 +9592,7 @@ mod tests {
                                 ids: vec!["Git.Git".into()],
                                 all: false,
                                 action: 0,
+                                version: None,
                             },
                             token,
                         ))

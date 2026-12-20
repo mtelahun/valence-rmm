@@ -329,6 +329,7 @@ async fn software_step(
         ids: Vec::new(),
         all: true,
         action: SoftwareInstallAction::Install,
+        version: None,
     };
     let install = match software_installs::request(pool, sessions, new).await {
         Ok(install) => install,

@@ -37,6 +37,8 @@ const POLL: Duration = Duration::from_secs(5);
 const REBOOT_REQUIRED: i32 = 0x8A15_0109_u32 as i32;
 const UPDATE_NOT_APPLICABLE: i32 = 0x8A15_002B_u32 as i32;
 const NO_APPLICATIONS_FOUND: i32 = 0x8A15_0014_u32 as i32;
+/// `--version` named a version winget has no manifest for.
+const NO_VERSION_FOUND: i32 = 0x8A15_0017_u32 as i32;
 
 /// Whether `id` is a winget id that is safe to put on a command line (never led by `-`, which
 /// winget could read as an option). The Server checks the same.
@@ -46,6 +48,82 @@ pub fn valid_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
+}
+
+/// Whether `version` is safe to put on a command line (never led by `-`). The Server checks the
+/// same.
+pub fn valid_version(version: &str) -> bool {
+    !version.starts_with('-')
+        && (1..=64).contains(&version.len())
+        && version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
+}
+
+/// The numeric dot parts of a version, None unless every part is only digits (and fits).
+fn numeric_parts(version: &str) -> Option<Vec<u64>> {
+    version
+        .split('.')
+        .map(|p| {
+            (!p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| p.parse().ok())
+                .flatten()
+        })
+        .collect()
+}
+
+/// How two versions compare by their numeric dot parts, a missing trailing part counting as 0
+/// (1.2 equals 1.2.0). None when either is not purely numeric.
+pub fn compare_versions(a: &str, b: &str) -> Option<std::cmp::Ordering> {
+    let (mut a, mut b) = (numeric_parts(a)?, numeric_parts(b)?);
+    let len = a.len().max(b.len());
+    a.resize(len, 0);
+    b.resize(len, 0);
+    Some(a.cmp(&b))
+}
+
+/// The version `winget list --id <id> --exact` shows: the word after the id in its row. None when
+/// there is no such row or no word after it.
+pub fn parse_installed_version(out: &str, id: &str) -> Option<String> {
+    out.lines().find_map(|line| {
+        let mut words = line.split_whitespace();
+        words.find(|w| w.eq_ignore_ascii_case(id))?;
+        words.next().map(str::to_string)
+    })
+}
+
+/// What a pinned install does, given the `winget list` output.
+#[derive(Debug, PartialEq)]
+pub enum Pinned {
+    /// Run winget with `--version`; `installed_before` picks upgrade over install.
+    Run { installed_before: bool },
+    /// Nothing runs: this is the result.
+    Skip(Kind),
+}
+
+/// Decides a pinned install from the `winget list` output (None when the check failed): never
+/// downgrades, never guesses.
+pub fn decide_pinned(out: Option<&str>, id: &str, version: &str) -> Pinned {
+    let not_comparable = Pinned::Skip(Kind::VersionNotComparable);
+    let Some(out) = out else {
+        return not_comparable;
+    };
+    match parse_listed(out, id) {
+        Some(false) => Pinned::Run {
+            installed_before: false,
+        },
+        Some(true) => match parse_installed_version(out, id)
+            .and_then(|installed| compare_versions(version, &installed))
+        {
+            Some(std::cmp::Ordering::Less) => Pinned::Skip(Kind::RefusedOlder),
+            Some(std::cmp::Ordering::Equal) => Pinned::Skip(Kind::AlreadyInstalled),
+            Some(std::cmp::Ordering::Greater) => Pinned::Run {
+                installed_before: true,
+            },
+            None => not_comparable,
+        },
+        None => not_comparable,
+    }
 }
 
 /// The result, HRESULT and reboot flag of winget's exit code, given whether the application was
@@ -62,6 +140,14 @@ pub fn map_exit(code: i32, installed_before: bool) -> (Kind, Option<i32>, bool) 
         UPDATE_NOT_APPLICABLE => (Kind::AlreadyUpToDate, None, false),
         NO_APPLICATIONS_FOUND => (Kind::NotFound, None, false),
         other => (Kind::Failed, Some(other), false),
+    }
+}
+
+/// `map_exit` for a run with `--version`: winget having no such version is its own result.
+pub fn map_pinned_exit(code: i32, installed_before: bool) -> (Kind, Option<i32>, bool) {
+    match code {
+        NO_VERSION_FOUND => (Kind::VersionNotFound, None, false),
+        other => map_exit(other, installed_before),
     }
 }
 
@@ -110,6 +196,9 @@ struct Request {
     /// Absent in a file written before uninstall existed: an install.
     #[serde(default)]
     uninstall: bool,
+    /// Absent in a file written before pinned installs existed: unpinned.
+    #[serde(default)]
+    version: Option<String>,
 }
 
 /// One line of `results.jsonl`.
@@ -286,7 +375,25 @@ async fn uninstall_one(
 }
 
 /// What a `winget` call for one application came to.
-async fn install_one(winget_exe: &Path, logs: &Path, n: usize, id: &str) -> SoftwareInstallResult {
+async fn install_one(
+    winget_exe: &Path,
+    logs: &Path,
+    n: usize,
+    id: &str,
+    version: Option<&str>,
+) -> SoftwareInstallResult {
+    let list_out = || async {
+        let deadline = Instant::now() + LIST_TIMEOUT;
+        let args = [
+            "list",
+            "--id",
+            id,
+            "--exact",
+            "--accept-source-agreements",
+            "--disable-interactivity",
+        ];
+        winget::run(winget_exe, &args, deadline).await.map(|r| r.1)
+    };
     let list = || async {
         let deadline = Instant::now() + LIST_TIMEOUT;
         let args = [
@@ -300,8 +407,15 @@ async fn install_one(winget_exe: &Path, logs: &Path, n: usize, id: &str) -> Soft
         let (_, out) = winget::run(winget_exe, &args, deadline).await?;
         parse_listed(&out, id)
     };
-    // A failed check counts as not installed: `install` then says what is wrong.
-    let installed_before = list().await == Some(true);
+    let installed_before = match version {
+        // A pinned install never guesses: a failed check is not "not installed".
+        Some(v) => match decide_pinned(list_out().await.as_deref(), id, v) {
+            Pinned::Run { installed_before } => installed_before,
+            Pinned::Skip(kind) => return unrun(id, kind),
+        },
+        // A failed check counts as not installed: `install` then says what is wrong.
+        None => list().await == Some(true),
+    };
     let log = logs.join(format!("{n}-{id}.log"));
     let log = log.to_string_lossy();
     let verb = if installed_before {
@@ -309,7 +423,7 @@ async fn install_one(winget_exe: &Path, logs: &Path, n: usize, id: &str) -> Soft
     } else {
         "install"
     };
-    let args = [
+    let mut args = vec![
         verb,
         "--id",
         id,
@@ -323,9 +437,16 @@ async fn install_one(winget_exe: &Path, logs: &Path, n: usize, id: &str) -> Soft
         "--log",
         &log,
     ];
+    if let Some(v) = version {
+        args.extend(["--version", v]);
+    }
     let deadline = Instant::now() + PER_APP;
     let (kind, hresult, reboot_required) = match winget::run(winget_exe, &args, deadline).await {
-        Some((code, _)) => match map_exit(code, installed_before) {
+        Some((code, _)) => match if version.is_some() {
+            map_pinned_exit(code, installed_before)
+        } else {
+            map_exit(code, installed_before)
+        } {
             (Kind::Failed, hresult, _) => (
                 after_failure(
                     installed_before,
@@ -358,13 +479,14 @@ pub async fn run_task(dir: &Path, id: &str) -> anyhow::Result<()> {
     std::fs::create_dir_all(&logs)?;
     let winget_exe = winget::locate();
     let uninstall = request.uninstall;
+    let version = request.version.as_deref();
     run_ids(&task_dir, &request, |n, winget_id| {
         let (exe, logs) = (&winget_exe, &logs);
         async move {
             // The Server checks this too; ids end up on a command line.
             match (exe, valid_id(&winget_id)) {
                 (Some(exe), true) if uninstall => uninstall_one(exe, logs, n, &winget_id).await,
-                (Some(exe), true) => install_one(exe, logs, n, &winget_id).await,
+                (Some(exe), true) => install_one(exe, logs, n, &winget_id, version).await,
                 _ => unrun(&winget_id, Kind::Failed),
             }
         }
@@ -504,8 +626,14 @@ impl SoftwareInstaller {
             id: req.id.clone(),
             uninstall: req.action() == SoftwareInstallAction::Uninstall,
             ids: req.ids,
+            version: req.version.filter(|v| !v.is_empty()),
         };
-        let valid = !request.ids.is_empty() && request.ids.iter().all(|i| valid_id(i));
+        let valid = !request.ids.is_empty()
+            && request.ids.iter().all(|i| valid_id(i))
+            && request
+                .version
+                .as_deref()
+                .is_none_or(|v| request.ids.len() == 1 && !request.uninstall && valid_version(v));
         let written = std::fs::create_dir_all(&dir)
             .and_then(|()| std::fs::write(dir.join("request.json"), serde_json::to_vec(&request)?));
         let cancelled = self.accepted.lock().unwrap().remove(&req.id) == Some(true);
@@ -783,6 +911,7 @@ mod tests {
             id: ID.into(),
             ids: vec!["A.A".into(), "B.B".into(), "C.C".into()],
             uninstall: false,
+            version: None,
         };
         let outcome = settled(&request, dir.path());
         let got: Vec<_> = outcome
@@ -805,6 +934,7 @@ mod tests {
             id: ID.into(),
             ids: vec!["A.A".into(), "B.B".into(), "C.C".into()],
             uninstall: false,
+            version: None,
         }
     }
 
@@ -930,6 +1060,7 @@ mod tests {
             id: ID.into(),
             ids: vec!["A.A".into()],
             uninstall: true,
+            version: None,
         };
         std::fs::write(
             dir.path().join("request.json"),
@@ -953,6 +1084,7 @@ mod tests {
             id: ID.into(),
             ids: vec!["A.A".into(), "B.B".into()],
             action: SoftwareInstallAction::Uninstall as i32,
+            version: None,
         };
         installer.clone().request(req, tx).await;
         assert!(read_request(&installer.task_dir(ID)).unwrap().uninstall);
@@ -963,6 +1095,7 @@ mod tests {
             id: ID.into(),
             ids: vec!["A.A".into(), "B.B".into(), "C.C".into()],
             uninstall: true,
+            version: None,
         };
         run_ids(&task, &request, |n, id| {
             let task = task.clone();
@@ -1000,6 +1133,7 @@ mod tests {
             id: ID.into(),
             ids: ids.iter().map(|&i| i.into()).collect(),
             action: 0,
+            version: None,
         }
     }
 
@@ -1045,6 +1179,36 @@ mod tests {
         installer.cancel(ID);
         assert!(cancel_marker(&task).exists());
         assert!(installer.accepted.lock().unwrap()[ID]);
+    }
+
+    #[tokio::test]
+    async fn a_bad_version_or_a_pinned_request_with_two_ids_runs_nothing() {
+        for (ids, version) in [
+            (vec!["A.A"], "1.0 --force"),
+            (vec!["A.A"], "-1"),
+            (vec!["A.A"], "1. 2"),
+            (vec!["A.A"], ""),
+            (vec!["A.A", "B.B"], "1.0"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let installer = SoftwareInstaller::new(dir.path());
+            let (tx, _rx) = mpsc::channel(4);
+            installer.accept(ID);
+            let req = SoftwareInstallRequest {
+                version: Some(version.into()),
+                ..install_request(&ids)
+            };
+            installer.clone().request(req, tx).await;
+            let unsent = installer.unsent();
+            assert_eq!(unsent.len(), 1, "{ids:?} {version}");
+            assert!(
+                unsent[0]
+                    .results
+                    .iter()
+                    .all(|r| r.kind == Kind::Failed as i32),
+                "{ids:?} {version}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1110,6 +1274,7 @@ mod tests {
             id: ID.into(),
             ids: vec!["Git.Git".into(), "a;b".into()],
             action: 0,
+            version: None,
         };
         installer.clone().request(req, tx).await;
         let unsent = installer.unsent();
@@ -1122,5 +1287,105 @@ mod tests {
         installer.acknowledge(ID).await;
         assert!(installer.unsent().is_empty());
         assert!(!dir.path().join(format!("{DIR_PREFIX}{ID}")).exists());
+    }
+
+    const LISTED: &str = "Name  Id       Version  Source\n----------------------------\n\
+                          Git   Git.Git  2.45.0   winget\n";
+
+    #[test]
+    fn a_missing_version_maps_only_for_a_pinned_run() {
+        let missing = 0x8A15_0017_u32 as i32;
+        assert_eq!(
+            map_pinned_exit(missing, false),
+            (Kind::VersionNotFound, None, false)
+        );
+        assert_eq!(map_pinned_exit(0, true), (Kind::Upgraded, None, false));
+        assert_eq!(
+            map_exit(missing, false),
+            (Kind::Failed, Some(missing), false)
+        );
+    }
+
+    #[test]
+    fn versions_compare_by_numeric_parts_with_missing_parts_as_zero() {
+        use std::cmp::Ordering::*;
+        assert_eq!(compare_versions("1.2", "1.2.0"), Some(Equal));
+        assert_eq!(compare_versions("1.10", "1.9"), Some(Greater));
+        assert_eq!(compare_versions("2.44.0", "2.45.0"), Some(Less));
+        assert_eq!(compare_versions("1.2.3.4", "1.2.3"), Some(Greater));
+        for bad in ["", "1..2", "1.2-beta", "v1", "1.2.windows.1", ".1"] {
+            assert_eq!(compare_versions(bad, "1.0"), None, "{bad}");
+            assert_eq!(compare_versions("1.0", bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_installed_version_is_the_word_after_the_id() {
+        assert_eq!(
+            parse_installed_version(LISTED, "Git.Git").as_deref(),
+            Some("2.45.0")
+        );
+        assert_eq!(parse_installed_version(LISTED, "Git.Gi"), None);
+        assert_eq!(parse_installed_version("Git.Git\n", "Git.Git"), None);
+        assert_eq!(parse_installed_version("", "Git.Git"), None);
+    }
+
+    #[test]
+    fn a_pinned_install_never_downgrades_or_guesses() {
+        let nc = Pinned::Skip(Kind::VersionNotComparable);
+        let run = |installed_before| Pinned::Run { installed_before };
+        let none = "No installed package found matching input criteria.\r\n";
+        assert_eq!(decide_pinned(Some(none), "Git.Git", "2.0"), run(false));
+        assert_eq!(
+            decide_pinned(Some(LISTED), "Git.Git", "2.44"),
+            Pinned::Skip(Kind::RefusedOlder)
+        );
+        assert_eq!(
+            decide_pinned(Some(LISTED), "Git.Git", "2.45"),
+            Pinned::Skip(Kind::AlreadyInstalled)
+        );
+        assert_eq!(
+            decide_pinned(Some(LISTED), "Git.Git", "2.45.0"),
+            Pinned::Skip(Kind::AlreadyInstalled)
+        );
+        assert_eq!(decide_pinned(Some(LISTED), "Git.Git", "2.46"), run(true));
+        assert_eq!(decide_pinned(Some(LISTED), "Git.Git", "2.46-rc"), nc);
+        let odd = LISTED.replace("2.45.0", "2.45.0.windows.1");
+        assert_eq!(decide_pinned(Some(&odd), "Git.Git", "2.46"), nc);
+        assert_eq!(decide_pinned(Some("garbage"), "Git.Git", "2.46"), nc);
+        assert_eq!(decide_pinned(Some(""), "Git.Git", "2.46"), nc);
+        assert_eq!(decide_pinned(None, "Git.Git", "2.46"), nc);
+    }
+
+    #[test]
+    fn versions_are_checked_like_the_servers() {
+        for ok in ["1.2.3", "2.45.0.windows.1", "1_0+b-2", &"1".repeat(64)] {
+            assert!(valid_version(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "1.0 --force",
+            "-1",
+            "1 0",
+            "1;2",
+            "1\n2",
+            &"1".repeat(65),
+        ] {
+            assert!(!valid_version(bad), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pinned_request_keeps_its_version_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let installer = SoftwareInstaller::new(dir.path());
+        let (tx, _rx) = mpsc::channel(4);
+        let req = SoftwareInstallRequest {
+            version: Some("2.45.0".into()),
+            ..install_request(&["Git.Git"])
+        };
+        installer.clone().request(req, tx).await;
+        let read = read_request(&installer.task_dir(ID)).unwrap();
+        assert_eq!(read.version.as_deref(), Some("2.45.0"));
     }
 }
