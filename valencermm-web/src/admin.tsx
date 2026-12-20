@@ -155,6 +155,7 @@ export function Environments({ isAdmin, selected, tab: wanted, onSessionEnded }:
           <OwnerForm key={current.id} environment={current} saved={load} failed={failed} />
           <RunOnEnvironment key={current.id} environment={current} failed={failed} />
           <InstallSoftwareOnEnvironment key={current.id} environment={current} failed={failed} />
+          <RequiredApplicationsMissing key={current.id} environment={current} failed={failed} />
           {isAdmin && (
             <DeleteEnvironment
               key={current.id}
@@ -295,6 +296,20 @@ const EMPTY_POLICY: PolicyForm = {
   softwareUpdates: false,
   softwareBehindDays: "",
 };
+
+function RequiredApplicationsMissing({ environment, failed }: { environment: Environment; failed: (e: unknown) => void }) {
+  const [missing, setMissing] = useState<number | undefined>();
+  useEffect(() => {
+    api
+      .getEnvironmentRequiredApplicationsStatus({ environmentId: environment.id })
+      .then((r) => { setMissing(r.endpointsMissing); })
+      .catch((err: unknown) => {
+        if (needsLogin(err)) failed(err);
+      });
+  }, [environment.id]);
+  if (missing === undefined) return null;
+  return <p>{missing} {missing === 1 ? "Endpoint" : "Endpoints"} missing a Required application</p>;
+}
 
 function RequiredApplicationsSettings({ environment, failed }: { environment: Environment; failed: (e: unknown) => void }) {
   const [text, setText] = useState(environment.requiredWingetApplications.join(" "));

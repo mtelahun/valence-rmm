@@ -325,6 +325,55 @@ impl OperatorService for OperatorApi {
         ))
     }
 
+    async fn get_environment_required_applications_status(
+        &self,
+        req: Request<GetEnvironmentRequiredApplicationsStatusRequest>,
+    ) -> Result<Response<EnvironmentRequiredApplicationsStatus>, Status> {
+        let operator = authenticate(&self.pool, &req).await?;
+        let id = parse_id(&req.into_inner().environment_id, "environment_id")?;
+        self.require_environment(&operator, id).await?;
+        let list: Option<Vec<String>> = sqlx::query_scalar(
+            "SELECT coalesce((SELECT r.ids FROM environment_required_applications r
+                              WHERE r.environment_id = e.id AND r.package_manager = 'winget'), '{}')
+             FROM environments e WHERE e.id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(internal)?;
+        let list = list.ok_or_else(|| Status::not_found("no such Environment"))?;
+        if list.is_empty() {
+            return Ok(Response::new(EnvironmentRequiredApplicationsStatus {
+                endpoints_missing: None,
+            }));
+        }
+        let rows: Vec<EndpointRow> =
+            sqlx::query_as(&format!("{ENDPOINT_SELECT} WHERE e.environment_id = $1"))
+                .bind(id)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(internal)?;
+        let ids: Vec<Uuid> = rows
+            .into_iter()
+            .map(|r| self.endpoint(r))
+            .filter(tracked)
+            .filter_map(|e| e.id.parse().ok())
+            .collect();
+        let computed = compliance::load(&self.pool, &ids, Utc::now())
+            .await
+            .map_err(internal)?;
+        let missing = computed
+            .values()
+            .filter(|c| {
+                c.reasons
+                    .contains(&(BehindReason::RequiredApplicationMissing as i32))
+            })
+            .count();
+        Ok(Response::new(EnvironmentRequiredApplicationsStatus {
+            endpoints_missing: Some(missing as u32),
+        }))
+    }
+
     async fn get_update_policy_status(
         &self,
         req: Request<GetUpdatePolicyRequest>,
@@ -15042,6 +15091,117 @@ mod tests {
                 .len(),
             3
         );
+    }
+
+    #[sqlx::test]
+    async fn environment_required_applications_status_counts_endpoints_missing(pool: PgPool) {
+        let (mut client, pool) = start(pool).await;
+        let admin = login(&mut client, "admin", PASSWORD).await.unwrap();
+        add_user(&mut client, &admin, "carol").await;
+        let carol = login(&mut client, "carol", PASSWORD).await.unwrap();
+        let eps = env_and_endpoints(&pool, &["a", "b", "c", "d", "e"]).await;
+        let env: Uuid = sqlx::query_scalar("SELECT environment_id FROM endpoints WHERE id = $1")
+            .bind(eps[0])
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let mut other = client.clone();
+        let status = |token: &str, id: String| {
+            let mut client = client.clone();
+            let req = authed(
+                GetEnvironmentRequiredApplicationsStatusRequest { environment_id: id },
+                token,
+            );
+            async move {
+                client
+                    .get_environment_required_applications_status(req)
+                    .await
+            }
+        };
+
+        // No list: unset.
+        let r = status(&admin, env.to_string()).await.unwrap().into_inner();
+        assert_eq!(r.endpoints_missing, None);
+
+        // A list nobody is missing: zero.
+        sqlx::query("INSERT INTO environment_required_applications (environment_id, package_manager, ids) VALUES ($1, 'winget', '{A.A,B.B}')")
+            .bind(env)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let r = status(&admin, env.to_string()).await.unwrap().into_inner();
+        assert_eq!(r.endpoints_missing, Some(0));
+
+        // a: missing both (counts once). b: excluded. c: held. d: missing one. e: present.
+        sqlx::query("UPDATE endpoints SET software_updates_state = 2 WHERE environment_id = $1")
+            .bind(env)
+            .execute(&pool)
+            .await
+            .unwrap();
+        for (ep, id, state) in [
+            (0, "A.A", 2),
+            (0, "B.B", 2),
+            (1, "A.A", 2),
+            (2, "B.B", 2),
+            (3, "B.B", 2),
+            (4, "A.A", 1),
+        ] {
+            sqlx::query("INSERT INTO endpoint_required_applications (endpoint_id, winget_id, state) VALUES ($1, $2, $3)")
+                .bind(eps[ep])
+                .bind(id)
+                .bind(state)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        sqlx::query("INSERT INTO endpoint_required_application_exclusions (endpoint_id, package_manager, ids) VALUES ($1, 'winget', '{A.A}')")
+            .bind(eps[1])
+            .execute(&pool)
+            .await
+            .unwrap();
+        // Holds are Environment-wide, so hold B.B only on c by making d report A.A instead.
+        sqlx::query(
+            "UPDATE endpoint_required_applications SET winget_id = 'A.A' WHERE endpoint_id = $1",
+        )
+        .bind(eps[3])
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO holds (id, environment_id, os, match_pattern, note, created_by) VALUES (gen_random_uuid(), $1, 4, 'B.B', '', 'admin')")
+            .bind(env)
+            .execute(&pool)
+            .await
+            .unwrap();
+        // a is still missing A.A, d is missing A.A; b excluded A.A; c's B.B is held.
+        let r = status(&admin, env.to_string()).await.unwrap().into_inner();
+        assert_eq!(r.endpoints_missing, Some(2));
+        let behind = |e: Endpoint| {
+            e.compliance
+                .unwrap()
+                .reasons
+                .contains(&(BehindReason::RequiredApplicationMissing as i32))
+        };
+        for (i, expected) in [true, false, false, true, false].into_iter().enumerate() {
+            let e = other
+                .get_endpoint(authed(
+                    GetEndpointRequest {
+                        id: eps[i].to_string(),
+                    },
+                    &admin,
+                ))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(behind(e), expected, "endpoint {i}");
+        }
+
+        // Not a member; unknown Environment.
+        let e = status(&carol, env.to_string()).await.unwrap_err();
+        assert_eq!(e.code(), tonic::Code::PermissionDenied);
+        let e = status(&admin, Uuid::now_v7().to_string())
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), tonic::Code::NotFound);
     }
 
     #[sqlx::test]
