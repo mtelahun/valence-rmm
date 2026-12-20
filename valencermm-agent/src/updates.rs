@@ -23,12 +23,20 @@ pub async fn check() -> (UpdateStatus, PendingUpdates) {
 /// Refreshes package metadata for a Check now. A failed or timed-out refresh is not fatal:
 /// the re-check that follows decides the outcome. macOS has no refresh step, and the Windows
 /// search always asks the update service (online).
-pub async fn refresh() {
+pub async fn refresh() -> bool {
     #[cfg(target_os = "linux")]
-    // apt-get missing (None) means a dnf system; a failing apt-get must not fall through.
-    if output("apt-get", &["update"]).await.is_none() {
-        output("dnf", &["makecache"]).await;
+    {
+        // apt-get missing (None) means a dnf system; a failing apt-get must not fall through.
+        let apt = output("apt-get", &["update"]).await;
+        let done = if apt.is_none() {
+            output("dnf", &["makecache"]).await
+        } else {
+            apt
+        };
+        matches!(done, Some((0, _)))
     }
+    #[cfg(not(target_os = "linux"))]
+    false
 }
 
 fn known(updates: Vec<PendingUpdate>, refreshed: Option<std::time::SystemTime>) -> PendingUpdates {

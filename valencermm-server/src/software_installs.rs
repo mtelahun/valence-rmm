@@ -1,4 +1,5 @@
-//! Software installs: winget applications installed or upgraded on one Windows Endpoint. Sent
+//! Software installs: winget applications installed or upgraded on one Windows Endpoint, or
+//! packages installed with apt or dnf on one Linux Endpoint. Sent
 //! over a live Session, run by the Agent apart from itself, outcome stored once and
 //! acknowledged on every receipt.
 
@@ -27,12 +28,17 @@ use crate::update_installs::busy_with_update_install;
 pub const CANCEL_PROTOCOL_VERSION: u32 = 5;
 /// The first Agent protocol version that knows uninstall; an older one would install the ids.
 pub const UNINSTALL_PROTOCOL_VERSION: u32 = 6;
+/// The first Agent protocol version that installs packages on Linux; an older one would record
+/// them as failed.
+pub const LINUX_INSTALL_PROTOCOL_VERSION: u32 = 9;
 /// The first Agent protocol version that knows pinned installs; an older one would ignore the
 /// version and install whatever winget picks.
 pub const PINNED_PROTOCOL_VERSION: u32 = 8;
 const MAX_IDS: usize = 50;
 const MAX_VERSION_LEN: usize = 64;
 const MAX_ID_LEN: usize = 128;
+/// Most characters of a Linux install's error lines kept per result.
+const MAX_TAIL: usize = 4000;
 /// Most REMOVED ids kept per install for the application removed Alerts.
 const MAX_REMOVED_IDS: usize = 50;
 /// `SoftwareInstallResultKind`: Installed, Upgraded, Already up to date.
@@ -66,6 +72,9 @@ pub struct NewSoftwareInstall {
     pub ids: Vec<String>,
     pub all: bool,
     pub action: SoftwareInstallAction,
+    /// Whether a Linux Endpoint may take this install (a single Endpoint's install by name); else
+    /// it is not available there, as for any other non-Windows Endpoint.
+    pub allow_linux: bool,
     /// A pinned install: never empty when set.
     pub version: Option<String>,
 }
@@ -80,6 +89,22 @@ pub fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
 }
 
+/// Whether `name` is a Linux package name that is safe to put on a command line: lowercase
+/// letters, digits and `. + - _`, never led or ended by `-`.
+pub fn valid_package_name(name: &str) -> bool {
+    !name.starts_with('-')
+        && !name.ends_with('-')
+        && (1..=MAX_ID_LEN).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'+' | b'-' | b'_'))
+}
+
+/// An Agent's error lines as stored: no NUL (Postgres refuses it) and at most `MAX_TAIL` characters.
+fn clean_tail(tail: &str) -> String {
+    tail.chars().filter(|c| *c != '\0').take(MAX_TAIL).collect()
+}
+
 /// Whether `version` is safe to put on a command line (never led by `-`, which winget could read
 /// as an option).
 pub fn valid_version(version: &str) -> bool {
@@ -92,15 +117,34 @@ pub fn valid_version(version: &str) -> bool {
 
 /// The ids without duplicates, in order, or why they are not acceptable.
 pub(crate) fn checked_ids(ids: Vec<String>) -> Result<Vec<String>, RequestError> {
+    checked(
+        ids,
+        valid_id,
+        "an id must be 1 to 128 characters of letters, digits, . _ + -",
+    )
+}
+
+/// The package names without duplicates, in order, or why they are not acceptable.
+fn checked_names(names: Vec<String>) -> Result<Vec<String>, RequestError> {
+    checked(
+        names,
+        valid_package_name,
+        "a package name must be 1 to 128 characters of lowercase letters, digits, . + - _, not led or ended by -",
+    )
+}
+
+fn checked(
+    ids: Vec<String>,
+    valid: fn(&str) -> bool,
+    invalid: &'static str,
+) -> Result<Vec<String>, RequestError> {
     let mut seen = std::collections::HashSet::new();
     let ids: Vec<String> = ids.into_iter().filter(|i| seen.insert(i.clone())).collect();
     if ids.is_empty() {
         return Err(RequestError::Invalid("give at least one id, or all"));
     }
-    if ids.iter().any(|i| !valid_id(i)) {
-        return Err(RequestError::Invalid(
-            "an id must be 1 to 128 characters of letters, digits, . _ + -",
-        ));
+    if ids.iter().any(|i| !valid(i)) {
+        return Err(RequestError::Invalid(invalid));
     }
     if ids.len() > MAX_IDS {
         return Err(RequestError::Invalid("at most 50 ids per request"));
@@ -124,24 +168,6 @@ pub async fn request(
             "an uninstall needs exact ids, not all",
         ));
     }
-    // Explicit ids are not even checked when `all` is set.
-    let explicit = if new.all {
-        Vec::new()
-    } else {
-        checked_ids(new.ids.clone())?
-    };
-    if let Some(version) = &new.version {
-        if uninstall || new.all || explicit.len() != 1 {
-            return Err(RequestError::Invalid(
-                "a pinned install needs exactly one id, not all, and an install",
-            ));
-        }
-        if !valid_version(version) {
-            return Err(RequestError::Invalid(
-                "a version must be 1 to 64 characters of letters, digits, . _ + -, not starting with -",
-            ));
-        }
-    }
     let (environment_id, hostname, state, inventory): (Uuid, String, Option<i32>, Option<Vec<u8>>) =
         sqlx::query_as(
             "SELECT e.environment_id, e.hostname, e.software_updates_state,
@@ -153,10 +179,35 @@ pub async fn request(
         .fetch_optional(pool)
         .await?
         .ok_or(RequestError::NotFound)?;
-    let windows = inventory
+    let family = inventory
         .and_then(|b| Inventory::decode(b.as_slice()).ok())
         .and_then(|i| i.os)
-        .is_some_and(|os| os.family == "windows");
+        .map(|os| os.family);
+    let windows = family.as_deref() == Some("windows");
+    let linux = new.allow_linux && family.as_deref() == Some("linux");
+    // Explicit ids are not even checked when `all` is set.
+    let explicit = if linux && !uninstall {
+        if new.all {
+            return Err(RequestError::Invalid("upgrades are Updates; see Patching"));
+        }
+        checked_names(new.ids.clone())?
+    } else if new.all {
+        Vec::new()
+    } else {
+        checked_ids(new.ids.clone())?
+    };
+    if let Some(version) = &new.version {
+        if linux || uninstall || new.all || explicit.len() != 1 {
+            return Err(RequestError::Invalid(
+                "a pinned install needs exactly one id, not all, and an install on Windows",
+            ));
+        }
+        if !valid_version(version) {
+            return Err(RequestError::Invalid(
+                "a version must be 1 to 64 characters of letters, digits, . _ + -, not starting with -",
+            ));
+        }
+    }
     let id = Uuid::now_v7();
     let (n, h, e) = (&new, &hostname, &explicit);
     let refuse = |status| async move {
@@ -172,7 +223,12 @@ pub async fn request(
         return Err(RequestError::AgentTooOld);
     }
     let old_agent = uninstall && protocol.is_none_or(|v| v < UNINSTALL_PROTOCOL_VERSION);
-    if !windows || state != Some(SoftwareUpdatesState::Known as i32) || old_agent {
+    let available = if linux {
+        !uninstall && protocol.is_some_and(|v| v >= LINUX_INSTALL_PROTOCOL_VERSION)
+    } else {
+        windows && state == Some(SoftwareUpdatesState::Known as i32) && !old_agent
+    };
+    if !available {
         return refuse(SoftwareInstallStatus::NotAvailable).await;
     }
     if busy_with_update_install(pool, new.endpoint_id).await? {
@@ -545,7 +601,7 @@ pub async fn record_outcome(
         .iter()
         .map(|r| {
             json!({"winget_id": r.winget_id, "kind": r.kind, "hresult": r.hresult,
-                   "reboot_required": r.reboot_required})
+                   "reboot_required": r.reboot_required, "error_tail": clean_tail(&r.error_tail)})
         })
         .collect();
     let Some((ids, held)): Option<(Vec<String>, Vec<String>)> = sqlx::query_as(
@@ -564,14 +620,24 @@ pub async fn record_outcome(
     // Clamped: Postgres refuses a time before 4713 BC, which would leave the install Running.
     let finished = crate::ingest::agent_time(outcome.finished_at.as_ref())
         .clamp(chrono::DateTime::UNIX_EPOCH, Utc::now());
-    let (removed, reinstalled) =
-        alert_ids(pool, endpoint_id, finished, (&ids, &held), &reported).await?;
+    // A Linux outcome (it names its package manager) touches neither the application removed
+    // Alerts, nor Reboot required, nor the Software updates.
+    let package_manager = outcome
+        .package_manager
+        .as_deref()
+        .filter(|m| matches!(*m, "apt" | "dnf"));
+    let linux = package_manager.is_some();
+    let (removed, reinstalled) = if linux {
+        (Vec::new(), Vec::new())
+    } else {
+        alert_ids(pool, endpoint_id, finished, (&ids, &held), &reported).await?
+    };
     let results = merge_results(&ids, &held, results);
     // The finish time is the Agent's, but never in the future, so an install ages out of the
     // lookback of the application removed Alerts.
     let stored = sqlx::query(
         "UPDATE software_installs SET status = $3, results = $4, finished_at = $5,
-                removed_ids = $8, reinstalled_ids = $9
+                removed_ids = $8, reinstalled_ids = $9, package_manager = $10
          WHERE id = $1 AND endpoint_id = $2 AND status IN ($6, $7)",
     )
     .bind(id)
@@ -583,9 +649,13 @@ pub async fn record_outcome(
     .bind(SoftwareInstallStatus::Lost as i16)
     .bind(&removed)
     .bind(&reinstalled)
+    .bind(package_manager)
     .execute(pool)
     .await?;
     if stored.rows_affected() == 0 {
+        return Ok(());
+    }
+    if linux {
         return Ok(());
     }
     if reported.iter().any(|r| r.reboot_required) {
@@ -715,12 +785,13 @@ pub struct Row {
     cancelled_at: Option<chrono::DateTime<Utc>>,
     action: i16,
     held_ids: Vec<String>,
+    package_manager: Option<String>,
     version: Option<String>,
 }
 
 pub const SELECT: &str = "SELECT id, endpoint_id, endpoint_hostname, operator_username, status,
         created_at, finished_at, ids, results, cancelled_by, cancelled_at, action,
-        held_ids, version FROM software_installs";
+        held_ids, package_manager, version FROM software_installs";
 
 impl Row {
     /// The record as it was just after its request: one the Agent already ended (or lost) is
@@ -756,6 +827,7 @@ impl Row {
             cancelled_by: self.cancelled_by,
             cancelled_at: self.cancelled_at.map(ts),
             action: self.action.into(),
+            package_manager: self.package_manager,
             version: self.version,
             results: results
                 .iter()
@@ -764,6 +836,7 @@ impl Row {
                     kind: field(r, "kind").as_i64().unwrap_or_default() as i32,
                     hresult: field(r, "hresult").as_i64().map(|n| n as i32),
                     reboot_required: field(r, "reboot_required").as_bool().unwrap_or_default(),
+                    error_tail: field(r, "error_tail").as_str().unwrap_or_default().into(),
                 })
                 .collect(),
         }
@@ -954,6 +1027,7 @@ mod tests {
             ids: vec!["git".into()],
             all: false,
             action: SoftwareInstallAction::Install,
+            allow_linux: false,
             version: None,
         };
         let (id, held) = (Uuid::now_v7(), ["git".to_string()]);
@@ -1139,6 +1213,7 @@ mod tests {
             ids: vec!["git".into()],
             all: false,
             action: SoftwareInstallAction::Install,
+            allow_linux: false,
             version: None,
         };
         let id = tokio::time::timeout(
@@ -1206,6 +1281,7 @@ mod tests {
             ids: ids.iter().map(|i| i.to_string()).collect(),
             all,
             action,
+            allow_linux: false,
             version: Some(version.into()),
         };
         let install = SoftwareInstallAction::Install;

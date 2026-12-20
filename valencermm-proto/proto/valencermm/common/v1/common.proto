@@ -267,12 +267,13 @@ message UpdateResult {
   optional int32 exit_code = 3;
 }
 
-// An Operator's request to install or upgrade winget applications on a Windows Endpoint. Runs at
-// most once.
+// An Operator's request to install or upgrade winget applications on a Windows Endpoint, or (from
+// protocol version 9) to install packages with apt or dnf on a Linux Endpoint. Runs at most once.
 message SoftwareInstallRequest {
   // Server-generated UUIDv7.
   string id = 1;
-  // Validated by the Server and again by the Agent: winget ids, run one at a time, in order.
+  // Validated by the Server and again by the Agent: winget ids, or on Linux package names, run
+  // one at a time, in order.
   repeated string ids = 2;
   // Unspecified is an install, so an Agent or record that never heard of it installs.
   SoftwareInstallAction action = 3;
@@ -321,15 +322,21 @@ enum SoftwareInstallResultKind {
   SOFTWARE_INSTALL_RESULT_KIND_VERSION_NOT_COMPARABLE = 14;
   // Pinned installs only: winget has no such version of the application. A failure.
   SOFTWARE_INSTALL_RESULT_KIND_VERSION_NOT_FOUND = 15;
+  // Linux only: the package manager's lock was held by something else, or an Update Install was
+  // running. Nothing ran for this name.
+  SOFTWARE_INSTALL_RESULT_KIND_BUSY = 16;
 }
 
 message SoftwareInstallResult {
+  // The winget id, or on Linux the package name.
   string winget_id = 1;
   SoftwareInstallResultKind kind = 2;
   // winget's exit code (the HRESULT), set when failed or removed.
   optional int32 hresult = 3;
   // winget said a reboot is needed to finish. The Agent never reboots.
   bool reboot_required = 4;
+  // Linux failures only: the last lines of the package manager's output, capped.
+  string error_tail = 5;
 }
 
 // Resent until the Server acknowledges it with SoftwareInstallAck. One result per requested id,
@@ -342,6 +349,8 @@ message SoftwareInstallOutcome {
   google.protobuf.Timestamp finished_at = 4;
   // The fresh Software updates check after the install; absent when it failed.
   optional SoftwareUpdates updates = 5;
+  // Linux only: "apt" or "dnf".
+  optional string package_manager = 6;
 }
 
 enum RebootRequired {

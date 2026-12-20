@@ -2356,6 +2356,7 @@ impl OperatorService for OperatorApi {
             },
             ids: req.ids,
             all: req.all,
+            allow_linux: true,
             version: req.version.filter(|v| !v.is_empty()),
         };
         let id = match software_installs::request(&self.pool, &self.sessions, new).await {
@@ -4587,6 +4588,7 @@ impl OperatorApi {
                 ids: ids.to_vec(),
                 all,
                 action,
+                allow_linux: false,
                 version: version.clone(),
             };
             match software_installs::request(&self.pool, &self.sessions, new).await {
@@ -6142,7 +6144,7 @@ mod tests {
 
         // Not Windows, and Windows without winget.
         let (mut rx1, _reg1) = online(&sessions, eps[1]);
-        set_os_family(&pool, eps[1], "linux").await;
+        set_os_family(&pool, eps[1], "macos").await;
         let r = client
             .install_software(install(eps[1], false))
             .await
@@ -6248,6 +6250,216 @@ mod tests {
         assert_eq!(software_install_audits(&pool).await, 1);
     }
 
+    fn linux_install(
+        ep: Uuid,
+        ids: &[&str],
+        all: bool,
+        token: &str,
+    ) -> Request<InstallSoftwareRequest> {
+        authed(
+            InstallSoftwareRequest {
+                endpoint_id: ep.to_string(),
+                ids: ids.iter().map(|i| i.to_string()).collect(),
+                all,
+                action: 0,
+                version: None,
+            },
+            token,
+        )
+    }
+
+    #[sqlx::test]
+    async fn a_linux_install_is_accepted_without_software_updates_and_audited(pool: PgPool) {
+        let (mut client, pool, sessions) = start_with_sessions(pool).await;
+        let token = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let eps = env_and_endpoints(&pool, &["lin", "old", "mac", "off", "busy"]).await;
+
+        // Protocol 8, no Software updates data.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let _reg = sessions.register(eps[0], tx, 9);
+        set_os_family(&pool, eps[0], "linux").await;
+        let r = client
+            .install_software(linux_install(
+                eps[0],
+                &["htop", "libstdc++6"],
+                false,
+                &token,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(r.status, SoftwareInstallStatus::Running as i32);
+        match rx.try_recv().unwrap().unwrap().message {
+            Some(server_message::Message::SoftwareInstall(m)) => {
+                assert_eq!(m.ids, ["htop", "libstdc++6"]);
+                assert_eq!(m.id, r.id);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(software_install_audits(&pool).await, 1);
+        // The record names no manager until the outcome arrives; a second install is busy.
+        assert_eq!(r.package_manager, None);
+        let again = client
+            .install_software(linux_install(eps[0], &["curl"], false, &token))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(again.status, SoftwareInstallStatus::RejectedBusy as i32);
+
+        // A cancel before the Agent starts is kept, as on Windows.
+        let cancelled = client
+            .cancel_software_install(cancel_req(eps[0], &r.id, &token))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(cancelled.cancelled_by.as_deref(), Some("admin"));
+
+        // The outcome names the package manager and keeps the error lines; no Software updates,
+        // Update Install or Reboot required comes of it.
+        use valencermm_proto::common::v1::SoftwareInstallResultKind as K;
+        let result =
+            |name: &str, kind: K, tail: &str| valencermm_proto::common::v1::SoftwareInstallResult {
+                winget_id: name.into(),
+                kind: kind as i32,
+                hresult: None,
+                reboot_required: true,
+                error_tail: tail.into(),
+            };
+        let outcome = valencermm_proto::common::v1::SoftwareInstallOutcome {
+            id: r.id.clone(),
+            results: vec![
+                result("htop", K::AlreadyUpToDate, ""),
+                result("libstdc++6", K::Failed, "E: bo\0om"),
+            ],
+            package_manager: Some("apt".into()),
+            ..Default::default()
+        };
+        crate::software_installs::record_outcome(&pool, eps[0], &outcome)
+            .await
+            .unwrap();
+        let done = client
+            .get_software_install(authed(
+                GetSoftwareInstallRequest { id: r.id.clone() },
+                &token,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(done.status, SoftwareInstallStatus::Finished as i32);
+        assert_eq!(done.package_manager.as_deref(), Some("apt"));
+        assert_eq!(done.results[1].error_tail, "E: boom");
+        assert_eq!(done.cancelled_by.as_deref(), Some("admin"));
+        let counts: (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM update_installs),
+                    (SELECT count(*) FROM software_updates),
+                    (SELECT count(*) FROM endpoints WHERE reboot_required IS NOT NULL
+                       AND reboot_required <> 0)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(counts.0, 0);
+        assert_eq!(counts.1, 0);
+        assert_eq!(counts.2, 0);
+
+        // An Agent older than protocol 9 (8 is main's pinned installs), another OS, an uninstall: not available, nothing sent.
+        let (tx, mut rx_old) = tokio::sync::mpsc::channel(8);
+        let _reg_old = sessions.register(eps[1], tx, 8);
+        set_os_family(&pool, eps[1], "linux").await;
+        let (mut rx_mac, _reg_mac) = online(&sessions, eps[2]);
+        set_os_family(&pool, eps[2], "macos").await;
+        let mut uninstall = linux_install(eps[0], &["htop"], false, &token);
+        uninstall.get_mut().action = SoftwareInstallAction::Uninstall as i32;
+        for req in [
+            linux_install(eps[1], &["htop"], false, &token),
+            linux_install(eps[2], &["htop"], false, &token),
+            uninstall,
+        ] {
+            let r = client.install_software(req).await.unwrap().into_inner();
+            assert_eq!(r.status, SoftwareInstallStatus::NotAvailable as i32);
+        }
+        assert!(rx_old.try_recv().is_err() && rx_mac.try_recv().is_err());
+
+        // Offline.
+        set_os_family(&pool, eps[3], "linux").await;
+        let r = client
+            .install_software(linux_install(eps[3], &["htop"], false, &token))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(r.status, SoftwareInstallStatus::SkippedOffline as i32);
+
+        // A running Update Install.
+        let (tx, mut rx_busy) = tokio::sync::mpsc::channel(8);
+        let _reg_busy = sessions.register(eps[4], tx, 9);
+        set_os_family(&pool, eps[4], "linux").await;
+        sqlx::query(
+            "INSERT INTO update_installs (id, endpoint_id, endpoint_hostname, operator_username,
+                                          selection, reboot, status)
+             VALUES ($1, $2, 'busy', 'x', 1, 1, 2)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(eps[4])
+        .execute(&pool)
+        .await
+        .unwrap();
+        let r = client
+            .install_software(linux_install(eps[4], &["htop"], false, &token))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(r.status, SoftwareInstallStatus::RejectedBusy as i32);
+        assert!(rx_busy.try_recv().is_err());
+        assert_eq!(software_install_audits(&pool).await, 1);
+    }
+
+    #[sqlx::test]
+    async fn a_linux_install_checks_names_and_refuses_upgrades(pool: PgPool) {
+        let (mut client, pool, sessions) = start_with_sessions(pool).await;
+        let token = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let ep = env_and_endpoints(&pool, &["lin"]).await[0];
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let _reg = sessions.register(ep, tx, 9);
+        set_os_family(&pool, ep, "linux").await;
+
+        let err = client
+            .install_software(linux_install(ep, &[], true, &token))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        assert!(err.message().contains("upgrades are Updates; see Patching"));
+        let long = "a".repeat(129);
+        for bad in [
+            "Htop",
+            "-y",
+            "a/b",
+            "http://x/y.rpm",
+            "./x.deb",
+            "a b",
+            "nano-",
+            "",
+            long.as_str(),
+        ] {
+            let r = client
+                .install_software(linux_install(ep, &[bad], false, &token))
+                .await;
+            assert_eq!(code(r), tonic::Code::InvalidArgument, "{bad:?}");
+        }
+        let r = client
+            .install_software(linux_install(
+                ep,
+                &["libstdc++6", "python3.12", "gcc_12", "nginx-core"],
+                false,
+                &token,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(r.status, SoftwareInstallStatus::Running as i32);
+        // Only the accepted request made a record.
+        assert_eq!(software_install_count(&pool).await, 1);
+    }
+
     async fn cancel_audits(pool: &PgPool) -> i64 {
         sqlx::query_scalar(
             "SELECT count(*) FROM audit_log WHERE action = 'cancel_software_install'",
@@ -6350,6 +6562,7 @@ mod tests {
                 kind: valencermm_proto::common::v1::SoftwareInstallResultKind::Cancelled as i32,
                 hresult: None,
                 reboot_required: false,
+                error_tail: String::new(),
             }],
             ..Default::default()
         };
@@ -7718,6 +7931,7 @@ mod tests {
             kind: kind as i32,
             hresult: None,
             reboot_required: false,
+            error_tail: String::new(),
         };
         let outcome = SoftwareInstallOutcome {
             id: r.id.clone(),
@@ -7914,6 +8128,7 @@ mod tests {
                 kind: kind as i32,
                 hresult: None,
                 reboot_required,
+                error_tail: String::new(),
             }
         };
 

@@ -1146,9 +1146,11 @@ message ListUpdateInstallsResponse {
 message InstallSoftwareRequest {
   string endpoint_id = 1;
   // winget ids: 1 to 128 characters of A-Z a-z 0-9 . _ + -, at most 50, duplicates collapsed.
-  // Required unless `all`.
+  // Required unless `all`. For a Linux Endpoint, package names: 1 to 128 characters of a-z 0-9 . + - _,
+  // not led or ended by `-`.
   repeated string ids = 2;
-  // Every Software update the Endpoint lists now. Explicit `ids` are then ignored.
+  // Every Software update the Endpoint lists now. Explicit `ids` are then ignored. Refused as
+  // INVALID_ARGUMENT for a Linux Endpoint: upgrades are Updates.
   bool all = 3;
   // Unspecified is an install. An uninstall needs exact `ids` (not `all`) and an Agent that
   // speaks protocol version 6 or later; otherwise the record is refused as not available.
@@ -1227,7 +1229,8 @@ enum SoftwareInstallStatus {
   SOFTWARE_INSTALL_STATUS_FINISHED = 2;
   // The Endpoint had no live Session; nothing was sent.
   SOFTWARE_INSTALL_STATUS_SKIPPED_OFFLINE = 3;
-  // The Endpoint is not Windows, or its Software updates are not available (no winget).
+  // The Endpoint is not Windows or Linux, its Software updates are not available (no winget), or
+  // on Linux its Agent is older than protocol version 9 or the request is an uninstall.
   SOFTWARE_INSTALL_STATUS_NOT_AVAILABLE = 4;
   // A Software install or an Update Install was unfinished on the Endpoint.
   SOFTWARE_INSTALL_STATUS_REJECTED_BUSY = 5;
@@ -1258,6 +1261,8 @@ message SoftwareInstallRecord {
   valencermm.common.v1.SoftwareInstallAction action = 12;
   // The pinned version; absent for an unpinned install.
   optional string version = 13;
+  // Linux only, once the outcome arrived: "apt" or "dnf".
+  optional string package_manager = 14;
 }
 
 message CancelSoftwareInstallRequest {

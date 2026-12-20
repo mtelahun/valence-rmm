@@ -224,7 +224,8 @@ enum SoftwareCmd {
     /// The Software updates winget reported for an Endpoint (Windows).
     Updates { endpoint: String },
     /// Install or upgrade winget applications on a Windows Endpoint, one at a time. The
-    /// Endpoint must be Online. Never reboots. With --environment, do it on every Endpoint of
+    /// Endpoint must be Online. Never reboots. On a Linux Endpoint it installs packages by name
+    /// with apt or dnf (never upgrades; upgrades are Updates, see Patching). With --environment, do it on every Endpoint of
     /// that Environment instead: all the positionals are then ids, and a table shows each
     /// Endpoint's outcome (exit 0 even if some were refused). With --upgrade, do it for one id
     /// on every Endpoint that lists a Software update for it, in one Environment or everywhere
@@ -234,7 +235,7 @@ enum SoftwareCmd {
         /// Endpoint id or hostname (with --environment, the first id).
         #[arg(required_unless_present_any = ["all", "upgrade"])]
         endpoint: Option<String>,
-        /// winget package ids, such as Git.Git.
+        /// winget package ids, such as Git.Git; on a Linux Endpoint, package names, such as htop.
         #[arg(required_unless_present_any = ["all", "environment", "upgrade"], conflicts_with = "all")]
         ids: Vec<String>,
         /// Every application the Endpoint lists a Software update for.

@@ -31,7 +31,8 @@ use crate::update_install::{self, Installer};
 /// 6: can uninstall applications with winget.
 /// 7: reports its installs once per Session.
 /// 8: can install a pinned version of an application.
-pub const PROTOCOL_VERSION: u32 = 8;
+/// 9: can install packages on Linux with apt or dnf.
+pub const PROTOCOL_VERSION: u32 = 9;
 /// Renew the certificate when it expires within this window.
 pub const RENEW_WITHIN: Duration = Duration::from_secs(30 * 86_400);
 const RENEW_CHECK_EVERY: Duration = Duration::from_secs(86_400);
