@@ -131,7 +131,7 @@ A newer version of an installed application that a package source (winget) offer
 _Avoid_: Update (alone), patch, package
 
 **Required application**:
-A winget id that an Environment says each of its Windows Endpoints must have; one Endpoint can exclude it. The Agent checks each (hourly and on Check now) and reports it as present, missing or unknown; the Server keeps only the latest answer. Today they are only reported; installing the missing ones in Update windows (when the Update policy installs Software updates, unless held) and the per-Endpoint exclusion are later work.
+A winget id that an Environment says each of its Windows Endpoints must have; one Endpoint can exclude it. The Agent checks each (hourly and on Check now) and reports it as present, missing or unknown; the Server keeps only the latest answer. The Update window installs the missing ones along with the Software updates (when the Update policy installs Software updates, unless held or excluded), and an Endpoint's exclusions are kept per Endpoint.
 _Avoid_: Baseline, mandatory software, Software update
 
 **Software install**:

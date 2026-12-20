@@ -84,6 +84,9 @@ service OperatorService {
   // Replaces the Endpoint's watched-service additions and exclusions; takes effect when the
   // Agent reconnects.
   rpc SetEndpointWatchedServices(SetEndpointWatchedServicesRequest) returns (Endpoint);
+  // Replaces the Endpoint's Required application exclusions (an empty list clears them); counts
+  // at once for Compliance and the next window install. INVALID_ARGUMENT, PERMISSION_DENIED.
+  rpc SetEndpointRequiredApplicationExclusions(SetEndpointRequiredApplicationExclusionsRequest) returns (Endpoint);
   // Tags are labels; adding an existing Tag or removing an absent one succeeds.
   rpc AddEndpointTag(AddEndpointTagRequest) returns (Endpoint);
   rpc RemoveEndpointTag(RemoveEndpointTagRequest) returns (Endpoint);
@@ -538,6 +541,9 @@ message Endpoint {
   // The state of each of the Environment's Required applications; only on GetEndpoint. An id on
   // the list with no state yet has state UNSPECIFIED (not yet checked).
   repeated valencermm.common.v1.RequiredApplication required_applications = 28;
+  // Required application ids this Endpoint excludes from the window install; only on GetEndpoint
+  // and SetEndpointRequiredApplicationExclusions.
+  repeated string required_applications_exclude = 29;
 }
 
 message AddEndpointTagRequest {
@@ -600,6 +606,9 @@ enum BehindReason {
   BEHIND_REASON_LIST_STALE = 3;
   // A non-held Software update has been pending longer than `software_behind_days`.
   BEHIND_REASON_SOFTWARE_TOO_LONG = 4;
+  // A Required application is reported missing, is not excluded and has no active winget Hold.
+  // No grace period.
+  BEHIND_REASON_REQUIRED_APPLICATION_MISSING = 5;
 }
 
 message Compliance {
@@ -634,6 +643,13 @@ message SetEndpointWatchedServicesRequest {
   string endpoint_id = 1;
   repeated string add = 2;
   repeated string exclude = 3;
+}
+
+// The list is replaced; validated like the Environment's (only winget, at most 50 ids).
+message SetEndpointRequiredApplicationExclusionsRequest {
+  string endpoint_id = 1;
+  string package_manager = 2;
+  repeated string ids = 3;
 }
 
 // --- Notifications ---

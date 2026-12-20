@@ -845,6 +845,8 @@ impl OperatorService for OperatorApi {
         .into_iter()
         .map(|(id, state)| RequiredApplication { id, state })
         .collect();
+        self.fill_required_application_exclusions(&mut endpoint)
+            .await?;
         Ok(Response::new(endpoint))
     }
 
@@ -1021,6 +1023,81 @@ impl OperatorService for OperatorApi {
             .await
             .map_err(internal)?;
         Ok(Response::new(environment(row)))
+    }
+
+    async fn set_endpoint_required_application_exclusions(
+        &self,
+        req: Request<SetEndpointRequiredApplicationExclusionsRequest>,
+    ) -> Result<Response<Endpoint>, Status> {
+        let operator = authenticate(&self.pool, &req).await?;
+        let req = req.into_inner();
+        let id = parse_id(&req.endpoint_id, "endpoint_id")?;
+        self.require_endpoint(&operator, id).await?;
+        if req.package_manager != "winget" {
+            return Err(Status::invalid_argument(
+                "the package manager must be winget",
+            ));
+        }
+        // Sorted and without duplicates.
+        let ids: Vec<String> = req
+            .ids
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if ids.len() > MAX_REQUIRED_APPLICATIONS {
+            return Err(Status::invalid_argument(format!(
+                "an Endpoint excludes at most {MAX_REQUIRED_APPLICATIONS} Required applications"
+            )));
+        }
+        if !ids.iter().all(|i| software_installs::valid_id(i)) {
+            return Err(Status::invalid_argument(
+                "an id must be 1 to 128 characters of letters, digits, . _ + -, not starting with -",
+            ));
+        }
+        let mut tx = self.pool.begin().await.map_err(internal)?;
+        let (environment_id, hostname): (Uuid, String) =
+            sqlx::query_as("SELECT environment_id, hostname FROM endpoints WHERE id = $1")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(internal)?
+                .ok_or_else(no_endpoint)?;
+        sqlx::query(
+            "INSERT INTO endpoint_required_application_exclusions (endpoint_id, package_manager, ids)
+             VALUES ($1, 'winget', $2)
+             ON CONFLICT (endpoint_id, package_manager) DO UPDATE SET ids = EXCLUDED.ids",
+        )
+        .bind(id)
+        .bind(&ids)
+        .execute(&mut *tx)
+        .await
+        .map_err(internal)?;
+        audit::record(
+            &mut *tx,
+            audit::Entry {
+                actor: &operator.username,
+                action: audit::SET_ENDPOINT_REQUIRED_APPLICATION_EXCLUSIONS,
+                environment_id: Some(environment_id),
+                target_id: Some(id),
+                target_name: &hostname,
+                detail: json!({ "package_manager": "winget", "ids": ids }),
+            },
+        )
+        .await
+        .map_err(internal)?;
+        tx.commit().await.map_err(internal)?;
+        let row: EndpointRow = sqlx::query_as(&format!("{ENDPOINT_SELECT} WHERE e.id = $1"))
+            .bind(id)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(internal)?;
+        let mut endpoint = [self.endpoint(row)];
+        self.fill_compliance(&mut endpoint).await?;
+        let [mut endpoint] = endpoint;
+        self.fill_watched_services(&mut endpoint).await?;
+        endpoint.required_applications_exclude = ids;
+        Ok(Response::new(endpoint))
     }
 
     async fn set_endpoint_watched_services(
@@ -2356,6 +2433,7 @@ impl OperatorService for OperatorApi {
             },
             ids: req.ids,
             all: req.all,
+            required: false,
             allow_linux: true,
             version: req.version.filter(|v| !v.is_empty()),
             hold: if req.hold {
@@ -4527,6 +4605,7 @@ impl OperatorApi {
             watched_services_exclude: Vec::new(),
             watched_services: Vec::new(),
             required_applications: Vec::new(),
+            required_applications_exclude: Vec::new(),
         }
     }
 
@@ -4545,6 +4624,24 @@ impl OperatorApi {
         .fetch_one(&self.pool)
         .await
         .map_err(internal)?;
+        Ok(())
+    }
+
+    /// Fills the Endpoint's Required application exclusions.
+    async fn fill_required_application_exclusions(
+        &self,
+        endpoint: &mut Endpoint,
+    ) -> Result<(), Status> {
+        let id = parse_id(&endpoint.id, "id")?;
+        endpoint.required_applications_exclude = sqlx::query_scalar(
+            "SELECT ids FROM endpoint_required_application_exclusions
+             WHERE endpoint_id = $1 AND package_manager = 'winget'",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(internal)?
+        .unwrap_or_default();
         Ok(())
     }
 
@@ -4624,6 +4721,7 @@ impl OperatorApi {
                 ids: ids.to_vec(),
                 all,
                 action,
+                required: false,
                 allow_linux: false,
                 version: version.clone(),
                 hold,
@@ -10018,6 +10116,22 @@ mod tests {
                 ),
             ),
             (
+                "set_endpoint_required_application_exclusions",
+                denied(
+                    client
+                        .set_endpoint_required_application_exclusions(authed(
+                            SetEndpointRequiredApplicationExclusionsRequest {
+                                endpoint_id: ep.clone(),
+                                package_manager: "winget".into(),
+                                ids: vec![],
+                            },
+                            token,
+                        ))
+                        .await
+                        .map(drop),
+                ),
+            ),
+            (
                 "revoke_endpoint",
                 denied(
                     client
@@ -14927,6 +15041,122 @@ mod tests {
                 .await
                 .len(),
             3
+        );
+    }
+
+    #[sqlx::test]
+    async fn required_application_exclusions_are_validated_replaced_audited_and_limited_to_members(
+        pool: PgPool,
+    ) {
+        let (mut client, pool) = start(pool).await;
+        let admin = login(&mut client, "admin", PASSWORD).await.unwrap();
+        for u in ["bob", "carol"] {
+            add_user(&mut client, &admin, u).await;
+        }
+        let bob = login(&mut client, "bob", PASSWORD).await.unwrap();
+        let carol = login(&mut client, "carol", PASSWORD).await.unwrap();
+        let ep = env_and_endpoints(&pool, &["a"]).await[0];
+        let env: Uuid = sqlx::query_scalar("SELECT environment_id FROM endpoints WHERE id = $1")
+            .bind(ep)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        client
+            .add_environment_member(authed(
+                EnvironmentMemberRequest {
+                    environment_id: env.to_string(),
+                    username: "bob".into(),
+                },
+                &admin,
+            ))
+            .await
+            .unwrap();
+        let set = |t: &str, manager: &str, ids: Vec<String>| {
+            authed(
+                SetEndpointRequiredApplicationExclusionsRequest {
+                    endpoint_id: ep.to_string(),
+                    package_manager: manager.into(),
+                    ids,
+                },
+                t,
+            )
+        };
+        let ids = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+
+        // Refused calls change nothing and write no Audit entry.
+        let too_many: Vec<String> = (0..51).map(|i| format!("A.App{i}")).collect();
+        for (token, manager, list, code) in [
+            (&bob, "winget", too_many, tonic::Code::InvalidArgument),
+            (&bob, "winget", ids(&["-bad"]), tonic::Code::InvalidArgument),
+            (
+                &bob,
+                "winget",
+                ids(&["has space"]),
+                tonic::Code::InvalidArgument,
+            ),
+            (&bob, "brew", ids(&["A.A"]), tonic::Code::InvalidArgument),
+            (
+                &carol,
+                "winget",
+                ids(&["A.A"]),
+                tonic::Code::PermissionDenied,
+            ),
+        ] {
+            let e = client
+                .set_endpoint_required_application_exclusions(set(token, manager, list))
+                .await
+                .unwrap_err();
+            assert_eq!(e.code(), code);
+        }
+        assert!(
+            audit_of(&pool, audit::SET_ENDPOINT_REQUIRED_APPLICATION_EXCLUSIONS)
+                .await
+                .is_empty()
+        );
+        let stored: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM endpoint_required_application_exclusions")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(stored, 0);
+
+        // Sorted and deduplicated; GetEndpoint returns them.
+        let e = client
+            .set_endpoint_required_application_exclusions(set(
+                &bob,
+                "winget",
+                ids(&["B.B", "A.A", "A.A"]),
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(e.required_applications_exclude, ["A.A", "B.B"]);
+        let got = client
+            .get_endpoint(authed(GetEndpointRequest { id: ep.to_string() }, &bob))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(got.required_applications_exclude, ["A.A", "B.B"]);
+        // Replaced, then cleared.
+        client
+            .set_endpoint_required_application_exclusions(set(&bob, "winget", ids(&["C.C"])))
+            .await
+            .unwrap();
+        let e = client
+            .set_endpoint_required_application_exclusions(set(&bob, "winget", vec![]))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(e.required_applications_exclude.is_empty());
+        let calls = audit_of(&pool, audit::SET_ENDPOINT_REQUIRED_APPLICATION_EXCLUSIONS).await;
+        assert_eq!(calls.len(), 3);
+        assert_eq!(
+            calls[0].4,
+            json!({ "package_manager": "winget", "ids": ["A.A", "B.B"] })
+        );
+        assert_eq!(
+            (calls[0].0.as_str(), calls[0].1, calls[0].2),
+            ("bob", Some(env), Some(ep))
         );
     }
 

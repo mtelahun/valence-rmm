@@ -15,8 +15,9 @@ use valencermm_proto::operator::v1::upgrade_software_request::Selection;
 use valencermm_proto::operator::v1::*;
 
 use output::{
-    alert_details, bytes, details, left_out_line, not_an_uninstall, parse_duration, parse_until,
-    render_alerts, render_environment_software_installs, render_notifications, render_software,
+    alert_details, bytes, details, endpoint_required_applications_details, left_out_line,
+    not_an_uninstall, parse_duration, parse_until, render_alerts,
+    render_environment_software_installs, render_notifications, render_software,
     render_software_install, render_software_installs, render_software_matches,
     render_software_update_groups, render_software_update_matches, render_software_updates,
     render_software_upgrade, render_software_versions, render_updates,
@@ -442,7 +443,8 @@ enum EnvCmd {
         clear: bool,
     },
     /// Show an Environment's Required applications (winget ids), or replace them. Agents check
-    /// each one; nothing is installed. Changes apply when the Agent reconnects.
+    /// each one and the Update window installs those reported missing. Changes apply when the
+    /// Agent reconnects.
     RequiredApps {
         /// Environment name or id.
         environment: String,
@@ -819,6 +821,18 @@ enum EndpointCmd {
         /// Do not watch this service, even if the Environment does (repeatable).
         #[arg(long)]
         exclude: Vec<String>,
+    },
+    /// Show the Required applications an Endpoint excludes from the Update window install, or
+    /// replace them. Agents still check excluded ones.
+    RequiredApps {
+        endpoint: String,
+        /// A winget id to exclude, e.g. Mozilla.Firefox; repeat for more (at most 50). Replaces
+        /// the exclusions.
+        #[arg(long)]
+        exclude: Vec<String>,
+        /// Exclude nothing.
+        #[arg(long, conflicts_with = "exclude")]
+        clear: bool,
     },
     /// Show an Endpoint's effective Alert thresholds, or set or clear its own overrides.
     Alerts {
@@ -1702,6 +1716,29 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                         .map_err(status)?
                         .into_inner();
                     println!("watched services: {}", e.watched_services.join(", "));
+                }
+                EndpointCmd::RequiredApps {
+                    endpoint,
+                    exclude,
+                    clear,
+                } => {
+                    let endpoint_id = endpoint_by_ref(&mut api, &endpoint).await?.id;
+                    let e = if clear || !exclude.is_empty() {
+                        let req = api.req(SetEndpointRequiredApplicationExclusionsRequest {
+                            endpoint_id,
+                            package_manager: "winget".into(),
+                            ids: exclude,
+                        });
+                        api.client
+                            .set_endpoint_required_application_exclusions(req)
+                            .await
+                    } else {
+                        let req = api.req(GetEndpointRequest { id: endpoint_id });
+                        api.client.get_endpoint(req).await
+                    }
+                    .map_err(status)?
+                    .into_inner();
+                    println!("{}", endpoint_required_applications_details(&e, json));
                 }
                 EndpointCmd::Tag {
                     endpoint,
@@ -3314,6 +3351,7 @@ fn compliance_reasons(c: &Compliance) -> String {
             Ok(BehindReason::ScheduledPatching) => Some("scheduled patching"),
             Ok(BehindReason::ListStale) => Some("list stale"),
             Ok(BehindReason::SoftwareTooLong) => Some("software too long"),
+            Ok(BehindReason::RequiredApplicationMissing) => Some("required application missing"),
             _ => None,
         })
         .collect::<Vec<_>>()
@@ -3464,6 +3502,12 @@ fn endpoint_fields(e: Endpoint) -> Vec<(&'static str, String)> {
         fields.push((
             "required applications",
             required_applications_text(&e.required_applications),
+        ));
+    }
+    if !e.required_applications_exclude.is_empty() {
+        fields.push((
+            "required applications excluded",
+            e.required_applications_exclude.join(", "),
         ));
     }
     if let Some(c) = &compliance {
@@ -3741,6 +3785,31 @@ mod tests {
         assert!(parse(&["env", "required-apps", "Home", "--app", "A.A"]).is_ok());
         assert!(parse(&["env", "required-apps", "Home", "--clear"]).is_ok());
         assert!(parse(&["env", "required-apps", "Home", "--clear", "--app", "A.A"]).is_err());
+    }
+
+    #[test]
+    fn endpoint_required_apps_flags_parse() {
+        assert!(parse(&["endpoint", "required-apps", "h"]).is_ok());
+        assert!(parse(&[
+            "endpoint",
+            "required-apps",
+            "h",
+            "--exclude",
+            "A.A",
+            "--exclude",
+            "B.B"
+        ])
+        .is_ok());
+        assert!(parse(&["endpoint", "required-apps", "h", "--clear"]).is_ok());
+        assert!(parse(&[
+            "endpoint",
+            "required-apps",
+            "h",
+            "--clear",
+            "--exclude",
+            "A.A"
+        ])
+        .is_err());
     }
 
     #[test]
@@ -4142,6 +4211,26 @@ mod tests {
             get("required applications"),
             "A.A (present), B.B (not yet checked)"
         );
+    }
+
+    #[test]
+    fn exclusions_in_endpoint_fields_and_the_new_reason() {
+        let has = |e: Endpoint| {
+            endpoint_fields(e)
+                .iter()
+                .any(|(n, _)| *n == "required applications excluded")
+        };
+        assert!(!has(Endpoint::default()));
+        let e = Endpoint {
+            required_applications_exclude: vec!["A.A".into()],
+            ..Default::default()
+        };
+        assert!(has(e));
+        let c = Compliance {
+            reasons: vec![BehindReason::RequiredApplicationMissing as i32],
+            ..Default::default()
+        };
+        assert_eq!(compliance_reasons(&c), "required application missing");
     }
 
     #[test]

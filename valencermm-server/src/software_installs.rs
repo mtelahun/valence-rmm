@@ -88,6 +88,8 @@ pub struct NewSoftwareInstall {
     pub operator_username: String,
     pub ids: Vec<String>,
     pub all: bool,
+    /// With `all`: the Endpoint's wanted Required applications are installed too.
+    pub required: bool,
     pub action: SoftwareInstallAction,
     /// Whether a Linux Endpoint may take this install (a single Endpoint's install by name); else
     /// it is not available there, as for any other non-Windows Endpoint.
@@ -96,6 +98,30 @@ pub struct NewSoftwareInstall {
     pub version: Option<String>,
     /// Needs a `version`.
     pub hold: HoldAfter,
+}
+
+/// The Required applications wanted on each of the Endpoints that report winget: on the
+/// Environment's list, reported missing and not excluded (ASCII case-insensitively), as (Endpoint, id).
+pub async fn wanted_required(
+    pool: &PgPool,
+    endpoint_ids: &[Uuid],
+) -> sqlx::Result<Vec<(Uuid, String)>> {
+    sqlx::query_as(
+        "SELECT r.endpoint_id, r.winget_id
+         FROM endpoint_required_applications r
+         JOIN endpoints e ON e.id = r.endpoint_id AND e.software_updates_state = 2
+         JOIN environment_required_applications l
+           ON l.environment_id = e.environment_id AND l.package_manager = 'winget'
+         WHERE r.endpoint_id = ANY($1) AND r.state = 2 AND r.winget_id = ANY(l.ids)
+           AND NOT EXISTS (
+             SELECT 1 FROM endpoint_required_application_exclusions x, unnest(x.ids) AS u
+             WHERE x.endpoint_id = r.endpoint_id AND x.package_manager = 'winget'
+               AND lower(u) = lower(r.winget_id))
+         ORDER BY r.winget_id",
+    )
+    .bind(endpoint_ids)
+    .fetch_all(pool)
+    .await
 }
 
 /// Whether `id` is a winget id that is safe to put on a command line (never led by `-`, which
@@ -260,12 +286,19 @@ pub async fn request(
     }
     let ids = if new.all {
         // The Software updates the Endpoint lists now (what ListSoftwareUpdates reads).
-        let listed: Vec<String> = sqlx::query_scalar(
+        let mut listed: Vec<String> = sqlx::query_scalar(
             "SELECT winget_id FROM software_updates WHERE endpoint_id = $1 ORDER BY winget_id",
         )
         .bind(new.endpoint_id)
         .fetch_all(pool)
         .await?;
+        if new.required {
+            for (_, id) in wanted_required(pool, &[new.endpoint_id]).await? {
+                if !listed.contains(&id) {
+                    listed.push(id);
+                }
+            }
+        }
         if listed.is_empty() {
             return refuse(SoftwareInstallStatus::NothingToInstall).await;
         }
@@ -1184,6 +1217,7 @@ mod tests {
             ids: vec!["git".into()],
             all: false,
             action: SoftwareInstallAction::Install,
+            required: false,
             allow_linux: false,
             version: None,
             hold: HoldAfter::No,
@@ -1371,6 +1405,7 @@ mod tests {
             ids: vec!["git".into()],
             all: false,
             action: SoftwareInstallAction::Install,
+            required: false,
             allow_linux: false,
             version: None,
             hold: HoldAfter::No,
@@ -1403,6 +1438,92 @@ mod tests {
         }
         for bad in ["", "1.0 --force", "-1", "1 0", "1;2", &"1".repeat(65)] {
             assert!(!valid_version(bad), "{bad}");
+        }
+    }
+
+    #[sqlx::test]
+    async fn an_all_install_adds_required_applications_only_when_asked(pool: PgPool) {
+        let ep = endpoint(&pool).await;
+        let inventory = Inventory {
+            os: Some(valencermm_proto::common::v1::OsInfo {
+                family: "windows".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        sqlx::query(
+            "INSERT INTO inventories (endpoint_id, collected_at, received_at, inventory)
+             VALUES ($1, now(), now(), $2)",
+        )
+        .bind(ep)
+        .bind(inventory.encode_to_vec())
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE endpoints SET software_updates_state = 2 WHERE id = $1")
+            .bind(ep)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO software_updates (endpoint_id, winget_id, name, installed, available, source)
+             VALUES ($1, 'A.A', 'A', '1', '2', 'winget')",
+        )
+        .bind(ep)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO environment_required_applications (environment_id, package_manager, ids)
+             SELECT environment_id, 'winget', '{C.C}' FROM endpoints WHERE id = $1",
+        )
+        .bind(ep)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO endpoint_required_applications (endpoint_id, winget_id, state)
+             VALUES ($1, 'C.C', 2)",
+        )
+        .bind(ep)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let sessions = Sessions::default();
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        sessions.register(ep, tx, PINNED_PROTOCOL_VERSION);
+        let ids_of = |id: Uuid| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_, Vec<String>>(
+                    "SELECT ids FROM software_installs WHERE id = $1",
+                )
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+            }
+        };
+        for (required, expected) in [(false, vec!["A.A"]), (true, vec!["A.A", "C.C"])] {
+            let new = NewSoftwareInstall {
+                endpoint_id: ep,
+                operator_username: "alice".into(),
+                ids: Vec::new(),
+                all: true,
+                required,
+                action: SoftwareInstallAction::Install,
+                allow_linux: false,
+                version: None,
+                hold: HoldAfter::No,
+            };
+            let id = request(&pool, &sessions, new).await.unwrap();
+            assert_eq!(ids_of(id).await, expected);
+            sqlx::query("UPDATE software_installs SET status = $2 WHERE id = $1")
+                .bind(id)
+                .bind(SoftwareInstallStatus::Finished as i16)
+                .execute(&pool)
+                .await
+                .unwrap();
         }
     }
 
@@ -1440,6 +1561,7 @@ mod tests {
             ids: ids.iter().map(|i| i.to_string()).collect(),
             all,
             action,
+            required: false,
             allow_linux: false,
             version: Some(version.into()),
             hold: HoldAfter::No,
@@ -1589,6 +1711,7 @@ mod tests {
             ids: vec!["Git.Git".into()],
             all: false,
             action: SoftwareInstallAction::Install,
+            required: false,
             allow_linux: false,
             version: Some("2.0".into()),
             hold,
@@ -1847,6 +1970,7 @@ mod tests {
                 ids: vec!["Git.Git".into()],
                 all: false,
                 action: SoftwareInstallAction::Install,
+                required: false,
                 allow_linux: false,
                 version: None,
                 hold,

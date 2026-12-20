@@ -214,7 +214,7 @@ Each time an Agent connects it reports the installs it knows. A Running Software
 
 ## Required applications
 
-An Environment can list winget ids that its Windows Endpoints should have. Today this only reports: nothing is installed.
+An Environment can list winget ids that its Windows Endpoints should have. The Update window installs the ones reported missing.
 
 ```sh
 valencermm env required-apps prod --app Git.Git --app 7zip.7zip
@@ -231,9 +231,25 @@ The Agent learns the list when it connects, so a change applies once the Agent r
 - **unknown**: winget failed, timed out or printed something unexpected. Each id gets at most 1 minute, so one hung id does not hide the ones after it; the whole check stops after 5 minutes, and ids it did not reach keep their earlier state.
 - **not yet checked**: the id is on the list but the Endpoint has not reported it yet.
 
+**Installing missing applications.** With **Software updates** on in the Update policy, the window's automatic Software install also installs the applications reported *missing*, in the same install as the Software updates (requested by `policy`, each id once). A missing application alone is enough to start it, even when the Software updates list is empty; the other conditions of the Software install still apply. Holds apply: a held application is not sent and ends *held*. *Unknown*, *present* and *not yet checked* ids are never installed, and neither are the applications of an install you start yourself (`--all`, across an Environment or an upgrade). Only the Agent's next check (hourly or **Check now**) changes the state, so an application stays *missing* until then, and one that fails to install is tried again in every window.
+
+**Behind.** An Endpoint with a missing application (not excluded, not held by a winget Hold, winget known) is Behind with the reason *required application missing*, at once, whether or not **Software updates** is on.
+
+**After upgrading.** An Environment that already has a saved Required applications list starts installing missing applications at the next Update window where **Software updates** is on, and *behind* Alerts for missing applications start straight away, also where **Software updates** is off.
+
+**Exclusions.** An Endpoint can exclude ids from the window install (and from the Behind reason), matched in any letter case:
+
+```sh
+valencermm endpoint required-apps <endpoint> --exclude Git.Git --exclude 7zip.7zip
+valencermm endpoint required-apps <endpoint>
+valencermm endpoint required-apps <endpoint> --clear
+```
+
+`--exclude` replaces the Endpoint's exclusions, `--clear` empties them and without either flag the command only shows them (`--json` works as for `env required-apps`). The same limits as for the list apply, and each change has an entry in the Audit log. A change counts at once, with no Agent reconnect. The Agent still checks excluded ids, and `valencermm endpoint show` lists them as **required applications excluded**.
+
 ## Automatic Software updates
 
-An Update policy with **Software updates** on (see [Patching](patching.md)) installs each Windows Endpoint's Software updates at the start of its window, before the Updates. The install is requested by `policy`, Holds apply, and it shows in the same lists and in the Audit log as any other. Failures, including *removed*, show only in the install's history. When the window closes first, the Server cancels the install (a cancel the Endpoint could not take is tried again once it can, and an accepted one that did not reach it is sent again when its Agent reconnects, as above), and what was cancelled is tried in the next window.
+An Update policy with **Software updates** on (see [Patching](patching.md)) installs each Windows Endpoint's Software updates, and its Required applications reported missing and not excluded (see [Required applications](#required-applications)), at the start of its window, before the Updates. The install is requested by `policy`, Holds apply, and it shows in the same lists and in the Audit log as any other. Failures, including *removed*, show only in the install's history. When the window closes first, the Server cancels the install (a cancel the Endpoint could not take is tried again once it can, and an accepted one that did not reach it is sent again when its Agent reconnects, as above), and what was cancelled is tried in the next window.
 
 ## Install across an Environment
 

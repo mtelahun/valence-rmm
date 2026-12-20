@@ -29,7 +29,7 @@ Changes apply when the Agent next reconnects. The Endpoint's **Overview** shows 
 | Kind | Opens when | Resolves when | Severity |
 |---|---|---|---|
 | offline | the Endpoint has been Offline longer than its threshold (default 15 minutes) | it is Online again (after the Server ended its connection because it stopped taking messages, only once it has stayed connected for an hour) | warning |
-| behind | the Endpoint is Behind on Updates ([Compliance](patching.md#compliance)), including a Software update pending longer than `--software-behind-days` | it is Compliant again | warning |
+| behind | the Endpoint is Behind on Updates ([Compliance](patching.md#compliance)), including a Software update pending longer than `--software-behind-days` or a missing Required application | it is Compliant again | warning |
 | not back after reboot | an Update Install rebooted it and it did not return within 30 minutes | it returns or is Online again | error |
 | high CPU, high memory | the 15-minute average is at or over the threshold (default 90%, needs at least 10 Samples) | it is 5 points under | warning |
 | disk almost full | the fullest disk in the latest Sample is at or over the threshold (default 90%) | it is 5 points under | warning |
