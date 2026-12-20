@@ -1024,7 +1024,7 @@ function RequiredApplications({ endpoint, setEndpoint, idle, installed, failed }
   }, [endpoint.id]);
 
   const excluded = (id: string) => endpoint.requiredApplicationsExclude.some((x) => x.toLowerCase() === id.toLowerCase());
-  const held = (id: string) => holds.some((h) => h.os === HoldOs.WINGET && h.match === id && !h.endedAt && !(h.expiresAt && timestampDate(h.expiresAt).getTime() < Date.now()));
+  const held = (id: string) => holds.some((h) => h.os === HoldOs.WINGET && h.match.toLowerCase() === id.toLowerCase() && !h.endedAt && !(h.expiresAt && timestampDate(h.expiresAt).getTime() < Date.now()));
   const missing = endpoint.requiredApplications.filter((a) => a.state === RequiredApplicationState.MISSING && !excluded(a.id) && !held(a.id)).map((a) => a.id);
 
   async function run(call: () => Promise<void>) {
@@ -1060,7 +1060,7 @@ function RequiredApplications({ endpoint, setEndpoint, idle, installed, failed }
   return (
     <>
       <h3>Required applications</h3>
-      <ul>
+      <ul style="overflow-wrap: anywhere">
         {endpoint.requiredApplications.map((a) => (
           <li key={a.id}>
             {a.id}: {REQUIRED_STATE[a.state] ?? "unknown"}
