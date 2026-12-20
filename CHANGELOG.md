@@ -10,6 +10,10 @@
 
 ### Added
 
+- Linux Software installs in the web UI and across an Environment: a Linux Endpoint's Software tab has
+  Install application, Uninstall application and Software installs, and an Environment's Install
+  software and uninstall include Linux Endpoints. Upgrade all, a Version and ids that are not package
+  names show **not available** for them, and the other Endpoints still run.
 - Install missing Required applications in the Update window, together with the Software
   updates, unless held or excluded. An Endpoint excludes ids with
   `valencermm endpoint required-apps <endpoint> --exclude <id>`. A missing Required application

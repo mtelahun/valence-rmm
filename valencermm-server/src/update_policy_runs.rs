@@ -336,6 +336,7 @@ async fn software_step(
         required: true,
         action: SoftwareInstallAction::Install,
         allow_linux: false,
+        fan_out: false,
         version: None,
         hold: HoldAfter::No,
     };
