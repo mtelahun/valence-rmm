@@ -510,11 +510,13 @@ mod tests {
     struct Fake {
         people: Mutex<Vec<Person>>,
         broken: AtomicBool,
+        unknown: AtomicBool,
         shown: Mutex<Vec<(Vec<String>, String)>>,
     }
 
     impl Notices for std::sync::Arc<Fake> {
         async fn signed_in(&self) -> anyhow::Result<Vec<Person>> {
+            anyhow::ensure!(!self.unknown.load(Ordering::Relaxed), "unknown");
             Ok(self.people.lock().unwrap().clone())
         }
         async fn notify(&self, people: &[Person], text: &str) -> anyhow::Result<()> {
@@ -771,15 +773,20 @@ mod tests {
 
     #[tokio::test]
     async fn no_shell_runs_when_someone_cannot_be_told() {
-        let fake = Fake::default();
-        *fake.people.lock().unwrap() = vec![person("1", "bob")];
-        fake.broken.store(true, Ordering::Relaxed);
-        let mut t = start(fake);
-        match t.next().await {
-            Some(FromAgent::Ended(ended)) => assert_eq!(ended.reason(), Reason::NoticeFailed),
-            other => panic!("{other:?}"),
+        let broken = Fake::default();
+        *broken.people.lock().unwrap() = vec![person("1", "bob")];
+        broken.broken.store(true, Ordering::Relaxed);
+        // Nobody may be signed in, but that isn't known.
+        let unknown = Fake::default();
+        unknown.unknown.store(true, Ordering::Relaxed);
+        for fake in [broken, unknown] {
+            let mut t = start(fake);
+            match t.next().await {
+                Some(FromAgent::Ended(ended)) => assert_eq!(ended.reason(), Reason::NoticeFailed),
+                other => panic!("{other:?}"),
+            }
+            t.done().await;
         }
-        t.done().await;
     }
 
     #[cfg(windows)]
