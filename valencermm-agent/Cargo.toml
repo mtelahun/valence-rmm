@@ -21,10 +21,12 @@ eula = false
 
 [dependencies]
 anyhow = "1.0.104"
+chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 clap = { version = "4.6.8", features = ["derive"] }
 hex = "0.4.3"
 iana-time-zone = "0.1.65"
 pem = "4.0.0"
+portable-pty = "0.9.0"
 prost = "0.14"
 prost-types = "0.14"
 rand = "0.10.4"
@@ -41,8 +43,13 @@ tonic = { version = "0.14", features = ["tls-ring"] }
 x509-parser = "0.18.1"
 
 [dev-dependencies]
+futures-util = { version = "0.3.34", default-features = false, features = ["sink"] }
+http-body-util = "0.1.2"
+hyper = { version = "1.6", default-features = false, features = ["client", "http1"] }
+hyper-util = { version = "0.1.17", default-features = false, features = ["tokio"] }
 prost = "0.14"
-chrono = "0.4.45"
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"] }
+tokio-tungstenite = { version = "0.29.0", default-features = false, features = ["handshake"] }
 valencermm-server = { path = "../valencermm-server" }
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "migrate", "macros"] }
 tempfile = "3.27.0"
@@ -51,6 +58,7 @@ uuid = "1.29.3"
 
 [target."cfg(windows)".dependencies]
 windows-service = "0.8.1"
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_RemoteDesktop", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(any(target_arch = "x86", target_arch = "x86_64"))'.dependencies]
 raw-cpuid = "11.6.0"

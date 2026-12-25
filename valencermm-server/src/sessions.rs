@@ -10,11 +10,14 @@ use chrono::{DateTime, Utc};
 use tokio::sync::{mpsc, oneshot, Notify};
 use tonic::Status;
 use uuid::Uuid;
+
+use crate::remote_shells::RemoteShells;
 use valencermm_proto::agent::v1::{
     server_message, CheckUpdatesDone, CheckUpdatesRequest, ProcessList, ProcessListRequest,
     ServerMessage,
 };
 use valencermm_proto::common::v1::ProcessInfo;
+use valencermm_proto::operator::v1::RemoteShellState;
 
 pub type Outbound = mpsc::Sender<Result<ServerMessage, Status>>;
 type ProcessListReply = oneshot::Sender<Vec<ProcessInfo>>;
@@ -53,6 +56,8 @@ struct Handle {
     id: u64,
     /// The Agent's Hello `protocol_version`.
     protocol_version: u32,
+    /// Whether its Hello said it can run a Remote Shell.
+    remote_shell: bool,
     /// Unique to this Session, stored on the installs requested over it. A UUID v7 made under
     /// the `live` lock, so a later Session's token sorts after an earlier one's: a report ends
     /// only records with an older token.
@@ -71,6 +76,7 @@ pub struct Sessions {
     /// Process-list requests awaiting the Agent's reply, keyed by (Endpoint, request id).
     pending_process_lists: Mutex<HashMap<(Uuid, String), ProcessListReply>>,
     pending_update_checks: Mutex<HashMap<(Uuid, String), CheckUpdatesReply>>,
+    pub remote_shells: Arc<RemoteShells>,
 }
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -121,6 +127,7 @@ impl Sessions {
             Handle {
                 id,
                 protocol_version,
+                remote_shell: false,
                 token,
                 outbound,
                 close: close.clone(),
@@ -147,6 +154,24 @@ impl Sessions {
             .unwrap()
             .get(&endpoint_id)
             .map(|h| h.protocol_version)
+    }
+
+    /// Notes what the Session's Hello said about Remote Shells.
+    pub fn set_remote_shell(&self, endpoint_id: Uuid, session_id: u64, supported: bool) {
+        let mut live = self.live.lock().unwrap();
+        if let Some(h) = live.get_mut(&endpoint_id).filter(|h| h.id == session_id) {
+            h.remote_shell = supported;
+        }
+    }
+
+    /// Whether a Remote Shell can be started on the Endpoint now.
+    pub fn remote_shell_state(&self, endpoint_id: Uuid) -> RemoteShellState {
+        match self.live.lock().unwrap().get(&endpoint_id) {
+            None => RemoteShellState::Offline,
+            Some(h) if h.protocol_version < 10 => RemoteShellState::AgentTooOld,
+            Some(h) if !h.remote_shell => RemoteShellState::OsTooOld,
+            Some(_) => RemoteShellState::Available,
+        }
     }
 
     /// The live Session's outbound channel, if the Endpoint is Online.
@@ -295,6 +320,7 @@ impl Sessions {
 
     /// Closes the Endpoint's Session, e.g. when it is Revoked or deleted.
     pub fn disconnect(&self, endpoint_id: Uuid) {
+        self.remote_shells.end_all(endpoint_id);
         self.not_taking.lock().unwrap().remove(&endpoint_id);
         if let Some(old) = self.live.lock().unwrap().remove(&endpoint_id) {
             old.close.notify_one();

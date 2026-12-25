@@ -16,6 +16,7 @@ pub mod login_limit;
 pub mod operator_service;
 pub mod operators;
 pub mod pairing;
+pub mod remote_shells;
 pub mod removed_alerts;
 pub mod resource_alerts;
 pub mod service_alerts;

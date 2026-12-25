@@ -861,6 +861,7 @@ impl OperatorService for OperatorApi {
         let mut endpoint = [self.endpoint(row)];
         self.fill_compliance(&mut endpoint).await?;
         let [mut endpoint] = endpoint;
+        endpoint.remote_shell = self.sessions.remote_shell_state(id).into();
         endpoint.latest_agent_update = self
             .agent_updates(Some(id), &operator, 1)
             .await?
@@ -932,6 +933,69 @@ impl OperatorService for OperatorApi {
         tx.commit().await.map_err(internal)?;
         self.sessions.disconnect(id); // Marked Revoked first, so it can't reconnect.
         Ok(Response::new(RevokeEndpointResponse {}))
+    }
+
+    async fn start_remote_shell(
+        &self,
+        req: Request<StartRemoteShellRequest>,
+    ) -> Result<Response<StartRemoteShellResponse>, Status> {
+        let operator = authenticate(&self.pool, &req).await?;
+        if !auth::is_grpc_web(&req) {
+            return Err(Status::failed_precondition(
+                "a Remote Shell can only be opened from the web UI",
+            ));
+        }
+        let ip = req.remote_addr().map(|a| a.ip());
+        let endpoint_id = parse_id(&req.into_inner().endpoint_id, "endpoint_id")?;
+        self.require_endpoint(&operator, endpoint_id).await?;
+        let too_old = |what: &str| Err(Status::failed_precondition(what));
+        match self.sessions.remote_shell_state(endpoint_id) {
+            RemoteShellState::Available => {}
+            RemoteShellState::AgentTooOld => {
+                return too_old("update the Agent to use Remote Shell")
+            }
+            RemoteShellState::OsTooOld => {
+                return too_old("Remote Shell needs Windows 10 1809 or Server 2019")
+            }
+            _ => return Err(self.live_error(endpoint_id, LiveError::Offline).await),
+        }
+        let (environment_id, hostname): (Uuid, String) =
+            sqlx::query_as("SELECT environment_id, hostname FROM endpoints WHERE id = $1")
+                .bind(endpoint_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(internal)?
+                .ok_or_else(no_endpoint)?;
+        let shells = &self.sessions.remote_shells;
+        let start = crate::remote_shells::Start {
+            operator: operator.username,
+            token_hash: operator.token_hash,
+            endpoint_id,
+            environment_id,
+            hostname,
+        };
+        let mut shell = shells.reserve(&self.pool, start.clone()).ok_or_else(|| {
+            Status::resource_exhausted("this Endpoint already has 5 Remote Shells")
+        })?;
+        let id = shell.id();
+        audit::record(
+            &self.pool,
+            audit::Entry {
+                actor: &start.operator,
+                action: audit::START_REMOTE_SHELL,
+                environment_id: Some(environment_id),
+                target_id: Some(endpoint_id),
+                target_name: &start.hostname,
+                detail: json!({ "shell_id": id.to_string(), "client_ip": ip }),
+            },
+        )
+        .await
+        .map_err(internal)?;
+        shell.started = true;
+        Ok(Response::new(StartRemoteShellResponse {
+            id: id.to_string(),
+            ticket: shells.issue(shell),
+        }))
     }
 
     async fn set_endpoint_alert_settings(
@@ -4661,6 +4725,7 @@ impl OperatorApi {
             agent_version,
             agent_target,
             latest_agent_update: None,
+            remote_shell: RemoteShellState::Unspecified.into(),
             tags: Vec::new(),
             services: Vec::new(),
             watched_services_add: Vec::new(),
@@ -4943,12 +5008,14 @@ pub fn tls_config(cert_pem: &str, key_pem: &str) -> anyhow::Result<rustls::Serve
 /// the web UI: tonic-web refuses every HTTP/1.1 request that is not grpc-web.
 fn web_routes(api: OperatorApi) -> axum::Router {
     use valencermm_proto::operator::v1::operator_service_server::OperatorServiceServer;
+    let shells = crate::remote_shells::routes(api.pool.clone(), api.sessions.clone());
     tonic::service::Routes::new(OperatorServiceServer::new(api))
         .into_axum_router()
         .layer(tonic_web::GrpcWebLayer::new())
         .layer(tower::util::MapRequestLayer::new(|req| {
             auth::mark_grpc_web(req)
         }))
+        .merge(shells)
         .fallback(crate::web_ui::serve)
 }
 

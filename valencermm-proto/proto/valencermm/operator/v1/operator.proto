@@ -85,6 +85,10 @@ service OperatorService {
   rpc GetEndpoint(GetEndpointRequest) returns (Endpoint);
   rpc RevokeEndpoint(RevokeEndpointRequest) returns (RevokeEndpointResponse);
   rpc DeleteEndpoint(DeleteEndpointRequest) returns (DeleteEndpointResponse);
+  // Prepares a Remote Shell on an Online Endpoint, for the web UI only: the browser opens it with
+  // a WebSocket to /remote-shell/ws/<ticket>. UNAVAILABLE when Offline, FAILED_PRECONDITION when
+  // the Endpoint can't run one, RESOURCE_EXHAUSTED when it has too many already.
+  rpc StartRemoteShell(StartRemoteShellRequest) returns (StartRemoteShellResponse);
   rpc SetEndpointAlertSettings(SetEndpointAlertSettingsRequest) returns (Endpoint);
   // Replaces the Endpoint's watched-service additions and exclusions; takes effect when the
   // Agent reconnects.
@@ -557,6 +561,27 @@ message Endpoint {
   // Required application ids this Endpoint excludes from the window install; only on GetEndpoint
   // and SetEndpointRequiredApplicationExclusions.
   repeated string required_applications_exclude = 29;
+  // Whether a Remote Shell can be started now; only on GetEndpoint.
+  RemoteShellState remote_shell = 30;
+}
+
+enum RemoteShellState {
+  REMOTE_SHELL_STATE_UNSPECIFIED = 0;
+  REMOTE_SHELL_STATE_AVAILABLE = 1;
+  REMOTE_SHELL_STATE_OFFLINE = 2;
+  REMOTE_SHELL_STATE_AGENT_TOO_OLD = 3;
+  // Windows before version 1809 or Server 2019.
+  REMOTE_SHELL_STATE_OS_TOO_OLD = 4;
+}
+
+message StartRemoteShellRequest {
+  string endpoint_id = 1;
+}
+
+message StartRemoteShellResponse {
+  string id = 1;
+  // Works once, within 30 seconds, for this login only.
+  string ticket = 2;
 }
 
 message AddEndpointTagRequest {

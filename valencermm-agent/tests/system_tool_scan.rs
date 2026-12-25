@@ -4,6 +4,8 @@
 use std::path::Path;
 
 const SPAWN: &str = "Command::new(";
+/// How portable-pty names the program of a Remote Shell.
+const SPAWN_PTY: &str = "CommandBuilder::new(";
 /// (file name, argument): `self_update.rs` runs the downloaded Agent by its own path, and its
 /// test runs the test binary again; `winget.rs` runs the `winget.exe` it resolved to an absolute
 /// path.
@@ -15,10 +17,12 @@ const ALLOWED: &[(&str, &str)] = &[
 
 /// `<file>:<line>` of each spawn in `source` whose program doesn't come from `system_tool`.
 fn bare_spawns(file: &str, source: &str) -> Vec<String> {
-    source
-        .match_indices(SPAWN)
-        .filter(|(at, _)| {
-            let arg = source[at + SPAWN.len()..].trim_start();
+    let mut spawns: Vec<_> = source.match_indices(SPAWN).collect();
+    spawns.extend(source.match_indices(SPAWN_PTY));
+    spawns
+        .into_iter()
+        .filter(|(at, spawn)| {
+            let arg = source[at + spawn.len()..].trim_start();
             let named = ["system_tool(", "crate::system_tool::system_tool("]
                 .iter()
                 .any(|p| arg.starts_with(p));
@@ -60,6 +64,10 @@ fn system_tool_scan_flags_a_bare_name() {
     assert_eq!(
         bare_spawns("src/telemetry.rs", source),
         ["src/telemetry.rs:2"]
+    );
+    assert_eq!(
+        bare_spawns("src/x.rs", "CommandBuilder::new(\"sh\")").len(),
+        1
     );
     // The allowlist names one file.
     assert_eq!(bare_spawns("src/x.rs", "Command::new(new)").len(), 1);

@@ -11,13 +11,14 @@ use tonic::{Request, Response, Status, Streaming};
 use uuid::Uuid;
 use valencermm_proto::agent::v1::agent_service_server::AgentService;
 use valencermm_proto::agent::v1::{
-    agent_message, server_message, AgentMessage, DownloadAgentChunk, DownloadAgentRequest,
-    HelloAck, PairRequest, PairResponse, RenewCertificateRequest, RenewCertificateResponse,
-    ServerMessage,
+    agent_message, remote_shell_from_agent, server_message, AgentMessage, DownloadAgentChunk,
+    DownloadAgentRequest, HelloAck, PairRequest, PairResponse, RemoteShellFromAgent,
+    RemoteShellToAgent, RenewCertificateRequest, RenewCertificateResponse, ServerMessage,
 };
 
 use crate::auth::internal;
 use crate::ca::{Ca, IssuedCert};
+use crate::remote_shells::AgentCall;
 use crate::sessions::{Registration, Sessions, Settings};
 use crate::{agent_updates, commands, ingest, pairing, software_installs, update_installs};
 
@@ -155,6 +156,8 @@ impl AgentService for AgentApi {
         let registration = self
             .sessions
             .register(endpoint_id, outbound, hello.protocol_version);
+        self.sessions
+            .set_remote_shell(endpoint_id, registration.id, hello.remote_shell);
         // Revoking marks the Endpoint, then disconnects its Session. A Session registered after
         // that disconnect (the Agent held back its Hello) must see the mark here.
         let current: bool = sqlx::query_scalar(
@@ -178,6 +181,34 @@ impl AgentService for AgentApi {
             registration,
             inbound,
         ));
+        Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+    }
+
+    type RemoteShellStream = BoxStream<RemoteShellToAgent>;
+
+    async fn remote_shell(
+        &self,
+        req: Request<Streaming<RemoteShellFromAgent>>,
+    ) -> Result<Response<Self::RemoteShellStream>, Status> {
+        let endpoint_id = authenticated_endpoint(&self.pool, &req).await?;
+        let mut inbound = req.into_inner();
+        let first = tokio::time::timeout(self.settings.offline_after, inbound.message())
+            .await
+            .map_err(|_| Status::deadline_exceeded("no Attach received"))??;
+        let Some(remote_shell_from_agent::Message::Attach(attach)) = first.and_then(|m| m.message)
+        else {
+            return Err(Status::failed_precondition(
+                "the first message must be Attach",
+            ));
+        };
+        let id = attach
+            .id
+            .parse()
+            .map_err(|_| Status::not_found("no such Remote Shell is waiting"))?;
+        let (outbound, rx) = mpsc::channel(4);
+        self.sessions
+            .remote_shells
+            .attach(endpoint_id, id, AgentCall { inbound, outbound })?;
         Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
     }
 
@@ -721,6 +752,7 @@ mod tests {
             agent_version: "test".into(),
             protocol_version,
             target: String::new(),
+            remote_shell: false,
             boot_time: boot_secs.map(|seconds| prost_types::Timestamp { seconds, nanos: 0 }),
         }))
     }

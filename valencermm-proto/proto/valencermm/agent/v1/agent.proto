@@ -23,6 +23,10 @@ service AgentService {
   // The new Agent binary of a pending Agent update for the calling Endpoint, in chunks.
   // NOT_FOUND unless the update is this Endpoint's and still pending.
   rpc DownloadAgent(DownloadAgentRequest) returns (stream DownloadAgentChunk);
+  // One Remote Shell, which the Agent opens on a connection of its own after a
+  // RemoteShellRequest. The first message must be Attach. NOT_FOUND unless that shell is waiting
+  // for the calling Endpoint. The shell ends when the call does, whichever side ends it.
+  rpc RemoteShell(stream RemoteShellFromAgent) returns (stream RemoteShellToAgent);
 }
 
 message PairRequest {
@@ -83,6 +87,9 @@ message Hello {
   // The Rust target triple the Agent was built for (e.g. x86_64-unknown-linux-gnu); picks the
   // binary for an Agent update. Empty from Agents older than protocol 3.
   string target = 4;
+  // Whether this Endpoint can run a Remote Shell (protocol 10): Windows needs version 1809 or
+  // Server 2019.
+  bool remote_shell = 5;
 }
 
 // The installs the Agent knows: running, accepted but not yet on disk, and finished with the
@@ -121,6 +128,58 @@ message ServerMessage {
     valencermm.common.v1.SoftwareInstallRequest software_install = 8;
     SoftwareInstallAck software_install_ack = 9;
     SoftwareInstallCancel software_install_cancel = 10;
+    RemoteShellRequest remote_shell = 11;
+  }
+}
+
+// Asks the Agent to open a RemoteShell call for this shell.
+message RemoteShellRequest {
+  string id = 1;
+  // For the notice to the people signed in to the Endpoint.
+  string operator_username = 2;
+  uint32 cols = 3;
+  uint32 rows = 4;
+}
+
+message RemoteShellFromAgent {
+  message Attach {
+    string id = 1;
+  }
+  // Everyone signed in was notified and the shell is running.
+  message Started {
+    // 0: nobody was signed in.
+    uint32 people_notified = 1;
+  }
+  message Ended {
+    enum Reason {
+      REASON_UNSPECIFIED = 0;
+      // The shell exited by itself.
+      REASON_EXITED = 1;
+      // Someone signed in could not be notified.
+      REASON_NOTICE_FAILED = 2;
+      REASON_START_FAILED = 3;
+    }
+    Reason reason = 1;
+    // Only with REASON_EXITED.
+    optional int32 exit_code = 2;
+  }
+  oneof message {
+    Attach attach = 1;
+    Started started = 2;
+    bytes output = 3;
+    // The last message.
+    Ended ended = 4;
+  }
+}
+
+message RemoteShellToAgent {
+  message Resize {
+    uint32 cols = 1;
+    uint32 rows = 2;
+  }
+  oneof message {
+    bytes input = 1;
+    Resize resize = 2;
   }
 }
 
