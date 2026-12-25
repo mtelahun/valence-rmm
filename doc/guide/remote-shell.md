@@ -27,7 +27,7 @@ Everyone signed in to the Endpoint gets a Notice with your username when the she
 
 ## In the terminal
 
-- **Copy and paste:** use the browser's menu, Ctrl+Insert and Shift+Insert, or Cmd+C and Cmd+V on a Mac. Ctrl+C goes to the shell and interrupts what is running.
+- **Copy and paste:** Ctrl+Insert copies the selected text and Shift+Insert pastes; on a Mac, Cmd+C and Cmd+V. Ctrl+C goes to the shell and interrupts what is running.
 - **Leave the terminal by keyboard:** Ctrl+Shift+Enter. Tab goes to the shell.
 - **Screen readers:** turn on **Screen reader support**.
 - **Large pastes:** more than 1 MiB that the shell is not reading ends it.

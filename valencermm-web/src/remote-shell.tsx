@@ -182,7 +182,7 @@ function RemoteShell({ endpointId }: { endpointId: string }) {
     starting: "Starting…",
     open: "Open.",
     ended: `Ended. ${ending}`,
-    refused: `Not started. ${ending}`,
+    refused: ending ? `Not started: ${ending}` : "Not started.",
   }[state];
 
   return (
