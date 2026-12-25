@@ -154,14 +154,14 @@ The username is Operator-chosen text. Remove control characters, limit it to 64 
 tonic's server cannot accept a WebSocket: it offers only `h2` and serves without upgrades. Replace the serving loop in `operator_service::serve`:
 
 - Accept TLS with `tokio-rustls`, offering `h2` and `http/1.1`. Allow 10 seconds for the handshake.
-- Serve with hyper-util's auto builder and `serve_connection_with_upgrades`. Allow 10 seconds for HTTP/1.1 request headers.
+- Pick hyper's HTTP/2 or HTTP/1.1 server from the negotiated ALPN, HTTP/1.1 with upgrades. Do not use hyper-util's auto builder: it waits without limit for a client that sends nothing. Allow 10 seconds for HTTP/1.1 request headers.
 - Set `TCP_NODELAY`.
-- Keep the routes and both layers in the same order: `mark_grpc_web` outside `GrpcWebLayer`.
+- Keep `mark_grpc_web` outside `GrpcWebLayer`, and put both on the gRPC routes only. `GrpcWebLayer` answers 400 to any HTTP/1.1 request that is not grpc-web, so it must not cover the web UI or the WebSocket.
 - **Insert `TcpConnectInfo` into each request's extensions.** Login reads the client IP with `req.remote_addr()`. Without this it is `None` and the per-IP login limit stops working, with no error.
-- A failed handshake or connection is logged and must never stop the accept loop.
+- A failed handshake or connection must never stop the accept loop. Do not log it: port scans would fill the log. Log failures to accept.
 - `tls_config` returns a rustls config instead of tonic's. `valencermm-cli/tests/end_to_end.rs` calls both functions and changes with them.
 
-New dependency features: axum `ws`; hyper-util `server-auto`, `service`. The Agent port keeps tonic's server.
+New dependency features: axum `ws`; hyper `server`, `http2`. The Agent port keeps tonic's server.
 
 ### Contract (`operator.proto`)
 
