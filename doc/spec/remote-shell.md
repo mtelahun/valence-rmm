@@ -68,7 +68,7 @@ message RemoteShellFromAgent {
     Attach attach = 1;            // { string id = 1; }
     Started started = 2;          // { uint32 people_notified = 1; }  shell running; 0 = nobody signed in
     bytes output = 3;             // at most 16 KiB
-    Ended ended = 4;              // { EndReason reason = 1; optional int32 exit_code = 2; }
+    Ended ended = 4;              // { Reason reason = 1; optional int32 exit_code = 2; }
   }
 }
 
@@ -76,12 +76,11 @@ message RemoteShellToAgent {
   oneof message {
     bytes input = 1;              // at most 16 KiB
     Resize resize = 2;            // { uint32 cols = 1; uint32 rows = 2; }
-    End end = 3;                  // {}
   }
 }
 ```
 
-The Agent's `EndReason` values are `EXITED`, `NOTICE_FAILED`, `START_FAILED` and `CLOSED`.
+The Agent's `Reason` values are `EXITED`, `NOTICE_FAILED` and `START_FAILED`. The Server ends a shell by ending the call.
 
 ### Server side
 
@@ -109,7 +108,7 @@ New module `remote_shell.rs`. On `RemoteShellRequest`, spawn a task that calls `
 - Clamp sizes to 1 to 500 columns and 1 to 200 rows.
 - `tests/system_tool_scan.rs` looks for `Command::new(` only. Extend it to `CommandBuilder::new(`.
 
-**Windows: close the DLL search hole.** `portable-pty` tries to load `conpty.dll` by bare name before it uses the system's own (`src/win/psuedocon.rs`, `load_conpty`). Windows can search `PATH` for it, so a planted file could run as SYSTEM. Before any other work, call `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)`, and exit if it fails. `main` is `#[tokio::main]` today, which starts threads first, so make it a plain function that makes this call and then builds the runtime. This covers the whole Agent.
+**Windows: close the DLL search hole.** `portable-pty` tries to load `conpty.dll` by bare name before it uses the system's own (`src/win/psuedocon.rs`, `load_conpty`). Windows can search `PATH` for it, so a planted file could run as SYSTEM. Before any other work, call `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)`, and exit if it fails. `main` is `#[tokio::main]` today, which starts threads first, so make it a plain function that makes this call and then builds the runtime. This covers the whole Agent. Tried in a real service on Windows Server 2022 and 2025: a planted `conpty.dll` was loaded without this call and not with it.
 
 **Windows: support check.** `Hello.remote_shell` is true only if `kernel32.dll` exports `CreatePseudoConsole`. Check it ourselves: `portable-pty` panics on older versions.
 
@@ -117,7 +116,8 @@ New module `remote_shell.rs`. On `RemoteShellRequest`, spawn a task that calls `
 
 - Linux and macOS: close the PTY and send SIGHUP to the shell's process group; after 2 seconds, SIGKILL. A program that moved itself to its own session survives, as it does after SSH. The docs say so.
 - Windows: keep reading output while `ClosePseudoConsole` runs, on a different thread. Before Windows 11 24H2 it waits for output to be drained and can hang otherwise. After 2 seconds, use `commands::kill_tree`.
-- Losing the RPC, for any reason, ends the shell.
+- Losing the RPC, for any reason, ends the shell. The Agent's connection has HTTP/2 keep-alives, so a Server that disappears counts too.
+- After an ordinary `exit`, what the shell left running (`nohup`, background jobs) keeps running, as after SSH.
 - An Agent restart or update ends it too.
 
 ## Notices
@@ -131,21 +131,27 @@ Rule from [#417](https://github.com/mtelahun/valence-rmm/issues/417): a signed-i
 
 The username is Operator-chosen text. Remove control characters, limit it to 64 characters, and pass it as an argument or API value, never inside a script or shell string.
 
-**Who counts as signed in:** every user session, including locked, disconnected and SSH ones. Login screens and background service sessions do not count.
+**Who counts as signed in:** every user session, including locked, disconnected and SSH ones. These do not count:
+
+- Login screens and background service sessions.
+- An SSH connection without a terminal, such as a file transfer. Nobody is looking at it.
+- On Linux, what is left of a session after its login ended, such as `mosh` or a detached `tmux`.
+- SSH sessions on Windows, which Windows does not list.
 
 | OS | Find sessions | Show the notice |
 |---|---|---|
 | Windows | `WTSEnumerateSessionsW`: active or disconnected, with a username | `WTSSendMessageW` with `bWait` false and no timeout, so the box stays until it is dismissed |
 | Linux, desktop | `loginctl`, sessions of class `user` | `org.freedesktop.Notifications.Notify` on that user's bus, sent with `busctl` as that user; urgency critical |
-| Linux, text or SSH | The same list | `wall` |
-| macOS, desktop | **Prototype first** | `launchctl asuser` with an `osascript` dialog that does not block |
-| macOS, text or SSH | `who` | `wall` |
+| Linux, text or SSH | The same list | Written to the terminals its processes run on (from `/proc`) |
+| macOS, desktop | `who`, terminal `console` | `launchctl asuser` with an `osascript` dialog that does not block |
+| macOS, text or SSH | `who` | Written to that terminal |
 
-- **If a person is signed in and their notice fails, the shell does not start** (`NOTICE_FAILED`). "Fails" means the call returned an error or took over 5 seconds. The Agent cannot tell whether anyone read it.
+`wall` is not used: on Ubuntu 24.04 it reports success without reaching an SSH session whose terminal logind does not know.
+
+- **If a person is signed in and their notice fails, the shell does not start** (`NOTICE_FAILED`). The same goes when the Agent cannot find out who is signed in, for example on a Linux system without `loginctl`. "Fails" means the call returned an error or took over 5 seconds. The Agent cannot tell whether anyone read it.
 - **Someone who signs in during a shell** gets the start notice too. Check for new sessions every 10 seconds; if that notice fails, end the shell.
 - A failed end notice is logged. There is nothing left to stop.
 - One notice per person per shell. With several shells open, each has its own.
-- If the macOS prototype fails, macOS offers a Remote Shell only when nobody is signed in to the desktop.
 
 ## Operator port
 
@@ -208,9 +214,13 @@ RemoteShellState remote_shell = 30;
 | Server | `{"type":"started"}` |
 | Server | `{"type":"ended","reason":"exited","exit_code":0}`, then a normal close |
 
-A browser message over 64 KiB, unknown JSON or a frame before the first resize ends the shell. The page splits pastes into 16 KiB pieces; the Server splits larger input before passing it on.
+A browser message over 64 KiB or unknown JSON ends the shell, and so does another message before the first resize. The page splits pastes into 16 KiB pieces; the Server splits larger input before passing it on.
 
-**Backpressure.** Browsers do not slow a WebSocket down when the page falls behind, and xterm.js discards data past a 50 MB buffer. The Server stops reading from the Agent while more than 256 KiB is unacknowledged. The page acknowledges at least every 64 KiB, from xterm.js's write callback, and once more when it catches up. Input is never held back by output, so Ctrl+C works during a flood.
+**Backpressure.** Browsers do not slow a WebSocket down when the page falls behind, and xterm.js discards data past a 50 MB buffer. The Server stops reading from the Agent while more than 256 KiB is unacknowledged. The page acknowledges at least every 64 KiB, from xterm.js's write callback, and once more when it catches up. Input is never held back by output, so Ctrl+C works during a flood. For the same reason input the shell does not take is queued, up to 1 MiB; more ends the shell.
+
+**Windows needs an answering terminal.** ConPTY asks for the cursor position first and shows nothing until it is answered. xterm.js answers by itself.
+
+**Closing.** After its last message the Server waits up to 5 seconds for the browser to close. Closing first would reset the connection and could lose the end of the output.
 
 ## Ending and access
 
@@ -219,10 +229,12 @@ A browser message over 64 KiB, unknown JSON or a frame before the first resize e
 | The shell exits | `exited`, with the exit code |
 | The Operator clicks End or closes the page | `closed` |
 | The browser goes silent: a ping every 30 seconds, no pong for 90 | `connection_lost` |
-| The Agent's stream ends without `Ended` | `endpoint_lost` |
+| The Agent's stream ends without `Ended`, or the Endpoint is Offline at 3 checks in a row | `endpoint_lost` |
 | No input and no output for 30 minutes | `idle` |
 | Access lost: sign-out, session expiry, disabled, removed from the Environment, Endpoint Revoked or deleted | `access_lost` |
 | No attach or start in time, or the shell cannot start | `start_failed` |
+| A message the Server does not accept | `bad_message` |
+| Over 1 MiB of input waits for the shell | `input_overflow` |
 | A signed-in person could not be notified | `notice_failed` |
 | The ticket was never used | `not_opened` |
 
@@ -244,7 +256,7 @@ Both have the Operator as actor and the Endpoint as target, with its Environment
 
 If the Server stops while a shell is open, there is no end entry. The docs say so.
 
-**What this does not record:** the commands typed. The audit log keeps the text of Commands, but a Remote Shell leaves only who, where, when and how much. State this in `doc/security.md` and on the page itself.
+**What this does not record:** the commands typed. The shell may keep its own history on the Endpoint, as `bash` does for root. The audit log keeps the text of Commands, but a Remote Shell leaves only who, where, when and how much. State this in `doc/security.md` and on the page itself.
 
 ## Web UI
 
@@ -315,7 +327,7 @@ Vite gets a second entry. New dependencies: `@xterm/xterm`, `@xterm/addon-fit` (
 Three issues, each merged before the next. Do not release 2 without 3 finished.
 
 1. **Operator port listener.** No visible change. Tests 1 to 3.
-2. **Remote Shell in Server and Agent, with notices.** Starts with the macOS notice prototype. Tests 4 to 13.
+2. **Remote Shell in Server and Agent, with notices.** Tests 4 to 13.
 3. **Web page and docs.** Hand checks, then release.
 
 ## For the SaaS fork
@@ -331,8 +343,7 @@ It inherits this on its next vendor bump. Its differences:
 
 | Risk | Handling |
 |---|---|
-| macOS notice may not work from a root service | Prototype first; fallback above |
 | A Linux desktop with no notification service refuses shells while someone is signed in | Intended. Commands still work. The page names the reason |
 | Replacing the listener affects every Operator call | Ships alone, first |
 | `portable-pty` 0.9.0 dates from February 2025 | Small, and used by WezTerm; vendoring it is possible if it stalls |
-| ConPTY and the notices are untested in a Windows service | First task in issue 2 on Windows |
+| Locked and disconnected Windows sessions, and real Linux desktops, are not covered by automated checks | Hand checks before release |
