@@ -1,7 +1,9 @@
 //! ValenceRMM Agent.
 
 pub mod commands;
+pub mod notices;
 pub mod pairing;
+pub mod remote_shell;
 pub mod required_applications;
 pub mod self_update;
 pub mod service;

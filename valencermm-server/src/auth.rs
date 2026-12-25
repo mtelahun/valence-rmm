@@ -135,10 +135,24 @@ pub async fn authenticate<T>(pool: &PgPool, req: &Request<T>) -> Result<Operator
     let token = bearer(req)
         .or_else(|| {
             let web = req.extensions().get::<GrpcWeb>().is_some_and(|w| w.0);
-            web.then(|| session_cookie(req)).flatten()
+            web.then(|| cookie(req.metadata().as_ref())).flatten()
         })
         .ok_or_else(|| Status::unauthenticated("log in first"))?;
-    let token_hash = hash_secret(&token);
+    operator_of(pool, &token).await
+}
+
+/// Identifies the Operator of a WebSocket from the session cookie alone. Unlike a grpc-web call,
+/// any site's page can open one, so the caller must check `Origin` first.
+pub async fn authenticate_cookie(
+    pool: &PgPool,
+    headers: &axum::http::HeaderMap,
+) -> Result<Operator, Status> {
+    let token = cookie(headers).ok_or_else(|| Status::unauthenticated("log in first"))?;
+    operator_of(pool, &token).await
+}
+
+async fn operator_of(pool: &PgPool, token: &str) -> Result<Operator, Status> {
+    let token_hash = hash_secret(token);
     let row: Option<(Uuid, String, bool, Option<String>)> = sqlx::query_as(
         "SELECT o.id, o.username, o.is_admin, o.email FROM operator_sessions s JOIN operators o ON o.id = s.operator_id
          WHERE s.token_hash = $1 AND s.revoked_at IS NULL AND s.expires_at > now()
@@ -164,8 +178,8 @@ fn bearer<T>(req: &Request<T>) -> Option<String> {
     value.strip_prefix("Bearer ").map(str::to_owned)
 }
 
-fn session_cookie<T>(req: &Request<T>) -> Option<String> {
-    let cookies = req.metadata().get("cookie")?.to_str().ok()?;
+fn cookie(headers: &axum::http::HeaderMap) -> Option<String> {
+    let cookies = headers.get("cookie")?.to_str().ok()?;
     cookies
         .split(';')
         .filter_map(|c| c.trim().split_once('='))
@@ -215,7 +229,9 @@ mod tests {
     fn cookie_counts_only_on_grpc_web_calls() {
         let cookie = [("cookie", "theme=dark; valencermm_session=abc; x=y")];
         assert_eq!(bearer(&with(&cookie, true)), None);
-        assert_eq!(session_cookie(&with(&cookie, true)).as_deref(), Some("abc"));
+        let headers = with(&cookie, true);
+        let token = super::cookie(headers.metadata().as_ref());
+        assert_eq!(token.as_deref(), Some("abc"));
         assert!(is_grpc_web(&with(&cookie, true)));
         assert!(!is_grpc_web(&with(&cookie, false)));
         assert!(

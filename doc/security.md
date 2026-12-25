@@ -32,6 +32,15 @@ After Hello, an Agent at protocol 7 or later sends one install report per Sessio
 
 The Server never waits for an Agent to take a Command, a process list request, an update check request, an install, a cancel or an Agent update: when the connection has no room for the message, it is handled as if the Endpoint were Offline. Outcome acknowledgements are never waited for either: one that does not fit is dropped and sent again on the Agent's resend. A Session whose connection stays full for longer than the silence limit is ended, like a silent one, also when the Agent keeps sending. One Agent that stays connected but stops reading cannot hold up work for the others.
 
+### Remote Shells
+
+A Remote Shell is an interactive shell as root or SYSTEM, opened from the web UI by an Operator who may run Commands on the Endpoint. Nothing on the Endpoint listens for it: the Server asks over the open connection, and the Agent opens a second one, which the Server accepts only with that Endpoint's certificate.
+
+- **The browser's connection** is a WebSocket. It needs the session cookie, an `Origin` that is exactly this Server's address, and a ticket that works once, within 30 seconds and only for the login that asked for it.
+- **People signed in to the Endpoint are told** when a shell starts and ends, also when their screen is locked or they are connected over SSH, and so is anyone who signs in meanwhile. No setting turns this off. If someone cannot be told, or the Agent cannot find out who is signed in (on Linux it asks systemd's `loginctl`), the shell does not start, or ends. The Agent knows only that the message was handed over, not that anyone read it. Not told: an SSH connection without a terminal (such as a file transfer), an SSH session on a Windows Endpoint, and on Linux what outlives the login that started it (`mosh`, a detached `tmux`).
+- **A shell ends** when the Operator closes it or signs out, when their login expires (12 hours at most) or their access is taken away (within about 10 seconds), at once when the Endpoint is Revoked, when the Endpoint stays Offline, and after 30 minutes without input or output. An Endpoint has at most 5 at a time.
+- **On Windows** the Agent loads DLLs by name from the system directory only, so one planted in a `PATH` folder cannot run as SYSTEM.
+
 ### Operators
 
 The Operator port serves the web UI and the CLI over TLS with a certificate from a public CA. It speaks HTTP/2 and HTTP/1.1; gRPC itself, which the CLI uses, only over HTTP/2. A client has 10 seconds to finish the TLS handshake and, over HTTP/1.1, 10 seconds to send each request's headers. Passwords are stored as Argon2 hashes. Signing in gives a session token, stored on the Server only as a hash, that lasts 12 hours and ends at logout, on a password change or reset, or when the Operator is disabled.
@@ -55,6 +64,7 @@ Webhook URLs must be `https`. Before each post the Server resolves the host and 
 |---|---|---|
 | See Endpoints, Inventory, software, Samples, Alerts | all Environments | yes |
 | Run Commands (as root or SYSTEM) | yes | yes |
+| Open a Remote Shell (as root or SYSTEM) | yes | yes |
 | Install Updates, set the Update policy and Holds | yes | yes |
 | Install Software: start and cancel Software installs, and uninstalls, of winget applications (Windows), and package installs and uninstalls on Linux | yes | yes |
 | Create and revoke Pairing Tokens | yes | yes |
@@ -88,6 +98,8 @@ Everything is in Postgres, except the Agent CA in the state directory.
 | A request to hold an application after a pinned install (the Environment, Endpoint, Operator, winget id and version) | until the Hold is created, or the Environment or Operator is deleted; an install whose Endpoints never succeed leaves it stored |
 | Operators, password hashes, webhook URLs and secrets | until deleted |
 
+What is typed and shown in a Remote Shell is not stored on the Server: the Audit log has who opened it, from which address, on which Endpoint, how long it lasted, how many bytes passed, how many people were notified and why it ended. The shell itself may keep a history on the Endpoint, as `bash` does. If the Server stops while a shell is open, the entry for its end is missing.
+
 Command output can contain anything a script printed, including secrets. Treat the database and its backups as sensitive.
 
 ## Hardening checklist
@@ -106,7 +118,8 @@ Stated plainly, so you can decide whether they matter for you:
 
 - **No multi-factor sign-in, single sign-on or API keys.** Operators sign in with a username and password.
 - **One Server process.** Sign-in limits and live Sessions are held in that process's memory; restarting the Server clears the sign-in locks. Running several Server instances behind a load balancer is not supported.
-- **Broad Environment access.** There are no finer roles: an Operator in an Environment can run any Command on all of its Endpoints.
+- **Broad Environment access.** There are no finer roles: an Operator in an Environment can run any Command and open a Remote Shell on all of its Endpoints.
+- **A program can outlive its Remote Shell.** On Linux and macOS, one that leaves the shell's session (as with `setsid`) keeps running after the shell ends; so does one started with `nohup` when the Operator types `exit`.
 - **Scripts are global.** Every Operator can read every saved Script.
 - **The Pairing Token is on the command line.** The install one-liner contains it, so it can stay in shell history and be seen in the process list while it runs.
 - **The CA key is unencrypted on disk**, protected only by file permissions.

@@ -18,6 +18,7 @@ use valencermm_proto::agent::v1::{
 
 use crate::commands::{self, Outbox};
 use crate::pairing::host;
+use crate::remote_shell;
 use crate::self_update::{self, Updater};
 use crate::software_install::SoftwareInstaller;
 use crate::state::Paired;
@@ -32,7 +33,8 @@ use crate::update_install::{self, Installer};
 /// 7: reports its installs once per Session.
 /// 8: can install a pinned version of an application.
 /// 9: can install packages on Linux with apt or dnf.
-pub const PROTOCOL_VERSION: u32 = 9;
+/// 10: can run a Remote Shell, if its Hello says so.
+pub const PROTOCOL_VERSION: u32 = 10;
 /// Renew the certificate when it expires within this window.
 pub const RENEW_WITHIN: Duration = Duration::from_secs(30 * 86_400);
 const RENEW_CHECK_EVERY: Duration = Duration::from_secs(86_400);
@@ -81,16 +83,16 @@ fn jittered(backoff: Duration) -> Duration {
 }
 
 pub async fn connect(paired: &Paired) -> anyhow::Result<Channel> {
+    Ok(endpoint(paired)?.connect().await?)
+}
+
+/// The Server's Agent port, with this Agent's certificate.
+pub(crate) fn endpoint(paired: &Paired) -> anyhow::Result<tonic::transport::Endpoint> {
     let tls = ClientTlsConfig::new()
         .ca_certificate(Certificate::from_pem(&paired.ca_pem))
         .identity(Identity::from_pem(&paired.cert_pem, &paired.key_pem))
         .domain_name(host(&paired.config.server)?);
-    Ok(
-        Channel::from_shared(format!("https://{}", paired.config.server))?
-            .tls_config(tls)?
-            .connect()
-            .await?,
-    )
+    Ok(Channel::from_shared(format!("https://{}", paired.config.server))?.tls_config(tls)?)
 }
 
 /// One Session: Hello, then heartbeats at the Server's interval, until the stream ends.
@@ -108,6 +110,7 @@ pub async fn session_once(
         agent_version: env!("CARGO_PKG_VERSION").into(),
         protocol_version: PROTOCOL_VERSION,
         target: self_update::TARGET.into(),
+        remote_shell: remote_shell::supported(),
         // An error or 0 means the boot time is unreadable.
         boot_time: match sysinfo::System::boot_time().unwrap_or(0) {
             0 => None,
@@ -228,6 +231,10 @@ pub async fn session_once(
                     }
                     Some(server_message::Message::SoftwareInstallAck(ack)) => software_installer.acknowledge(&ack.id).await,
                     Some(server_message::Message::SoftwareInstallCancel(cancel)) => software_installer.cancel(&cancel.id),
+                    // On its own connection, apart from the Session.
+                    Some(server_message::Message::RemoteShell(req)) => {
+                        tokio::spawn(remote_shell::run(paired.dir.clone(), req, crate::notices::System));
+                    }
                     // Restarts the Agent on success; an error goes back on this Session.
                     Some(server_message::Message::AgentUpdate(req)) => {
                         tokio::spawn(updater.clone().request(client.clone(), req, tx.clone()));

@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
-use valencermm_agent::{pairing, service, session, software_install, state};
+use valencermm_agent::{pairing, remote_shell, service, session, software_install, state};
 
 #[derive(Parser)]
 #[command(version, about = "ValenceRMM Agent")]
@@ -43,8 +43,14 @@ enum Command {
     SoftwareInstallRun { id: String },
 }
 
+fn main() -> anyhow::Result<()> {
+    // Before anything else, the runtime's threads included, can load a DLL.
+    remote_shell::restrict_dll_search()?;
+    run()
+}
+
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn run() -> anyhow::Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Command::Pair {
