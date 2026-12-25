@@ -399,6 +399,10 @@ impl Shell {
     }
 }
 
+/// What sets the character encoding.
+#[cfg(any(unix, test))]
+const LOCALE: [&str; 3] = ["LC_ALL", "LC_CTYPE", "LANG"];
+
 fn shell_command() -> CommandBuilder {
     #[cfg(windows)]
     {
@@ -426,6 +430,15 @@ fn shell_command() -> CommandBuilder {
                 "/root"
             };
             command.env("HOME", home);
+        }
+        // Nor, often, a locale; without one the shell takes only ASCII.
+        if LOCALE.iter().all(|name| command.get_env(name).is_none()) {
+            let utf8 = if cfg!(target_os = "macos") {
+                "en_US.UTF-8"
+            } else {
+                "C.UTF-8"
+            };
+            command.env("LANG", utf8);
         }
         command
     }
@@ -547,10 +560,14 @@ mod tests {
     }
 
     fn start(notices: Fake) -> Test {
-        // Not the shell history and start-up files of whoever runs the tests.
-        static HOME: Once = Once::new();
-        HOME.call_once(|| {
+        // As in a system service, and not with the shell history and start-up files of whoever
+        // runs the tests.
+        static ENVIRONMENT: Once = Once::new();
+        ENVIRONMENT.call_once(|| {
             std::env::set_var("HOME", tempfile::tempdir().unwrap().keep());
+            for name in LOCALE {
+                std::env::remove_var(name);
+            }
         });
         let notices = std::sync::Arc::new(notices);
         let (to, inbound) = mpsc::channel(4);
@@ -651,12 +668,14 @@ mod tests {
         let mut t = start(Fake::default());
         assert_eq!(t.started().await, 0);
         let (echo, width) = if cfg!(windows) {
-            ("echo mark-$(40+2)", "echo w=$([Console]::WindowWidth)")
+            ("echo \"mérk-$(40+2)\"", "echo w=$([Console]::WindowWidth)")
         } else {
-            ("echo mark-$((40+2))", "echo w=$(stty size | cut -d' ' -f2)")
+            ("echo mérk-$((40+2))", "echo w=$(stty size | cut -d' ' -f2)")
         };
+        #[cfg(unix)]
+        assert!(shell_command().get_env("LANG").is_some());
         t.type_line(echo).await;
-        t.see("mark-42").await;
+        t.see("mérk-42").await;
         t.send(ToAgent::Resize(Resize {
             cols: 123,
             rows: 45,
