@@ -211,11 +211,7 @@ mod os {
     use super::*;
 
     pub async fn signed_in() -> anyhow::Result<Vec<Person>> {
-        Ok(tool("who", &[], "")
-            .await?
-            .lines()
-            .filter_map(person)
-            .collect())
+        Ok(tool("who", &[]).await?.lines().filter_map(person).collect())
     }
 
     /// The person behind a line of `who`: user, terminal and login time.
@@ -235,6 +231,8 @@ mod os {
             let uid = tool("id", &["-u", &p.user]).await?;
             let uid = uid.trim();
             let user = format!("#{uid}");
+            // Without a desktop osascript fails too, but only after a while.
+            tool("launchctl", &["print", &format!("gui/{uid}")]).await?;
             // The text is an argument of the script, never part of it.
             #[rustfmt::skip]
             let args = [
