@@ -107,7 +107,7 @@ async fn start(pool: PgPool) -> Rig {
     };
     tokio::spawn(operator_service::serve(
         api,
-        operator_service::tls_config(&cert.pem(), &key.serialize_pem()),
+        operator_service::tls_config(&cert.pem(), &key.serialize_pem()).unwrap(),
         operator_listener,
     ));
     operators::add_operator(&pool, "admin", PASSWORD, "admin@example.com")

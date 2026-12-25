@@ -34,7 +34,7 @@ The Server never waits for an Agent to take a Command, a process list request, a
 
 ### Operators
 
-The Operator port serves the web UI and the CLI over TLS with a certificate from a public CA. Passwords are stored as Argon2 hashes. Signing in gives a session token, stored on the Server only as a hash, that lasts 12 hours and ends at logout, on a password change or reset, or when the Operator is disabled.
+The Operator port serves the web UI and the CLI over TLS with a certificate from a public CA. It speaks HTTP/2 and HTTP/1.1; gRPC itself, which the CLI uses, only over HTTP/2. A client has 10 seconds to finish the TLS handshake and, over HTTP/1.1, 10 seconds to send each request's headers. Passwords are stored as Argon2 hashes. Signing in gives a session token, stored on the Server only as a hash, that lasts 12 hours and ends at logout, on a password change or reset, or when the Operator is disabled.
 
 - **Web UI:** the session is a cookie marked `HttpOnly`, `Secure` and `SameSite=Strict`, accepted only on the web UI's own requests. Pages are served with a Content Security Policy that allows only the Server's own scripts and forbids framing.
 - **CLI:** the session token is saved in `session.json` in the user's config directory, readable only by that user.

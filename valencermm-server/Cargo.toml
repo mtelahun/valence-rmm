@@ -29,7 +29,7 @@ clap = { version = "4.6.8", features = ["derive", "env"] }
 hex = "0.4.3"
 hmac = "0.13"
 http-body-util = "0.1.2"
-hyper = { version = "1.6", default-features = false, features = ["client", "http1"] }
+hyper = { version = "1.6", default-features = false, features = ["client", "http1", "http2", "server"] }
 hyper-util = { version = "0.1.17", default-features = false, features = ["tokio"] }
 lettre = { version = "0.11.24", default-features = false, features = ["builder", "smtp-transport", "tokio1", "tokio1-rustls", "ring", "webpki-roots"] }
 pem = "4.0.0"
