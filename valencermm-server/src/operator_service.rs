@@ -5647,6 +5647,21 @@ mod tests {
     }
 
     #[sqlx::test]
+    async fn remote_shells_are_for_the_web_ui_only(pool: PgPool) {
+        let (mut client, _) = start(pool).await;
+        let token = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let shell = StartRemoteShellRequest {
+            endpoint_id: Uuid::now_v7().to_string(),
+        };
+        let refused = client
+            .start_remote_shell(authed(shell, &token))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
+        assert!(refused.message().contains("web UI"));
+    }
+
+    #[sqlx::test]
     async fn browser_cookie_is_set_on_grpc_web_login_and_only_counts_on_grpc_web(pool: PgPool) {
         operators::add_operator(&pool, "admin", PASSWORD, "admin@example.com")
             .await

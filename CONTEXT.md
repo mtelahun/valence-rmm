@@ -45,8 +45,12 @@ An Operator's request to run something on an Endpoint, ending in a result. Comma
 _Avoid_: Job, task, action
 
 **Remote Shell**:
-An interactive shell as root or SYSTEM on an Online Endpoint, opened by an Operator who may run Commands there. Everyone signed in to the Endpoint is told when it starts and ends; without that it does not run. What is typed and shown is not kept, only who opened it, when and why it ended.
-_Avoid_: Console, terminal, remote control
+An interactive shell an Operator runs on one Online Endpoint from the web UI, as root or SYSTEM. It ends when the Operator closes it or loses the connection or access. Not a Command: nothing typed or shown is stored.
+_Avoid_: Terminal, console, SSH, session
+
+**Notice**:
+The message a person signed in to an Endpoint gets when remote control of it starts or ends. No setting turns it off.
+_Avoid_: Notification (that goes to an Operator), alert, prompt
 
 **Script**:
 A named interpreter, body and timeout saved on the Server, global to all Environments, that an Operator can run as a Command by name. Only Admins write Scripts; every Operator can read them, so they must not hold secrets. Commands record the Script's name, not a link, so deleting a Script keeps them.

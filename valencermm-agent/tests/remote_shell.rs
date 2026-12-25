@@ -225,8 +225,8 @@ impl Rig {
             .unwrap()
     }
 
-    /// One call as the web UI makes it (or, not `web`, as the CLI would). Returns the cookie the
-    /// response sets and the message, or the gRPC status code.
+    /// One call as the web UI makes it. Returns the cookie the response sets and the message, or
+    /// the gRPC status code.
     async fn call<T: prost::Message + Default>(
         &self,
         method: &str,
@@ -567,6 +567,19 @@ async fn a_refused_start_leaves_no_trace(pool: PgPool) {
         Some(FAILED_PRECONDITION)
     );
     assert_eq!(refused(&cookie, offline.id).await.err(), Some(UNAVAILABLE));
+
+    let revoked = rig.agent().await;
+    let revoke = RevokeEndpointRequest {
+        id: revoked.id.to_string(),
+    };
+    rig.call::<valencermm_proto::operator::v1::RevokeEndpointResponse>(
+        "RevokeEndpoint",
+        &cookie,
+        revoke,
+    )
+    .await
+    .unwrap();
+    assert!(refused(&cookie, revoked.id).await.is_err());
 
     let (id, member) = rig.member("ann").await;
     rig.sql("DELETE FROM environment_members WHERE operator_id = $1", id)
