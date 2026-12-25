@@ -4926,38 +4926,96 @@ fn header(value: &str) -> Result<MetadataValue<tonic::metadata::Ascii>, Status> 
 }
 
 /// TLS for the Operator port, from a certificate (a public CA's, per the trust decision).
-pub fn tls_config(cert_pem: &str, key_pem: &str) -> tonic::transport::ServerTlsConfig {
-    tonic::transport::ServerTlsConfig::new()
-        .identity(tonic::transport::Identity::from_pem(cert_pem, key_pem))
+pub fn tls_config(cert_pem: &str, key_pem: &str) -> anyhow::Result<rustls::ServerConfig> {
+    use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
+    let certs =
+        CertificateDer::pem_slice_iter(cert_pem.as_bytes()).collect::<Result<Vec<_>, _>>()?;
+    let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes())?;
+    let mut config = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)?;
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(config)
 }
 
 /// The Operator gRPC service, with the embedded web UI behind it for every other path.
-fn web_routes(api: OperatorApi) -> tonic::service::Routes {
+/// The grpc-web mark goes outside tonic-web, which rewrites the content type. Neither layer covers
+/// the web UI: tonic-web refuses every HTTP/1.1 request that is not grpc-web.
+fn web_routes(api: OperatorApi) -> axum::Router {
     use valencermm_proto::operator::v1::operator_service_server::OperatorServiceServer;
     tonic::service::Routes::new(OperatorServiceServer::new(api))
         .into_axum_router()
-        .fallback(crate::web_ui::serve)
-        .into()
-}
-
-/// Serves the Operator port on `listener`: TLS (HTTP/2 via ALPN, which browsers use), grpc-web, and the
-/// grpc-web mark (outside tonic-web, which rewrites the content type) that the cookie rule needs.
-/// No CORS layer: only same-origin pages (the embedded web UI) can call it from a browser.
-pub async fn serve(
-    api: OperatorApi,
-    tls: tonic::transport::ServerTlsConfig,
-    listener: tokio::net::TcpListener,
-) -> anyhow::Result<()> {
-    tonic::transport::Server::builder()
-        .tls_config(tls)?
+        .layer(tonic_web::GrpcWebLayer::new())
         .layer(tower::util::MapRequestLayer::new(|req| {
             auth::mark_grpc_web(req)
         }))
-        .layer(tonic_web::GrpcWebLayer::new())
-        .add_routes(web_routes(api))
-        .serve_with_incoming(tonic::transport::server::TcpIncoming::from(listener))
-        .await?;
-    Ok(())
+        .fallback(crate::web_ui::serve)
+}
+
+/// How long a client may take over its TLS handshake, and over an HTTP/1.1 request's headers.
+const CLIENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Serves the Operator port on `listener`: gRPC, grpc-web and the web UI over TLS, as HTTP/2 or, for
+/// connections that will be upgraded, HTTP/1.1. tonic's own server cannot do upgrades.
+/// No CORS layer: only same-origin pages (the embedded web UI) can call it from a browser.
+pub async fn serve(
+    api: OperatorApi,
+    tls: rustls::ServerConfig,
+    listener: tokio::net::TcpListener,
+) -> anyhow::Result<()> {
+    let app = web_routes(api);
+    let tls = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+    loop {
+        match listener.accept().await {
+            Ok((tcp, _)) => {
+                tokio::spawn(serve_connection(app.clone(), tls.clone(), tcp));
+            }
+            Err(e) => {
+                // Such as too many open files: wait for some to close instead of spinning.
+                eprintln!("Operator port: cannot accept a connection: {e}");
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        }
+    }
+}
+
+/// Serves one connection until it closes. Its errors are the client's (a port scan, a dropped
+/// connection), so they are not logged.
+async fn serve_connection(
+    app: axum::Router,
+    tls: tokio_rustls::TlsAcceptor,
+    tcp: tokio::net::TcpStream,
+) {
+    use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+    use tower::ServiceExt;
+
+    let _ = tcp.set_nodelay(true);
+    // What `Request::remote_addr` reads; the login limiter depends on it.
+    let peer = tonic::transport::server::TcpConnectInfo {
+        local_addr: tcp.local_addr().ok(),
+        remote_addr: tcp.peer_addr().ok(),
+    };
+    let Ok(Ok(stream)) = tokio::time::timeout(CLIENT_TIMEOUT, tls.accept(tcp)).await else {
+        return;
+    };
+    let http2 = stream.get_ref().1.alpn_protocol() == Some(b"h2");
+    let service = hyper::service::service_fn(move |mut req: hyper::Request<_>| {
+        req.extensions_mut().insert(peer.clone());
+        app.clone().oneshot(req)
+    });
+    let io = TokioIo::new(stream);
+    if http2 {
+        let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+            .serve_connection(io, service)
+            .await;
+    } else {
+        let _ = hyper::server::conn::http1::Builder::new()
+            .timer(TokioTimer::new())
+            .header_read_timeout(CLIENT_TIMEOUT)
+            .serve_connection(io, service)
+            .with_upgrades()
+            .await;
+    }
 }
 
 #[cfg(test)]
@@ -5070,7 +5128,7 @@ mod tests {
         };
         tokio::spawn(serve(
             api,
-            tls_config(&cert.pem(), &key.serialize_pem()),
+            tls_config(&cert.pem(), &key.serialize_pem()).unwrap(),
             listener,
         ));
         operators::add_operator(&pool, "admin", PASSWORD, "admin@example.com")

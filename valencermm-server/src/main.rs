@@ -173,7 +173,7 @@ async fn main() -> anyhow::Result<()> {
             let operator_tls = operator_service::tls_config(
                 &std::fs::read_to_string(&operator_cert)?,
                 &std::fs::read_to_string(&operator_key)?,
-            );
+            )?;
             let agent_server = tonic::transport::Server::builder()
                 .tls_config(agent_service::tls_config(&ca, agent_names)?)?
                 .add_service(AgentServiceServer::new(agent_service::AgentApi {
