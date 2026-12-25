@@ -11,8 +11,9 @@ For Operators: how to do things, in the web UI and with the `valencermm` CLI. Re
 5. [Monitoring and Alerts](guide/monitoring-and-alerts.md): Samples, watched services, Alert kinds, thresholds, handling Alerts
 6. [Notifications](guide/notifications.md): recipients, email, webhooks
 7. [Commands and Scripts](guide/commands-and-scripts.md): run scripts on one Endpoint or an Environment, saved Scripts
-8. [Operators and access](guide/operators-and-access.md): roles, Operators, membership, passwords, the Audit log
-9. [Agent updates](guide/agent-updates.md): update Agents from the Server
+8. [Remote Shell](guide/remote-shell.md): an interactive shell on one Endpoint
+9. [Operators and access](guide/operators-and-access.md): roles, Operators, membership, passwords, the Audit log
+10. [Agent updates](guide/agent-updates.md): update Agents from the Server
 
 ## Running the Server
 

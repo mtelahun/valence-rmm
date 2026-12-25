@@ -2,7 +2,7 @@ import { Fragment } from "preact";
 import { useEffect, useState } from "preact/hooks";
 import { timestampDate, timestampFromDate, type Timestamp } from "@bufbuild/protobuf/wkt";
 import { Interpreter, RebootPolicy, RebootRequired, RequiredApplicationState, ServiceStatus, SoftwareInstallAction, SoftwareInstallResultKind, SoftwareUpdatesState, UpdateResultStatus, UpdateSelection, type ProcessInfo, type Sample, type SoftwareInstallResult, type SoftwareItem } from "./gen/valencermm/common/v1/common_pb";
-import { AgentUpdateStatus, BehindReason, CommandStatus, ComplianceState, HoldOs, ScheduledRunState, SoftwareInstallStatus, UpdateInstallRebootState, UpdateInstallStatus, type AgentRelease, type CommandRecord, type Endpoint, type Environment, type Hold, type ScheduledWindow, type ListPendingUpdatesResponse, type ListSoftwareUpdatesResponse, type SoftwareInstallRecord, type UpdateInstallRecord } from "./gen/valencermm/operator/v1/operator_pb";
+import { AgentUpdateStatus, BehindReason, CommandStatus, ComplianceState, HoldOs, RemoteShellState, ScheduledRunState, SoftwareInstallStatus, UpdateInstallRebootState, UpdateInstallStatus, type AgentRelease, type CommandRecord, type Endpoint, type Environment, type Hold, type ScheduledWindow, type ListPendingUpdatesResponse, type ListSoftwareUpdatesResponse, type SoftwareInstallRecord, type UpdateInstallRecord } from "./gen/valencermm/operator/v1/operator_pb";
 import { all, api, COMPLIANCE_LABELS, message, needsLogin, PERCENT_ERROR, SCHEDULED_RUN_LABELS, THRESHOLD_ERROR, thresholdMinutes, thresholdPercent, when } from "./api";
 
 const RANGES: [number, string][] = [
@@ -105,6 +105,7 @@ export function EndpointDetail({ id, tab = "overview", onSessionEnded }: { id: s
           </span>
         </h2>
         <div class="actions">
+          {!endpoint.revoked && <RemoteShellButton endpoint={endpoint} />}
           {!endpoint.revoked && <button onClick={revoke}>Revoke</button>}
           <button class="danger" onClick={remove}>
             Delete
@@ -151,6 +152,28 @@ function ago(ts: Timestamp): string {
   const s = Math.max(0, Math.floor((Date.now() - ms(ts)) / 1000));
   const [n, unit] = s < 60 ? [s, "second"] : s < 3600 ? [Math.floor(s / 60), "minute"] : s < 86400 ? [Math.floor(s / 3600), "hour"] : [Math.floor(s / 86400), "day"];
   return `${n} ${unit}${n === 1 ? "" : "s"} ago`;
+}
+
+function RemoteShellButton({ endpoint }: { endpoint: Endpoint }) {
+  const unavailable = {
+    [RemoteShellState.AVAILABLE]: "",
+    [RemoteShellState.UNSPECIFIED]: "Offline",
+    [RemoteShellState.OFFLINE]: "Offline",
+    [RemoteShellState.AGENT_TOO_OLD]: "Update the Agent to use Remote Shell",
+    [RemoteShellState.OS_TOO_OLD]: "Needs Windows 10 1809 or Server 2019",
+  }[endpoint.remoteShell];
+  return (
+    <>
+      {unavailable && <span id="no-remote-shell" class="muted">{unavailable}</span>}
+      <button
+        disabled={!!unavailable}
+        aria-describedby={unavailable ? "no-remote-shell" : undefined}
+        onClick={() => window.open(`/remote-shell.html#${endpoint.id}`, "_blank", "noopener")}
+      >
+        Remote shell
+      </button>
+    </>
+  );
 }
 
 function Compliance({ endpoint }: { endpoint: Endpoint }) {
