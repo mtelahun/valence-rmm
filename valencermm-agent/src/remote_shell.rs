@@ -5,7 +5,6 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use anyhow::Context;
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{sleep, timeout};
@@ -317,7 +316,10 @@ impl Shell {
         let (input, mut input_rx) = mpsc::channel::<Vec<u8>>(4);
         let (exited_tx, exited) = oneshot::channel();
         #[cfg(unix)]
-        let fd = pair.master.as_raw_fd().context("the terminal has no fd")?;
+        let fd = pair
+            .master
+            .as_raw_fd()
+            .ok_or_else(|| anyhow::anyhow!("the terminal has no fd"))?;
         #[cfg(unix)]
         // SAFETY: `fd` is open; the reader thread owns and closes the duplicate.
         let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()?;
