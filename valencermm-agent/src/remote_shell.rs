@@ -782,6 +782,32 @@ mod tests {
         t.done().await;
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_dll_planted_in_a_path_folder_is_not_loaded() {
+        use windows_sys::Win32::Foundation::{ERROR_BAD_EXE_FORMAT, ERROR_MOD_NOT_FOUND};
+        use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
+        let load = || {
+            // SAFETY: the name is NUL-terminated.
+            let dll = unsafe { LoadLibraryW(windows_sys::w!("valencermm-planted.dll")) };
+            assert!(dll.is_null());
+            std::io::Error::last_os_error().raw_os_error().unwrap() as u32
+        };
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("valencermm-planted.dll"), "not a DLL").unwrap();
+        let mut path = std::env::var_os("PATH").unwrap();
+        path.push(";");
+        path.push(dir.path());
+        std::env::set_var("PATH", path);
+        assert_eq!(
+            load(),
+            ERROR_BAD_EXE_FORMAT,
+            "found, without the protection"
+        );
+        restrict_dll_search().unwrap();
+        assert_eq!(load(), ERROR_MOD_NOT_FOUND);
+    }
+
     #[test]
     fn a_name_cannot_disguise_the_notice() {
         assert_eq!(shown_name("a\"$(id)`x`"), "a\"$(id)`x`"); // Never in a shell or script.

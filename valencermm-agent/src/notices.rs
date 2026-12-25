@@ -89,34 +89,47 @@ mod os {
     use super::*;
 
     pub async fn signed_in() -> anyhow::Result<Vec<Person>> {
-        let list = tool("loginctl", &["list-sessions", "--no-legend"], "").await?;
         let mut people = Vec::new();
-        for id in list.lines().filter_map(|l| l.split_whitespace().next()) {
-            let show = ["show-session", id, "-p", "Id,Name,Class,Type,State"];
-            // One that ended since the list was made is no error; a broken loginctl was one above.
-            if let Ok(properties) = tool("loginctl", &show, "").await {
-                people.extend(person(&properties));
+        for id in sessions().await? {
+            // Not `-p Id,Name`, which prints nothing.
+            #[rustfmt::skip]
+            let show = [
+                "show-session", &id, "-p", "Id", "-p", "Name", "-p", "Class", "-p", "Type", "-p", "State",
+            ];
+            match tool("loginctl", &show, "").await.and_then(|p| person(&p)) {
+                Ok(person) => people.extend(person),
+                // It may have ended since the list was made. Otherwise someone may go untold.
+                Err(e) if sessions().await?.contains(&id) => return Err(e),
+                Err(_) => {}
             }
         }
         Ok(people)
     }
 
+    async fn sessions() -> anyhow::Result<Vec<String>> {
+        let list = tool("loginctl", &["list-sessions", "--no-legend"], "").await?;
+        let ids = list.lines().filter_map(|l| l.split_whitespace().next());
+        Ok(ids.map(str::to_owned).collect())
+    }
+
     /// The person behind a `loginctl show-session`, unless it is a login screen, a background
     /// session or one already signed out.
-    pub(super) fn person(properties: &str) -> Option<Person> {
+    pub(super) fn person(properties: &str) -> anyhow::Result<Option<Person>> {
         let get = |key: &str| {
             properties
                 .lines()
                 .find_map(|l| l.strip_prefix(key)?.strip_prefix('='))
-                .unwrap_or_default()
+                .with_context(|| format!("loginctl shows no {key}"))
+        };
+        let (class, state) = (get("Class")?, get("State")?);
+        let person = Person {
+            session: get("Id")?.to_owned(),
+            user: get("Name")?.to_owned(),
+            desktop: matches!(get("Type")?, "x11" | "wayland" | "mir"),
         };
         // `user`, and `user-early` for one that may sign in while the system starts.
-        let user = get("Class") == "user" || get("Class").starts_with("user-");
-        (user && get("State") != "closing").then(|| Person {
-            session: get("Id").to_owned(),
-            user: get("Name").to_owned(),
-            desktop: matches!(get("Type"), "x11" | "wayland" | "mir"),
-        })
+        let user = class == "user" || class.starts_with("user-");
+        Ok((user && state != "closing").then_some(person))
     }
 
     pub async fn notify(people: &[Person], text: &str) -> anyhow::Result<()> {
@@ -305,6 +318,7 @@ mod tests {
             super::os::person(&format!(
                 "Id=3\nName=ann\nType={kind}\nClass={class}\nState={state}\n"
             ))
+            .unwrap()
         };
         assert!(person("user", "wayland", "active").unwrap().desktop);
         // Locked or switched away from: `online`.
@@ -314,6 +328,8 @@ mod tests {
             assert_eq!(person(class, "wayland", "active"), None, "{class}");
         }
         assert_eq!(person("user", "tty", "closing"), None);
+        // Not "nobody": someone would go untold.
+        assert!(super::os::person("").is_err());
     }
 
     #[cfg(target_os = "macos")]
