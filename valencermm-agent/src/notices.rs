@@ -148,7 +148,7 @@ mod os {
             // timeout 0 is never: it stays until dismissed.
             #[rustfmt::skip]
             let args = [
-                "-u", &p.user, "--", "env", &bus, "busctl", "--user", "call",
+                "-u", &p.user, "--", "env", &bus, "busctl", "--user", "--", "call",
                 "org.freedesktop.Notifications", "/org/freedesktop/Notifications",
                 "org.freedesktop.Notifications", "Notify", "susssasa{sv}i",
                 "ValenceRMM", "0", "dialog-warning", "ValenceRMM", &body,
