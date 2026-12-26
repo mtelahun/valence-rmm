@@ -3,7 +3,7 @@
 Step 1 of remote control: the connection between Agent and browser, and the Remote Shell that uses it.
 
 - Decisions: [the map](https://github.com/mtelahun/valence-rmm/issues/409), mainly [the method](https://github.com/mtelahun/valence-rmm/issues/416), [notices](https://github.com/mtelahun/valence-rmm/issues/417) and [transport](https://github.com/mtelahun/valence-rmm/issues/414).
-- Written against `origin/main` at `1e2127a` (v0.5.0). No code has been written.
+- Written against `origin/main` at `1e2127a` (v0.5.0). Released in 0.6.0.
 
 ## What it does
 

@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.6.0 - 2026-12-26
+
+### Upgrading
+
+- Remote Shell needs the Agent at this version, and on Windows also Windows 10 1809 or Server
+  2019, or later. Other Agents keep working with this Server.
+- After the upgrade, every Operator who may run Commands on an Endpoint may also open a Remote
+  Shell on it. No setting turns this off.
+- A reverse proxy in front of the Operator port must pass WebSocket upgrades and keep the
+  browser's `Host` header for Remote Shell to work: see [doc/deploy.md](doc/deploy.md).
+
+### Added
+
+- Remote Shell: an interactive shell as root or SYSTEM on an Online Endpoint, in a browser tab.
+  **Remote shell** on the Endpoint's page opens it; the CLI has none. See
+  [the guide](doc/guide/remote-shell.md).
+- Everyone signed in to the Endpoint gets a notice when a Remote Shell starts and ends. If
+  someone cannot be told, it does not start. [doc/security.md](doc/security.md) lists who is not
+  told, such as people connected to a Windows Endpoint over SSH.
+- The Audit log records who opened a Remote Shell, from which address, how long it lasted and why
+  it ended. What is typed and shown is not recorded.
+
+### Changed
+
+- The Operator port also speaks HTTP/1.1, which WebSockets need. gRPC still needs HTTP/2.
+
 ## 0.5.0 - 2026-12-20
 
 ### Upgrading
