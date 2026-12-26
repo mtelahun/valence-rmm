@@ -4,7 +4,7 @@ Open source remote monitoring and management (RMM). A central Server watches and
 
 ![The Overview tab of an Endpoint in the web UI](doc/endpoint-overview.png)
 
-**Status:** version 0.5.0. ValenceRMM is early software: it is used, but not yet production-hardened. Read [CHANGELOG.md](CHANGELOG.md) before upgrading.
+**Status:** version 0.6.0. ValenceRMM is early software: it is used, but not yet production-hardened. Read [CHANGELOG.md](CHANGELOG.md) before upgrading.
 
 ## The pieces
 
@@ -23,6 +23,7 @@ Open source remote monitoring and management (RMM). A central Server watches and
 - **Updates and patching.** Pending and security Updates on Linux (apt, dnf) and Windows. Install them on one Endpoint, with a reboot policy, or let an Environment's Update policy install them in scheduled windows. Holds keep chosen packages back. Each Endpoint shows whether it is Compliant or Behind.
 - **Monitoring and alerts.** CPU, memory, disk and network charts, an on-demand process list and watched services. Alerts for offline Endpoints, high CPU or memory, almost-full disks, stopped services, Endpoints Behind on Updates and Endpoints not back after a reboot, sent by email or webhook (Slack, Teams or signed JSON).
 - **Commands.** Run a script (sh, bash, PowerShell or cmd) on one Endpoint or across an Environment, and see each result.
+- **Remote Shell.** Open an interactive shell as root or SYSTEM on an Online Endpoint, in the browser. Everyone signed in to that Endpoint is told.
 - **Agent updates.** Push a new Agent release from the Server to one Endpoint or a whole Environment.
 - **Organisation and access.** Environments group Endpoints; Tags label them. Operators belong to Environments; Admins manage everything. Every change is recorded in an Audit log.
 
