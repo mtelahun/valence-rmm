@@ -6,7 +6,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use windows::core::{w, Interface, PCWSTR};
+use windows::core::{w, Interface, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::*;
@@ -14,6 +14,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::RemoteDesktop::*;
 use windows::Win32::System::StationsAndDesktops::*;
 use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
 use windows::Win32::UI::HiDpi::{
@@ -29,6 +30,8 @@ static OUT: Mutex<()> = Mutex::new(());
 static LOCAL_MOUSE: AtomicU64 = AtomicU64::new(0);
 static BANNER: AtomicIsize = AtomicIsize::new(0);
 static READ_US: AtomicU64 = AtomicU64::new(0);
+/// Pictures the viewer has not confirmed; -1 until it accepts being sent pictures unasked.
+static AHEAD: AtomicI32 = AtomicI32::new(-1);
 static SECURE: AtomicBool = AtomicBool::new(false);
 /// The captured screen's place on the virtual desktop.
 static LEFT: AtomicI32 = AtomicI32::new(0);
@@ -212,6 +215,9 @@ fn release_all() {
 }
 
 fn key(keysym: u32, code: u32, down: bool) {
+    if SECURE.load(SeqCst) {
+        return; // The lock screen would accept it.
+    }
     let mut flags = KEYBD_EVENT_FLAGS(0);
     let scan = if code != 0 {
         flags |= KEYEVENTF_SCANCODE;
@@ -230,7 +236,7 @@ fn key(keysym: u32, code: u32, down: bool) {
 }
 
 fn pointer(before: u8, buttons: u8, x: u16, y: u16) {
-    if since_start() - LOCAL_MOUSE.load(SeqCst) < 1000 {
+    if SECURE.load(SeqCst) || since_start() - LOCAL_MOUSE.load(SeqCst) < 1000 {
         return; // The person's own movement comes first.
     }
     let metric = |m| unsafe { GetSystemMetrics(m) };
@@ -313,6 +319,7 @@ fn rfb(mut r: Bytes) -> anyhow::Result<()> {
     init.extend([32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0, 0, 0, 0, 5]);
     init.extend(b"proto");
     send(b'O', &init);
+    send(b'O', &[150]);
 
     let mut buttons = 0;
     loop {
@@ -338,6 +345,16 @@ fn rfb(mut r: Bytes) -> anyhow::Result<()> {
                 let b = take::<5>(&mut r)?;
                 pointer(buttons, b[0], be16(&b[1..]), be16(&b[3..]));
                 buttons = b[0];
+            }
+            150 => {
+                let on = take::<9>(&mut r)?[0] != 0;
+                log(format!("sending ahead: {on}"));
+                AHEAD.store(if on { 0 } else { -1 }, SeqCst);
+            }
+            248 => {
+                let b = take::<8>(&mut r)?;
+                io::copy(&mut (&mut r).take(b[7] as u64), &mut io::sink())?;
+                AHEAD.fetch_sub(1, SeqCst);
             }
             6 => {
                 let n = be32(&take::<7>(&mut r)?[3..]) as i32;
@@ -557,8 +574,26 @@ fn join(a: &RECT, b: &RECT) -> RECT {
     }
 }
 
+/// Whether this session is unlocked. Windows 11 draws the lock screen on the ordinary desktop,
+/// so the desktop's name alone does not show it.
+fn unlocked() -> bool {
+    unsafe {
+        let (mut p, mut bytes) = (PWSTR::null(), 0);
+        if WTSQuerySessionInformationW(
+            None, WTS_CURRENT_SESSION, WTSSessionInfoEx, &mut p, &mut bytes).is_err() {
+            return false;
+        }
+        let flags = (*(p.0 as *const WTSINFOEXW)).Data.WTSInfoExLevel1.SessionFlags;
+        WTSFreeMemory(p.0.cast());
+        flags == 1
+    }
+}
+
 /// Whether the desktop that shows is one this program may see.
 fn own_desktop() -> bool {
+    if !unlocked() {
+        return false;
+    }
     unsafe {
         let Ok(d) = OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS) else {
             return false;
@@ -629,7 +664,8 @@ unsafe fn capture(wanted: Arc<Wanted>, size: std::sync::mpsc::Sender<(u16, u16)>
         if w.1 {
             changed = vec![s.whole()];
         }
-        if !w.0 || changed.is_empty() || last.elapsed() < Duration::from_millis(50) {
+        let ahead = AHEAD.load(SeqCst);
+        if !(w.0 || (0..3).contains(&ahead)) || changed.is_empty() || last.elapsed() < Duration::from_millis(50) {
             continue;
         }
         *w = (false, false);
@@ -641,7 +677,11 @@ unsafe fn capture(wanted: Arc<Wanted>, size: std::sync::mpsc::Sender<(u16, u16)>
             continue;
         }
         match s.picture(&tidy(std::mem::take(&mut changed), s.whole()), first) {
-            Ok(p) => {
+            Ok(mut p) => {
+                if ahead >= 0 {
+                    p.extend([248, 0, 0, 0, 0x80, 0, 0, 1, 1, 0]);
+                    AHEAD.fetch_add(1, SeqCst);
+                }
                 send(b'O', &p);
                 if let Some(t) = hidden.take() {
                     log(format!("picture back; screen was hidden {:?}", t.elapsed()));
