@@ -95,7 +95,7 @@ Run on 2026-12-26 on a Windows 11 Home VM (build 26300, one 2-core processor, 4 
 Also learned:
 
 - **An Operator cannot answer the Prompt:** two remote clicks on its buttons did nothing. The same probably holds for Notices, which use the same call, but was not tried.
-- **The Prompt opens without the keyboard focus**, so Enter does not answer it by accident. The person has to click it or switch to it.
+- **The Prompt sometimes takes the keyboard focus** and sometimes does not. A later test of the Remote Shell Prompt showed that a typed Y then answers a Yes/No box, so it needs OK and Cancel, which have no letter keys.
 - **Prompts wait for each other:** a second one shows only after the first is closed, and its 30 seconds start then. The Agent needs its own 30-second limit from the moment it asks.
 - **The Prompt also appears over a UAC prompt.**
 - **With an administrator's window in front, all remote input is ignored**, even the Windows key and clicks on the taskbar, and `SendInput` reports no error. Only the person can move that window away.
