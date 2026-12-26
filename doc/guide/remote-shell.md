@@ -35,12 +35,12 @@ By default a Remote Shell starts without asking. To require a yes, turn on a Pro
 
 Either one is enough. A change applies to the next Remote Shell.
 
-Everyone signed in at a desktop is asked at once, with your username. The first answer decides, and No is the default button. The shell does not start when:
+Everyone signed in at a desktop is asked at once, with your username. The first answer decides, and No (**Cancel** on Windows, where **OK** means yes) is the default button. The shell does not start when:
 
 - the answer is No, or nobody answers within 30 seconds. A locked Windows PC usually ends this way.
 - someone is signed in but cannot be asked. This is so for people signed in only over SSH or at a text terminal, and for everyone on Linux: a Linux Agent cannot ask yet.
 
-If you cancel while waiting, the question stays on a Windows screen for up to 30 seconds, and answering it does nothing. Ask again only after that: a new question waits behind it.
+If you cancel while waiting, the question stays on a Windows screen for up to 30 seconds, and answering it does nothing. A new question waits behind it, and also behind a Notice that nobody has closed yet, so it can time out without being seen.
 
 When nobody is signed in there is nobody to ask, and the shell starts.
 

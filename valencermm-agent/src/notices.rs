@@ -445,9 +445,11 @@ mod os {
 
     fn ask_and_wait(session: u32, question: &str) -> anyhow::Result<Answer> {
         let title: Vec<u16> = "ValenceRMM".encode_utf16().collect();
-        let text: Vec<u16> = question.encode_utf16().collect();
+        let text = format!("{question}\n\nOK allows it. Cancel refuses.");
+        let text: Vec<u16> = text.encode_utf16().collect();
         let mut answer = 0;
-        // No is the default, so a stray Enter allows nothing.
+        // It takes the keyboard from whoever is typing. Not Yes and No, where a Y answers; Cancel
+        // is the default, so Enter and Space refuse.
         // SAFETY: the lengths are the strings' sizes in bytes; `answer` is valid.
         let ok = unsafe {
             WTSSendMessageW(
@@ -457,7 +459,7 @@ mod os {
                 size_of_val(&title[..]) as u32,
                 text.as_ptr(),
                 size_of_val(&text[..]) as u32,
-                MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND | MB_TOPMOST,
+                MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND | MB_TOPMOST,
                 ANSWER_WITHIN.as_secs() as u32,
                 &mut answer,
                 1,
@@ -465,8 +467,8 @@ mod os {
         };
         anyhow::ensure!(ok != 0, std::io::Error::last_os_error());
         Ok(match answer {
-            IDYES => Answer::Yes,
-            IDNO => Answer::No,
+            IDOK => Answer::Yes,
+            IDCANCEL => Answer::No,
             _ => Answer::None,
         })
     }
