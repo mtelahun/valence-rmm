@@ -111,7 +111,7 @@ function App() {
         </div>
       </header>
       {detailId ? (
-        <EndpointDetail id={detailId} tab={detailTab} onSessionEnded={endSession} />
+        <EndpointDetail isAdmin={isAdmin} id={detailId} tab={detailTab} onSessionEnded={endSession} />
       ) : envRoute ? (
         <Environments isAdmin={isAdmin} selected={envRoute[1] ?? ""} tab={envRoute[2]} onSessionEnded={endSession} />
       ) : hash === "#/alerts" ? (

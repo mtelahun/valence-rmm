@@ -1,10 +1,12 @@
-//! Telling the people signed in to this Endpoint about a Remote Shell. A Remote Shell runs only
+//! Telling the people signed in to this Endpoint about a Remote Shell, and asking them first
+//! when the Server says so. A Remote Shell runs only
 //! while everyone signed in has been told, so a problem here is an error, never "nobody".
 
 use std::future::Future;
 use std::time::Duration;
 
 use anyhow::Context;
+use tokio::task::JoinSet;
 
 /// Someone signed in: at the screen (locked included), disconnected or over SSH.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -16,6 +18,15 @@ pub struct Person {
     pub desktop: bool,
 }
 
+/// What came back from a Prompt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answer {
+    Yes,
+    No,
+    /// Nobody answered in time.
+    None,
+}
+
 /// The OS calls behind the notices, so that the rules can be tested without real sessions.
 pub trait Notices: Send + Sync + 'static {
     fn signed_in(&self) -> impl Future<Output = anyhow::Result<Vec<Person>>> + Send;
@@ -25,11 +36,20 @@ pub trait Notices: Send + Sync + 'static {
         people: &[Person],
         text: &str,
     ) -> impl Future<Output = anyhow::Result<()>> + Send;
+    /// Asks all of `people`, who are at a desktop, at once. The first answer decides; an error
+    /// if none of them could be asked.
+    fn ask(
+        &self,
+        people: &[Person],
+        question: &str,
+    ) -> impl Future<Output = anyhow::Result<Answer>> + Send;
 }
 
 pub struct System;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a Prompt may take to be answered.
+const ANSWER_WITHIN: Duration = Duration::from_secs(30);
 
 impl Notices for System {
     async fn signed_in(&self) -> anyhow::Result<Vec<Person>> {
@@ -45,6 +65,35 @@ impl Notices for System {
             .context("showing a notice took too long")?
             .context("cannot show a notice")
     }
+
+    async fn ask(&self, people: &[Person], question: &str) -> anyhow::Result<Answer> {
+        let mut asked = JoinSet::new();
+        for p in people {
+            asked.spawn(os::ask(p.clone(), question.to_owned()));
+        }
+        first_answer(asked).await
+    }
+}
+
+/// The first Yes or No. Limits the time itself: Windows shows a second Prompt only after the
+/// first is closed, and starts its time then.
+async fn first_answer(mut asked: JoinSet<anyhow::Result<Answer>>) -> anyhow::Result<Answer> {
+    let mut result = Err(anyhow::anyhow!("nobody to ask"));
+    let answers = async {
+        while let Some(answer) = asked.join_next().await {
+            match answer.map_err(anyhow::Error::from).and_then(|a| a) {
+                Ok(Answer::None) => result = Ok(Answer::None),
+                Ok(answer) => return Ok(answer),
+                // Someone else may still answer.
+                Err(e) if result.is_err() => result = Err(e),
+                Err(_) => {}
+            }
+        }
+        result
+    };
+    tokio::time::timeout(ANSWER_WITHIN, answers)
+        .await
+        .unwrap_or(Ok(Answer::None))
 }
 
 /// Runs a system tool to its end and returns its output.
@@ -204,6 +253,10 @@ mod os {
         }
         Ok(())
     }
+
+    pub async fn ask(_: Person, _: String) -> anyhow::Result<Answer> {
+        anyhow::bail!("the Agent cannot ask on Linux yet")
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -259,6 +312,32 @@ mod os {
         }
         Ok(())
     }
+
+    pub async fn ask(person: Person, question: String) -> anyhow::Result<Answer> {
+        let uid = tool("id", &["-u", &person.user]).await?;
+        let uid = uid.trim();
+        let user = format!("#{uid}");
+        tool("launchctl", &["print", &format!("gui/{uid}")]).await?;
+        // The question is an argument of the script, never part of it.
+        #[rustfmt::skip]
+        let args = [
+            "asuser", uid, "/usr/bin/sudo", "-u", &user, "/usr/bin/osascript",
+            "-e", "on run argv",
+            "-e", "display dialog (item 1 of argv) with title \"ValenceRMM\" buttons {\"Yes\", \"No\"} default button \"No\" with icon caution giving up after 30",
+            "-e", "end run",
+            "--", &question,
+        ];
+        Ok(answer(&tool("launchctl", &args).await?))
+    }
+
+    /// The answer in what `display dialog` returns.
+    pub(super) fn answer(output: &str) -> Answer {
+        match output.trim() {
+            "button returned:Yes, gave up:false" => Answer::Yes,
+            "button returned:No, gave up:false" => Answer::No,
+            _ => Answer::None,
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -266,7 +345,7 @@ mod os {
     use super::*;
     use std::ptr::{null_mut, slice_from_raw_parts};
     use windows_sys::Win32::System::RemoteDesktop::*;
-    use windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONINFORMATION;
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
     pub async fn signed_in() -> anyhow::Result<Vec<Person>> {
         tokio::task::spawn_blocking(sessions).await?
@@ -355,6 +434,44 @@ mod os {
         })
         .await?
     }
+
+    pub async fn ask(person: Person, question: String) -> anyhow::Result<Answer> {
+        let session: u32 = person.session.parse()?;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        // Not `spawn_blocking`: the Agent would wait for the answer before it could stop.
+        std::thread::spawn(move || tx.send(ask_and_wait(session, &question)));
+        rx.await?
+    }
+
+    fn ask_and_wait(session: u32, question: &str) -> anyhow::Result<Answer> {
+        let title: Vec<u16> = "ValenceRMM".encode_utf16().collect();
+        let text = format!("{question}\n\nOK allows it. Cancel refuses.");
+        let text: Vec<u16> = text.encode_utf16().collect();
+        let mut answer = 0;
+        // It takes the keyboard from whoever is typing. Not Yes and No, where a Y answers; Cancel
+        // is the default, so Enter and Space refuse.
+        // SAFETY: the lengths are the strings' sizes in bytes; `answer` is valid.
+        let ok = unsafe {
+            WTSSendMessageW(
+                null_mut(),
+                session,
+                title.as_ptr(),
+                size_of_val(&title[..]) as u32,
+                text.as_ptr(),
+                size_of_val(&text[..]) as u32,
+                MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND | MB_TOPMOST,
+                ANSWER_WITHIN.as_secs() as u32,
+                &mut answer,
+                1,
+            )
+        };
+        anyhow::ensure!(ok != 0, std::io::Error::last_os_error());
+        Ok(match answer {
+            IDOK => Answer::Yes,
+            IDCANCEL => Answer::No,
+            _ => Answer::None,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -416,6 +533,47 @@ mod tests {
         assert!(person("ann  console  Dec 25 13:36").unwrap().desktop);
         assert!(!person("ann  ttys001  Dec 25 13:36").unwrap().desktop);
         assert_eq!(person("_mbsetupuser  console  Dec 25 13:36"), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_the_yes_button_is_a_yes() {
+        use super::Answer;
+        let answer = super::os::answer;
+        assert_eq!(answer("button returned:Yes, gave up:false\n"), Answer::Yes);
+        assert_eq!(answer("button returned:No, gave up:false\n"), Answer::No);
+        assert_eq!(answer("button returned:, gave up:true\n"), Answer::None);
+        assert_eq!(answer(""), Answer::None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_first_answer_decides() {
+        use super::{first_answer, Answer};
+        use std::time::Duration;
+        let after = |answers: &'static [(u64, Option<Answer>)]| {
+            let mut asked = tokio::task::JoinSet::new();
+            for &(seconds, answer) in answers {
+                asked.spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(seconds)).await;
+                    answer.ok_or_else(|| anyhow::anyhow!("cannot ask"))
+                });
+            }
+            first_answer(asked)
+        };
+        const YES: Option<Answer> = Some(Answer::Yes);
+        const NO: Option<Answer> = Some(Answer::No);
+        const NONE: Option<Answer> = Some(Answer::None);
+        assert_eq!(after(&[(2, NO), (1, YES)]).await.unwrap(), Answer::Yes);
+        assert_eq!(after(&[(1, NO), (2, YES)]).await.unwrap(), Answer::No);
+        // Someone who can't be asked, or doesn't answer, leaves it to the others.
+        assert_eq!(
+            after(&[(0, None), (1, NONE), (2, YES)]).await.unwrap(),
+            Answer::Yes
+        );
+        assert_eq!(after(&[(1, NONE), (2, None)]).await.unwrap(), Answer::None);
+        assert!(after(&[(0, None), (1, None)]).await.is_err());
+        // Too late.
+        assert_eq!(after(&[(31, YES)]).await.unwrap(), Answer::None);
     }
 
     // Only lists: showing a notice would disturb whoever runs the tests.

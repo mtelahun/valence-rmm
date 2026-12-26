@@ -203,6 +203,7 @@ impl OperatorService for OperatorApi {
             disk_threshold_percent: disk as u32,
             watched_services: Vec::new(),
             required_winget_applications: Vec::new(),
+            prompt_remote_shell: false,
         }))
     }
 
@@ -293,6 +294,54 @@ impl OperatorService for OperatorApi {
                 target_id: Some(id),
                 target_name: &name,
                 detail: json!({ "old_owner": old_owner, "new_owner": owner }),
+            },
+        )
+        .await
+        .map_err(internal)?;
+        tx.commit().await.map_err(internal)?;
+        let row: EnvironmentRow = sqlx::query_as(&format!("{ENVIRONMENT_SELECT} WHERE e.id = $1"))
+            .bind(id)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(internal)?;
+        Ok(Response::new(environment(row)))
+    }
+
+    async fn set_environment_prompts(
+        &self,
+        req: Request<SetEnvironmentPromptsRequest>,
+    ) -> Result<Response<Environment>, Status> {
+        let operator = authenticate(&self.pool, &req).await?;
+        require_admin(&operator)?;
+        let req = req.into_inner();
+        let id = parse_id(&req.environment_id, "environment_id")?;
+        let mut tx = self.pool.begin().await.map_err(internal)?;
+        let (name, old): (String, bool) = sqlx::query_as(
+            "SELECT name, prompt_remote_shell FROM environments WHERE id = $1 FOR UPDATE",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| Status::not_found("no such Environment"))?;
+        sqlx::query("UPDATE environments SET prompt_remote_shell = $2 WHERE id = $1")
+            .bind(id)
+            .bind(req.remote_shell)
+            .execute(&mut *tx)
+            .await
+            .map_err(internal)?;
+        audit::record(
+            &mut *tx,
+            audit::Entry {
+                actor: &operator.username,
+                action: audit::SET_ENVIRONMENT_PROMPTS,
+                environment_id: Some(id),
+                target_id: Some(id),
+                target_name: &name,
+                detail: json!({
+                    "old_remote_shell": old,
+                    "new_remote_shell": req.remote_shell,
+                }),
             },
         )
         .await
@@ -861,7 +910,7 @@ impl OperatorService for OperatorApi {
         let mut endpoint = [self.endpoint(row)];
         self.fill_compliance(&mut endpoint).await?;
         let [mut endpoint] = endpoint;
-        endpoint.remote_shell = self.sessions.remote_shell_state(id).into();
+        self.fill_remote_shell(&mut endpoint).await?;
         endpoint.latest_agent_update = self
             .agent_updates(Some(id), &operator, 1)
             .await?
@@ -949,7 +998,16 @@ impl OperatorService for OperatorApi {
         let endpoint_id = parse_id(&req.into_inner().endpoint_id, "endpoint_id")?;
         self.require_endpoint(&operator, endpoint_id).await?;
         let too_old = |what: &str| Err(Status::failed_precondition(what));
-        match self.sessions.remote_shell_state(endpoint_id) {
+        let (environment_id, hostname, prompt): (Uuid, String, bool) = sqlx::query_as(
+            "SELECT e.environment_id, e.hostname, e.always_prompt OR v.prompt_remote_shell
+             FROM endpoints e JOIN environments v ON v.id = e.environment_id WHERE e.id = $1",
+        )
+        .bind(endpoint_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(internal)?
+        .ok_or_else(no_endpoint)?;
+        match self.sessions.remote_shell_state(endpoint_id, prompt) {
             RemoteShellState::Available => {}
             RemoteShellState::AgentTooOld => {
                 return too_old("update the Agent to use Remote Shell")
@@ -957,15 +1015,11 @@ impl OperatorService for OperatorApi {
             RemoteShellState::OsTooOld => {
                 return too_old("Remote Shell needs Windows 10 1809 or Server 2019")
             }
+            RemoteShellState::AgentCannotPrompt => {
+                return too_old("the person must be asked first: update the Agent, which cannot")
+            }
             _ => return Err(self.live_error(endpoint_id, LiveError::Offline).await),
         }
-        let (environment_id, hostname): (Uuid, String) =
-            sqlx::query_as("SELECT environment_id, hostname FROM endpoints WHERE id = $1")
-                .bind(endpoint_id)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(internal)?
-                .ok_or_else(no_endpoint)?;
         let shells = &self.sessions.remote_shells;
         let start = crate::remote_shells::Start {
             operator: operator.username,
@@ -973,6 +1027,7 @@ impl OperatorService for OperatorApi {
             endpoint_id,
             environment_id,
             hostname,
+            prompt,
         };
         let mut shell = shells.reserve(&self.pool, start.clone()).ok_or_else(|| {
             Status::resource_exhausted("this Endpoint already has 5 Remote Shells")
@@ -986,7 +1041,7 @@ impl OperatorService for OperatorApi {
                 environment_id: Some(environment_id),
                 target_id: Some(endpoint_id),
                 target_name: &start.hostname,
-                detail: json!({ "shell_id": id.to_string(), "client_ip": ip }),
+                detail: json!({ "shell_id": id.to_string(), "client_ip": ip, "prompt": prompt }),
             },
         )
         .await
@@ -1261,6 +1316,49 @@ impl OperatorService for OperatorApi {
         let [mut endpoint] = endpoint;
         self.fill_watched_services(&mut endpoint).await?;
         Ok(Response::new(endpoint))
+    }
+
+    async fn set_endpoint_always_prompt(
+        &self,
+        req: Request<SetEndpointAlwaysPromptRequest>,
+    ) -> Result<Response<Endpoint>, Status> {
+        let operator = authenticate(&self.pool, &req).await?;
+        let req = req.into_inner();
+        let id = parse_id(&req.endpoint_id, "endpoint_id")?;
+        self.require_endpoint(&operator, id).await?;
+        if !req.always_prompt && !operator.is_admin {
+            return Err(Status::permission_denied("only Admins may turn this off"));
+        }
+        let mut tx = self.pool.begin().await.map_err(internal)?;
+        let (environment_id, hostname, old): (Uuid, String, bool) = sqlx::query_as(
+            "SELECT environment_id, hostname, always_prompt FROM endpoints WHERE id = $1 FOR UPDATE",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(internal)?
+        .ok_or_else(no_endpoint)?;
+        sqlx::query("UPDATE endpoints SET always_prompt = $2 WHERE id = $1")
+            .bind(id)
+            .bind(req.always_prompt)
+            .execute(&mut *tx)
+            .await
+            .map_err(internal)?;
+        audit::record(
+            &mut *tx,
+            audit::Entry {
+                actor: &operator.username,
+                action: audit::SET_ENDPOINT_ALWAYS_PROMPT,
+                environment_id: Some(environment_id),
+                target_id: Some(id),
+                target_name: &hostname,
+                detail: json!({ "old": old, "new": req.always_prompt }),
+            },
+        )
+        .await
+        .map_err(internal)?;
+        tx.commit().await.map_err(internal)?;
+        self.endpoint_response(id).await
     }
 
     async fn add_endpoint_tag(
@@ -3557,7 +3655,8 @@ const ENVIRONMENT_SELECT: &str =
         ARRAY[e.cpu_threshold_percent, e.memory_threshold_percent, e.disk_threshold_percent],
         e.watched_services,
         coalesce((SELECT r.ids FROM environment_required_applications r
-                  WHERE r.environment_id = e.id AND r.package_manager = 'winget'), '{}')
+                  WHERE r.environment_id = e.id AND r.package_manager = 'winget'), '{}'),
+        e.prompt_remote_shell
      FROM environments e";
 type EnvironmentRow = (
     Uuid,
@@ -3571,6 +3670,7 @@ type EnvironmentRow = (
     Vec<i32>,
     Vec<String>,
     Vec<String>,
+    bool,
 );
 
 fn environment(
@@ -3586,6 +3686,7 @@ fn environment(
         percents,
         watched_services,
         required_winget_applications,
+        prompt_remote_shell,
     ): EnvironmentRow,
 ) -> Environment {
     let percent = |i: usize| percents.get(i).copied().unwrap_or(0) as u32;
@@ -3600,6 +3701,7 @@ fn environment(
         disk_threshold_percent: percent(2),
         watched_services,
         required_winget_applications,
+        prompt_remote_shell,
         alert_recipients: usernames
             .into_iter()
             .zip(dashboards)
@@ -4406,7 +4508,7 @@ impl OperatorApi {
         .ok_or_else(|| Status::not_found("no such Hold"))
     }
 
-    /// One Endpoint with compliance and Tags filled, as the mutating Endpoint calls return it.
+    /// One Endpoint with compliance, Tags and Remote Shell filled, as the mutating Endpoint calls return it.
     async fn endpoint_response(&self, id: Uuid) -> Result<Response<Endpoint>, Status> {
         let row: EndpointRow = sqlx::query_as(&format!("{ENDPOINT_SELECT} WHERE e.id = $1"))
             .bind(id)
@@ -4416,7 +4518,8 @@ impl OperatorApi {
             .ok_or_else(no_endpoint)?;
         let mut endpoint = [self.endpoint(row)];
         self.fill_compliance(&mut endpoint).await?;
-        let [endpoint] = endpoint;
+        let [mut endpoint] = endpoint;
+        self.fill_remote_shell(&mut endpoint).await?;
         Ok(Response::new(endpoint))
     }
 
@@ -4726,6 +4829,8 @@ impl OperatorApi {
             agent_target,
             latest_agent_update: None,
             remote_shell: RemoteShellState::Unspecified.into(),
+            always_prompt: false,
+            remote_shell_prompts: false,
             tags: Vec::new(),
             services: Vec::new(),
             watched_services_add: Vec::new(),
@@ -4734,6 +4839,25 @@ impl OperatorApi {
             required_applications: Vec::new(),
             required_applications_exclude: Vec::new(),
         }
+    }
+
+    /// Fills whether the Endpoint always prompts, and whether a Remote Shell can start and asks.
+    async fn fill_remote_shell(&self, endpoint: &mut Endpoint) -> Result<(), Status> {
+        let id = parse_id(&endpoint.id, "id")?;
+        (endpoint.always_prompt, endpoint.remote_shell_prompts) = sqlx::query_as(
+            "SELECT e.always_prompt, e.always_prompt OR v.prompt_remote_shell
+             FROM endpoints e JOIN environments v ON v.id = e.environment_id WHERE e.id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(internal)?
+        .ok_or_else(no_endpoint)?;
+        endpoint.remote_shell = self
+            .sessions
+            .remote_shell_state(id, endpoint.remote_shell_prompts)
+            .into();
+        Ok(())
     }
 
     /// Fills the Endpoint's watched-service overrides and effective list.

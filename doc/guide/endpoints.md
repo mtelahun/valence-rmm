@@ -22,7 +22,7 @@ The page has tabs:
 
 | Tab | Shows |
 |---|---|
-| **Overview** | Compliance and the Agent side by side, Monitoring charts, watched Services, the live process list, and Run a Command with the Command history |
+| **Overview** | Compliance and the Agent side by side, whether [remote control asks the person first](remote-shell.md#ask-the-person-first), Monitoring charts, watched Services, the live process list, and Run a Command with the Command history |
 | **Inventory** | OS, CPU, memory, disks, IP addresses and timezone, from the Agent's latest Inventory |
 | **Tags** | The Endpoint's Tags |
 | **Scheduled patching** | The next Update window and the last scheduled run ([Patching](patching.md)) |

@@ -139,12 +139,16 @@ message RemoteShellRequest {
   string operator_username = 2;
   uint32 cols = 3;
   uint32 rows = 4;
+  // Someone signed in must agree first, if anyone is (protocol 11).
+  bool prompt = 5;
 }
 
 message RemoteShellFromAgent {
   message Attach {
     string id = 1;
   }
+  // The Prompt is on screen. Started or Ended follows within 45 seconds.
+  message Asking {}
   // Everyone signed in was notified and the shell is running.
   message Started {
     // 0: nobody was signed in.
@@ -158,6 +162,11 @@ message RemoteShellFromAgent {
       // Someone signed in could not be notified.
       REASON_NOTICE_FAILED = 2;
       REASON_START_FAILED = 3;
+      // Someone answered the Prompt with No.
+      REASON_REFUSED = 4;
+      REASON_NO_ANSWER = 5;
+      // A Prompt was required, and nobody signed in can be asked.
+      REASON_CANNOT_ASK = 6;
     }
     Reason reason = 1;
     // Only with REASON_EXITED.
@@ -169,6 +178,7 @@ message RemoteShellFromAgent {
     bytes output = 3;
     // The last message.
     Ended ended = 4;
+    Asking asking = 5;
   }
 }
 

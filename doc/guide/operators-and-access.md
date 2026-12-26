@@ -4,7 +4,7 @@ Who can do what, managing Operators, and the Audit log.
 
 ## Roles
 
-- **Admins** (the Administrator group) access every Environment and manage Operators, Environments, membership, each Environment's alert settings and webhooks, and Scripts. The first Operator is an Admin, and the last Admin cannot be removed.
+- **Admins** (the Administrator group) access every Environment and manage Operators, Environments, membership, each Environment's alert settings, webhooks and [Prompt setting](remote-shell.md#ask-the-person-first), and Scripts. The first Operator is an Admin, and the last Admin cannot be removed.
 - **Operators** access only the Environments they belong to. There they can see and act on Endpoints: run Commands, install Updates, set the Update policy and Holds, create Pairing Tokens, update Agents, set one Endpoint's alert thresholds and watched services, and handle Alerts.
 
 Access to an Environment means root (or SYSTEM) on all its Endpoints, through Commands. Add people only to the Environments they need.

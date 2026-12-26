@@ -13,12 +13,12 @@ use tokio_stream::{Stream, StreamExt};
 use tonic::Status;
 use valencermm_proto::agent::v1::agent_service_client::AgentServiceClient;
 use valencermm_proto::agent::v1::remote_shell_from_agent::{
-    ended::Reason, Attach, Ended, Message as FromAgent, Started,
+    ended::Reason, Asking, Attach, Ended, Message as FromAgent, Started,
 };
 use valencermm_proto::agent::v1::remote_shell_to_agent::Message as ToAgent;
 use valencermm_proto::agent::v1::{RemoteShellFromAgent, RemoteShellRequest, RemoteShellToAgent};
 
-use crate::notices::{Notices, Person};
+use crate::notices::{Answer, Notices, Person};
 use crate::session;
 use crate::state::Paired;
 use crate::system_tool::system_tool;
@@ -93,7 +93,8 @@ async fn attach_and_serve(
     Ok(())
 }
 
-/// Tells the people signed in, runs the shell until either side ends it, and tells them again.
+/// Asks the people signed in if it must, tells them, runs the shell until either side ends it,
+/// and tells them again.
 pub async fn serve(
     req: &RemoteShellRequest,
     inbound: impl Stream<Item = Result<RemoteShellToAgent, Status>> + Unpin,
@@ -105,6 +106,17 @@ pub async fn serve(
         "{user} opened a remote shell on this computer through ValenceRMM at {}.",
         now()
     );
+    if req.prompt {
+        let refusal = tokio::select! {
+            refusal = refusal(notices, &user, &tx) => refusal,
+            // The Operator gave up meanwhile.
+            _ = tx.closed() => return,
+        };
+        if let Some(reason) = refusal {
+            let _ = timeout(END_GRACE, tx.send(message(FromAgent::Ended(ended(reason))))).await;
+            return;
+        }
+    }
     let mut told = Vec::new();
     let ended = match notify_new(notices, &mut told, &opened).await {
         Err(e) => {
@@ -127,6 +139,39 @@ pub async fn serve(
     drop(tx);
     if let Err(e) = notify_end(notices, &told, &user).await {
         eprintln!("cannot tell that a Remote Shell ended: {e:#}");
+    }
+}
+
+/// Asks the people signed in. `None` when one agrees or nobody is signed in.
+async fn refusal(
+    notices: &impl Notices,
+    user: &str,
+    tx: &mpsc::Sender<RemoteShellFromAgent>,
+) -> Option<Reason> {
+    let mut people = match notices.signed_in().await {
+        Ok(people) if people.is_empty() => return None,
+        Ok(people) => people,
+        Err(e) => {
+            eprintln!("Remote Shell refused: {e:#}");
+            return Some(Reason::NoticeFailed);
+        }
+    };
+    people.retain(|p| p.desktop);
+    if people.is_empty() {
+        return Some(Reason::CannotAsk);
+    }
+    let _ = tx.send(message(FromAgent::Asking(Asking {}))).await;
+    let question = format!(
+        "Allow {user} to open a remote shell on this computer? They can run commands and read files on it."
+    );
+    match notices.ask(&people, &question).await {
+        Ok(Answer::Yes) => None,
+        Ok(Answer::No) => Some(Reason::Refused),
+        Ok(Answer::None) => Some(Reason::NoAnswer),
+        Err(e) => {
+            eprintln!("Remote Shell refused: {e:#}");
+            Some(Reason::CannotAsk)
+        }
     }
 }
 
@@ -521,6 +566,7 @@ fn session_members(shell: u32) -> Vec<i32> {
 
 #[cfg(test)]
 mod tests {
+    use anyhow::Context;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Mutex, Once};
     use tokio::task::JoinHandle;
@@ -535,6 +581,10 @@ mod tests {
         broken: AtomicBool,
         unknown: AtomicBool,
         shown: Mutex<Vec<(Vec<String>, String)>>,
+        /// `None`: nobody can be asked.
+        answer: Option<Answer>,
+        never_answers: bool,
+        asked: Mutex<Vec<(Vec<String>, String)>>,
     }
 
     impl Notices for std::sync::Arc<Fake> {
@@ -547,6 +597,14 @@ mod tests {
             let sessions = people.iter().map(|p| p.session.clone()).collect();
             self.shown.lock().unwrap().push((sessions, text.into()));
             Ok(())
+        }
+        async fn ask(&self, people: &[Person], question: &str) -> anyhow::Result<Answer> {
+            let sessions = people.iter().map(|p| p.session.clone()).collect();
+            self.asked.lock().unwrap().push((sessions, question.into()));
+            if self.never_answers {
+                std::future::pending::<()>().await;
+            }
+            self.answer.context("cannot ask")
         }
     }
 
@@ -568,6 +626,10 @@ mod tests {
     }
 
     fn start(notices: Fake) -> Test {
+        start_with(notices, false)
+    }
+
+    fn start_with(notices: Fake, prompt: bool) -> Test {
         // As in a system service, and not with the shell history and start-up files of whoever
         // runs the tests.
         static ENVIRONMENT: Once = Once::new();
@@ -587,6 +649,7 @@ mod tests {
                 operator_username: "ann".into(),
                 cols: 80,
                 rows: 24,
+                prompt,
             };
             serve(&req, ReceiverStream::new(inbound), tx, &shown).await;
         });
@@ -827,6 +890,102 @@ mod tests {
             let mut t = start(fake);
             match t.next().await {
                 Some(FromAgent::Ended(ended)) => assert_eq!(ended.reason(), Reason::NoticeFailed),
+                other => panic!("{other:?}"),
+            }
+            t.done().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_required_prompt_needs_a_yes() {
+        let bob = || Fake {
+            people: Mutex::new(vec![
+                person("1", "bob"),
+                Person {
+                    desktop: false,
+                    ..person("2", "eve")
+                },
+            ]),
+            ..Default::default()
+        };
+        for (answer, reason) in [
+            (Some(Answer::No), Reason::Refused),
+            (Some(Answer::None), Reason::NoAnswer),
+            (None, Reason::CannotAsk),
+        ] {
+            let mut t = start_with(Fake { answer, ..bob() }, true);
+            assert!(matches!(t.next().await, Some(FromAgent::Asking(_))));
+            match t.next().await {
+                Some(FromAgent::Ended(ended)) => assert_eq!(ended.reason(), reason),
+                other => panic!("{other:?}"),
+            }
+            assert!(t.notices.shown.lock().unwrap().is_empty(), "nothing opened");
+            t.done().await;
+        }
+
+        let mut t = start_with(
+            Fake {
+                answer: Some(Answer::Yes),
+                ..bob()
+            },
+            true,
+        );
+        assert!(matches!(t.next().await, Some(FromAgent::Asking(_))));
+        assert_eq!(t.started().await, 2, "all are still told");
+        let asked = t.notices.asked.lock().unwrap().clone();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].0, ["1"], "only at a desktop");
+        assert!(asked[0].1.starts_with("Allow ann to open a remote shell"));
+        t.to = None;
+        while t.from.recv().await.is_some() {}
+        t.done().await;
+    }
+
+    #[tokio::test]
+    async fn nothing_starts_when_the_operator_gives_up_on_a_prompt() {
+        let mut t = start_with(
+            Fake {
+                people: Mutex::new(vec![person("1", "bob")]),
+                never_answers: true,
+                ..Default::default()
+            },
+            true,
+        );
+        assert!(matches!(t.next().await, Some(FromAgent::Asking(_))));
+        drop(t.from);
+        timeout(Duration::from_secs(5), t.serving)
+            .await
+            .expect("stops waiting")
+            .unwrap();
+        assert!(t.notices.shown.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_prompt_needs_someone_to_ask() {
+        // Nobody signed in: nobody to protect.
+        let mut t = start_with(Fake::default(), true);
+        assert_eq!(t.started().await, 0);
+        t.to = None;
+        while t.from.recv().await.is_some() {}
+        t.done().await;
+
+        let at_a_terminal = Person {
+            desktop: false,
+            ..person("1", "bob")
+        };
+        let unknown = Fake::default();
+        unknown.unknown.store(true, Ordering::Relaxed);
+        let terminal = Fake {
+            people: Mutex::new(vec![at_a_terminal]),
+            ..Default::default()
+        };
+        for (fake, reason) in [
+            (terminal, Reason::CannotAsk),
+            (unknown, Reason::NoticeFailed),
+        ] {
+            let mut t = start_with(fake, true);
+            match t.next().await {
+                Some(FromAgent::Ended(ended)) => assert_eq!(ended.reason(), reason),
                 other => panic!("{other:?}"),
             }
             t.done().await;

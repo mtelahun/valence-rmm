@@ -2,7 +2,7 @@
 //! the Agent's `RemoteShell` call. In memory only: a Server restart ends every shell.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -47,6 +47,8 @@ pub struct Limits {
     pub ticket: Duration,
     /// How long the browser's first message, the Agent's call and the shell's start may each take.
     pub start: Duration,
+    /// How long a Prompt and what follows it may take: 30 seconds to answer, 15 to start.
+    pub answer: Duration,
     /// How often to check that the Operator still has access.
     pub recheck: Duration,
     /// How long a shell may go without input or output.
@@ -60,6 +62,7 @@ impl Default for Limits {
         Self {
             ticket: Duration::from_secs(30),
             start: Duration::from_secs(15),
+            answer: Duration::from_secs(45),
             recheck: Duration::from_secs(10),
             idle: Duration::from_secs(30 * 60),
             silence: Duration::from_secs(90),
@@ -100,6 +103,8 @@ pub struct Start {
     pub endpoint_id: Uuid,
     pub environment_id: Uuid,
     pub hostname: String,
+    /// Whether someone signed in must agree first.
+    pub prompt: bool,
 }
 
 /// One shell's place in the registry. However it ends, dropping this frees the place and writes
@@ -119,6 +124,8 @@ struct Outcome {
     reason: &'static str,
     exit_code: Option<i32>,
     opened: Option<Instant>,
+    /// Whether the Agent showed the Prompt.
+    asked: bool,
     people_notified: Option<u32>,
     bytes_in: u64,
     bytes_out: u64,
@@ -156,6 +163,7 @@ impl RemoteShells {
                 reason: "not_opened",
                 exit_code: None,
                 opened: None,
+                asked: false,
                 people_notified: None,
                 bytes_in: 0,
                 bytes_out: 0,
@@ -259,7 +267,17 @@ impl Drop for Shell {
             "seconds": o.opened.map_or(0, |at| at.elapsed().as_secs()),
             "bytes_in": o.bytes_in,
             "bytes_out": o.bytes_out,
+            "prompt": start.prompt,
         });
+        let answer = match o.reason {
+            "refused" => Some("no"),
+            "no_answer" => Some("none"),
+            _ if o.asked && o.opened.is_some() => Some("yes"),
+            _ => None,
+        };
+        if let Some(answer) = answer {
+            detail["prompt_answer"] = json!(answer);
+        }
         if let Some(code) = o.exit_code {
             detail["exit_code"] = json!(code);
         }
@@ -360,6 +378,7 @@ struct Relay {
     acknowledgement: Notify,
     bytes_in: AtomicU64,
     people_notified: AtomicU32,
+    asked: AtomicBool,
     /// When input or output last passed.
     active: Mutex<Instant>,
 }
@@ -449,6 +468,7 @@ async fn run(
             operator_username: shell.start.operator.clone(),
             cols: size.cols,
             rows: size.rows,
+            prompt: shell.start.prompt,
         })),
     };
     let asked = sessions
@@ -467,6 +487,7 @@ async fn run(
         acknowledgement: Notify::new(),
         bytes_in: AtomicU64::new(0),
         people_notified: AtomicU32::new(0),
+        asked: AtomicBool::new(false),
         active: Mutex::new(Instant::now()),
     };
     let (outbound_tx, outbound_rx) = oneshot::channel();
@@ -483,6 +504,7 @@ async fn run(
     };
     let started = *started.lock().unwrap();
     shell.outcome.opened = started;
+    shell.outcome.asked = relay.asked.load(Ordering::Relaxed);
     shell.outcome.people_notified = started.map(|_| relay.people_notified.load(Ordering::Relaxed));
     shell.outcome.bytes_in = relay.bytes_in.load(Ordering::Relaxed);
     shell.outcome.bytes_out = relay.sent.load(Ordering::Relaxed);
@@ -503,7 +525,19 @@ async fn output(
     };
     let mut inbound = call.inbound;
     let _ = outbound.send(call.outbound);
-    match timeout(limits.start, inbound.message()).await {
+    let mut first = timeout(limits.start, inbound.message()).await;
+    if let Ok(Ok(Some(RemoteShellFromAgent {
+        message: Some(FromAgent::Asking(_)),
+    }))) = first
+    {
+        relay.asked.store(true, Ordering::Relaxed);
+        let text = json!({"type": "asking"}).to_string();
+        if to_browser.send(Message::Text(text.into())).await.is_err() {
+            return "connection_lost".into();
+        }
+        first = timeout(limits.answer, inbound.message()).await;
+    }
+    match first {
         Ok(Ok(Some(RemoteShellFromAgent { message: Some(m) }))) => match m {
             FromAgent::Started(s) => relay
                 .people_notified
@@ -553,6 +587,9 @@ fn agent_end(ended: Ended) -> End {
         },
         AgentReason::NoticeFailed => "notice_failed".into(),
         AgentReason::StartFailed => "start_failed".into(),
+        AgentReason::Refused => "refused".into(),
+        AgentReason::NoAnswer => "no_answer".into(),
+        AgentReason::CannotAsk => "cannot_ask".into(),
         AgentReason::Unspecified => "endpoint_lost".into(),
     }
 }

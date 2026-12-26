@@ -153,6 +153,7 @@ export function Environments({ isAdmin, selected, tab: wanted, onSessionEnded }:
       {current && tab === "overview" && (
         <>
           <OwnerForm key={current.id} environment={current} saved={load} failed={failed} />
+          <RemoteControl key={current.id} environment={current} isAdmin={isAdmin} saved={load} failed={failed} />
           <RunOnEnvironment key={current.id} environment={current} failed={failed} />
           <InstallSoftwareOnEnvironment key={current.id} environment={current} failed={failed} />
           <RequiredApplicationsMissing key={current.id} environment={current} failed={failed} />
@@ -261,6 +262,38 @@ function OwnerForm({ environment, saved, failed }: { environment: Environment; s
           <button type="submit">Save</button>
         </form>
       </div>
+    </section>
+  );
+}
+
+function RemoteControl({ environment, isAdmin, saved, failed }: { environment: Environment; isAdmin: boolean; saved: () => void; failed: (e: unknown) => void }) {
+  const [remoteShell, setRemoteShell] = useState(environment.promptRemoteShell);
+  const save = (e: Event) => {
+    e.preventDefault();
+    api.setEnvironmentPrompts({ environmentId: environment.id, remoteShell }).then(saved).catch(failed);
+  };
+  return (
+    <section>
+      <h3>Remote control</h3>
+      <form class="inline" onSubmit={save}>
+        <label>
+          <input
+            type="checkbox"
+            checked={remoteShell}
+            disabled={!isAdmin}
+            aria-describedby="prompt-remote-shell"
+            onInput={(e) => {
+              setRemoteShell(e.currentTarget.checked);
+            }}
+          />{" "}
+          Ask the person before a Remote Shell starts
+        </label>
+        {isAdmin && <button type="submit">Save</button>}
+      </form>
+      <p id="prompt-remote-shell" class="muted">
+        {!isAdmin && "Only an Admin can change this. "}
+        Anyone signed in is told either way. Linux Endpoints cannot ask yet: with this on, a Remote Shell starts on them only while nobody is signed in.
+      </p>
     </section>
   );
 }

@@ -122,7 +122,7 @@ If any Notice or the banner cannot be shown, nothing starts.
 
 For a Remote Shell: "Allow `<username>` to open a remote shell on this computer? They can run commands and read files on it."
 
-- **Windows:** `WTSSendMessageW` from the service, once per person, with `bWait` true, a 30-second timeout and `MB_YESNO | MB_DEFBUTTON2 | MB_SETFOREGROUND | MB_TOPMOST`. "No" is the default, so a stray Enter does not allow anything.
+- **Windows:** `WTSSendMessageW` from the service, once per person, with `bWait` true, a 30-second timeout and `MB_OKCANCEL | MB_DEFBUTTON2 | MB_SETFOREGROUND | MB_TOPMOST`, with a line that says OK allows it. Not `MB_YESNO`: the box sometimes takes the keyboard focus, and then a typed Y answered Yes. Cancel is the default, so a stray Enter or Space refuses.
 - **macOS, Remote Shell only:** the existing `osascript` dialog, but waiting for the button, with `giving up after 30`.
 - **Linux, Remote Shell only:** cannot ask yet (step 4). A required Prompt with someone signed in is refused with `CANNOT_ASK`; the setting's help text says so, and that a locked or disconnected Windows computer will refuse too, because nobody can answer.
 - Any result other than Yes is a no: refusal, timeout, error, or the person signing out.

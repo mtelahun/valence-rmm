@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+### Upgrading
+
+- Where a Prompt is required, Remote Shell needs the Agent at this version. Other Agents keep
+  working with this Server.
+- The Prompt was checked by hand on Windows 11 only, with one person signed in. On macOS only
+  automated tests ran: try it on one before you require it there.
+
+### Added
+
+- A Prompt before a Remote Shell starts: someone signed in must agree within 30 seconds. Off by
+  default. Admins turn it on per Environment, and any Operator per Endpoint, which only an Admin
+  can turn off again. Linux Endpoints cannot ask yet, so there a required Prompt refuses the shell
+  while anyone is signed in. See [the guide](doc/guide/remote-shell.md#ask-the-person-first).
+
 ## 0.6.0 - 2026-12-26
 
 ### Upgrading

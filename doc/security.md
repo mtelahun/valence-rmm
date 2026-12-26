@@ -39,6 +39,7 @@ A Remote Shell is an interactive shell as root or SYSTEM, opened from the web UI
 - **The page** has its own Content Security Policy, which also allows inline styles, because the terminal needs them. Scripts are as restricted as on every other page. It starts a shell only on a click, so a link to it cannot.
 - **The browser's connection** is a WebSocket. It needs the session cookie, an `Origin` that is exactly this Server's address, and a ticket that works once, within 30 seconds and only for the login that asked for it.
 - **People signed in to the Endpoint are told** when a shell starts and ends, also when their screen is locked or they are connected over SSH, and so is anyone who signs in meanwhile. No setting turns this off. If someone cannot be told, or the Agent cannot find out who is signed in (on Linux it asks systemd's `loginctl`), the shell does not start, or ends. The Agent knows only that the message was handed over, not that anyone read it. Not told: an SSH connection without a terminal (such as a file transfer), an SSH session on a Windows Endpoint, and on Linux what outlives the login that started it (`mosh`, a detached `tmux`).
+- **They can be asked first.** With a [Prompt](guide/remote-shell.md#ask-the-person-first) turned on for the Environment or the Endpoint, the shell starts only if someone signed in agrees or nobody is signed in. The Server decides, and refuses an Agent too old to ask. This is a rule of the product, not a barrier against a hostile Operator: they can run Commands as root or SYSTEM without a Prompt.
 - **A shell ends** when the Operator closes it or signs out, when their login expires (12 hours at most) or their access is taken away (within about 10 seconds), at once when the Endpoint is Revoked, when the Endpoint stays Offline, and after 30 minutes without input or output. An Endpoint has at most 5 at a time.
 - **On Windows** the Agent loads DLLs by name from the system directory only, so one planted in a `PATH` folder cannot run as SYSTEM.
 
@@ -71,6 +72,8 @@ Webhook URLs must be `https`. Before each post the Server resolves the host and 
 | Create and revoke Pairing Tokens | yes | yes |
 | Update Agents, revoke and delete Endpoints | yes | yes |
 | Resolve, snooze and annotate Alerts | yes | yes |
+| Require a Prompt on one Endpoint | yes | yes |
+| Stop requiring it, and set it for an Environment | yes | no |
 | Read and run saved Scripts | yes | yes |
 | Add and remove saved Scripts | yes | no |
 | Create and delete Environments, manage membership | yes | no |
@@ -99,7 +102,7 @@ Everything is in Postgres, except the Agent CA in the state directory.
 | A request to hold an application after a pinned install (the Environment, Endpoint, Operator, winget id and version) | until the Hold is created, or the Environment or Operator is deleted; an install whose Endpoints never succeed leaves it stored |
 | Operators, password hashes, webhook URLs and secrets | until deleted |
 
-What is typed and shown in a Remote Shell is not stored on the Server: the Audit log has who opened it, from which address, on which Endpoint, how long it lasted, how many bytes passed, how many people were notified and why it ended. The shell itself may keep a history on the Endpoint, as `bash` does. If the Server stops while a shell is open, the entry for its end is missing.
+What is typed and shown in a Remote Shell is not stored on the Server: the Audit log has who opened it, from which address, on which Endpoint, how long it lasted, how many bytes passed, how many people were notified, whether a Prompt was required and answered, and why it ended. The shell itself may keep a history on the Endpoint, as `bash` does. If the Server stops while a shell is open, the entry for its end is missing.
 
 Command output can contain anything a script printed, including secrets. Treat the database and its backups as sensitive.
 
