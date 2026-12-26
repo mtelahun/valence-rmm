@@ -76,6 +76,31 @@ Throwaway code on Windows 10, Windows 11, Server 2016 and Server 2025, with a ph
 | 6 | Can the helper capture and control a connected Remote Desktop session? | For information only: it decides question 6 under "Decided for this spec" | Leave it out |
 | 7 | Do antivirus products flag the helper? The Agent is not code-signed | Defender on default settings does not | Sign the Agent before release |
 
+### Results so far
+
+Run on 2026-12-26 on a Windows 11 Home VM (build 26300, one 2-core processor, 4 GB, 1920×1080, QXL display), with noVNC 1.7.0 in headless Chrome and 50 ms of round trip added. The code is on the throwaway branch `prototype/console-takeover-windows`.
+
+| # | Result on Windows 11 | Measured |
+|---|---|---|
+| 1 | **Passes** | Capture, keyboard and pointer worked as an administrator with a normal token; capture and keyboard as a standard user. Stopping the service ended the helper with it |
+| 2 | **Passes** | Changed areas arrived. Capture also started on GitHub's Windows Server 2022 and 2025 runners, where only one picture was taken |
+| 3 | **Passes, after changes** | 20 typed letters showed within 106 to 225 ms. Scrolling a long page gave 9.7 pictures a second at about 60% of one core. The first design gave 3.8, see [Pictures](#pictures) |
+| 4 | **Passes, after a change** | The first version sent the Windows 11 lock screen, see [While it runs](#while-it-runs). After the change nothing was sent while locked or at UAC, and the picture was back within 0.4 seconds of the unlock |
+| 5 | **Passes, except disconnected** | Yes, No and no answer (30 seconds) told apart; no answer also while locked. Not tried with a disconnected person |
+| 6 | Not tested | Windows Home cannot be reached by Remote Desktop |
+| 7 | **Passes** | Defender with real-time protection on: no detections |
+
+**Not tested yet:** Windows 10, Server 2016, Server 2025 beyond that one picture, any physical PC, more than one monitor, and scaled or rotated screens. Questions 1 to 4 need those before Console Takeover itself is built.
+
+Also learned:
+
+- **An Operator cannot answer the Prompt:** two remote clicks on its buttons did nothing. The same probably holds for Notices, which use the same call, but was not tried.
+- **The Prompt opens without the keyboard focus**, so Enter does not answer it by accident. The person has to click it or switch to it.
+- **Prompts wait for each other:** a second one shows only after the first is closed, and its 30 seconds start then. The Agent needs its own 30-second limit from the moment it asks.
+- **The Prompt also appears over a UAC prompt.**
+- **With an administrator's window in front, all remote input is ignored**, even the Windows key and clicks on the taskbar, and `SendInput` reports no error. Only the person can move that window away.
+- After a change of screen size the capture reports a lost keyed mutex (`0x887A0026`), not only `ACCESS_LOST`. Recreate it for both.
+
 ## Part A: flow
 
 1. The Operator opens the Console Takeover page and clicks **Ask and start** (or **Start**, when no Prompt is needed).
@@ -208,8 +233,9 @@ The service runs in Session 0 and cannot see or touch a desktop. It starts a hid
 
 - DXGI Desktop Duplication, one monitor at a time, starting with the primary one. `monitor` switches. Handle rotated monitors, a separate pointer shape, and `ACCESS_LOST` by recreating the capture.
 - The helper is a small RFB 3.8 server of our own; no suitable crate exists. Security type None: mTLS, the ticket and the sign-in have already decided access.
-- Offer only: Tight with solid fill and JPEG, the pointer shape, the desktop size, and QEMU extended key events, without which noVNC does not send physical keys. Use `jpeg-encoder` 0.7.1 (MIT or Apache-2.0, and IJG, which asks for a credit in the docs), quality 80 without chroma subsampling, so that text stays sharp.
-- **Do not offer fences or continuous updates.** noVNC then asks for each picture after it has handled the last one, so a slow browser or line gets fewer pictures and nothing piles up. The Server needs no acknowledgement window. The cost is at most one picture per round trip.
+- Offer only: Tight with solid fill and JPEG, the pointer shape, the desktop size, and QEMU extended key events, without which noVNC does not send physical keys. Use `jpeg-encoder` 0.7.1 with its `simd` feature (MIT or Apache-2.0, and IJG, which asks for a credit in the docs), quality 80 without chroma subsampling, so that text stays sharp.
+- **Offer continuous updates and fences, with at most 3 pictures on their way.** Put a fence after each picture; noVNC answers it once it has handled the picture. A slow browser or line still gets fewer pictures and at most 3 pile up. Waiting for a request per picture was too slow in the prototype: 5.7 pictures a second with the same encoder, against 9.7.
+- Cut changed areas into tiles of at most 320×128, so that blank ones become a solid fill, and encode them on two threads.
 - Combine changes between requests and send at most 20 pictures a second.
 
 ### Input
@@ -228,7 +254,7 @@ The service runs in Session 0 and cannot see or touch a desktop. It starts a hid
 
 | Event | What happens |
 |---|---|
-| Lock | Pause as `LOCKED`: no picture, input dropped |
+| Lock | Pause as `LOCKED`: no picture, input dropped. **Ask Windows whether the session is locked** (`WTSSessionInfoEx`) before each picture and each input: Windows 11 draws the lock screen on the ordinary desktop, so the desktop's name does not show it |
 | UAC, Ctrl+Alt+Del | Pause as `SECURE_SCREEN` |
 | Sign-out, switching user, or Remote Desktop taking over the console | End with `PERSON_LEFT`. Another person needs their own Prompt |
 | Someone else signs in, by Remote Desktop for example | They get the start Notice within 10 seconds, as with a Remote Shell |
@@ -320,7 +346,7 @@ The same test showed that noVNC accepts such an object in place of a WebSocket, 
 
 Windows sets these. Do not work around them.
 
-- **Windows running as administrator** ignore input from a normal program. The person at the computer can use them.
+- **Windows running as administrator** ignore input from a normal program, and **while one is in front, so does everything else**, the taskbar included. The person at the computer has to use it, close it or put another window in front.
 - **UAC prompts, the lock screen and the sign-in screen** cannot be seen or used. The Agent never changes UAC or Ctrl+Alt+Del policies.
 - **Windows credential dialogs** may ignore remote typing since the January 2026 updates.
 - For administrative work, use Commands, a Remote Shell or a Private Desktop.
@@ -499,7 +525,7 @@ A **Private desktop** button beside **Take over screen**, and its own document, 
 
 - `doc/guide/console-takeover.md` and `doc/guide/private-desktop.md`, linked from `doc/README.md` and `doc/feature-list.md`; the Prompt in `doc/guide/remote-shell.md`; the settings in `doc/guide/endpoints.md`.
 - `doc/security.md`: who is asked and told, the limits above, what is and is not recorded, that the Prompt does not stop an Operator who can run Commands, and that customers must find out what their law requires before turning it off.
-- `doc/deploy.md`: allow for about 5 Mbit/s in and out of the Server per open takeover (an estimate; replace it with the prototype's figure).
+- `doc/deploy.md`: allow for up to about 30 Mbit/s in and out of the Server per open takeover while a full 1080p page scrolls (measured in the prototype), and well under 1 Mbit/s while typing.
 
 ## Build order
 
@@ -519,7 +545,7 @@ Decided in [#416](https://github.com/mtelahun/valence-rmm/issues/416). Each reus
 ### Step 3: Private Desktop on Linux
 
 - **Decided:** the distribution's own `Xvnc`, installed by the customer. It runs as an existing non-root account that an Admin names per Environment, with an optional override per Endpoint. Not offered without one. The Agent never creates accounts or installs `Xvnc`, and reports what is missing.
-- `Xvnc` listens only on a Unix socket (`-rfbunixpath`) that only that account and root can open. **It also opens a TCP port unless given `-rfbport -1`.** The Agent passes its RFB on, so the page and Server stay as they are. Unlike our helper, it offers continuous updates and a clipboard; the Agent must handle both limits itself, and idle time too.
+- `Xvnc` listens only on a Unix socket (`-rfbunixpath`) that only that account and root can open. **It also opens a TCP port unless given `-rfbport -1`.** The Agent passes its RFB on, so the page and Server stay as they are. It offers continuous updates without our limit of 3 pictures, and a clipboard; the Agent must handle both limits itself, and idle time too.
 - **Find out first:** starting a full desktop as another account from a root service, and cleaning up after it; which desktop to require where GNOME and KDE no longer run on X11, and on RHEL 10, which has no X servers.
 
 ### Step 4: Console Takeover on Linux
@@ -548,7 +574,7 @@ Decided in [#416](https://github.com/mtelahun/valence-rmm/issues/416). Each reus
 | Risk | Handling |
 |---|---|
 | The helper captures the screen and sends input, which antivirus products watch for | Part A prototype 7; signing the Agent would help most |
-| One picture per round trip is too slow over long distances | Part A prototype 3; fences can be added in the helper alone |
+| Pictures are too slow over long distances | At most 3 are on their way at once, tested at 50 ms round trip only; the helper alone can raise the limit |
 | Our own RFB code parses input from the network | It runs as the signed-in person; test with arbitrary bytes |
 | Customers turn the Prompt off where the law requires it | On by default, a confirmation, an audit entry, and docs. The lawyer questions in [#415](https://github.com/mtelahun/valence-rmm/issues/415) are still open |
 | Licence advice rules out Private Desktop on Windows 10 and 11, or for some Operators | Ask before building. Commands and Remote Shell still reach those PCs |
