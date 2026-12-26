@@ -40,6 +40,10 @@ The Agent spawns system tools only by the absolute path from `system_tool`
 (`valencermm-agent/src/system_tool.rs`), never by a bare name;
 `valencermm-agent/tests/system_tool_scan.rs` enforces this.
 
+The `node-html-parser` override in `valencermm-web/package.json` exists for the
+`css-what`/`domutils` advisories. Remove it once `vite-prerender-plugin` depends
+on a `node-html-parser` release that needs no override.
+
 ## Validation
 
 `factory/checks.sh` runs all of these (and starts a throwaway Postgres if
