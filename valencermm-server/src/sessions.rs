@@ -165,11 +165,14 @@ impl Sessions {
     }
 
     /// Whether a Remote Shell can be started on the Endpoint now.
-    pub fn remote_shell_state(&self, endpoint_id: Uuid) -> RemoteShellState {
+    /// `prompts`: whether one must ask first.
+    pub fn remote_shell_state(&self, endpoint_id: Uuid, prompts: bool) -> RemoteShellState {
         match self.live.lock().unwrap().get(&endpoint_id) {
             None => RemoteShellState::Offline,
             Some(h) if h.protocol_version < 10 => RemoteShellState::AgentTooOld,
             Some(h) if !h.remote_shell => RemoteShellState::OsTooOld,
+            // It would ignore the request for a Prompt.
+            Some(h) if prompts && h.protocol_version < 11 => RemoteShellState::AgentCannotPrompt,
             Some(_) => RemoteShellState::Available,
         }
     }

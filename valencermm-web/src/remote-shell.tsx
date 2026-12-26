@@ -19,15 +19,18 @@ const ENDED: Record<string, string> = {
   idle: "Nothing was typed or shown for 30 minutes.",
   access_lost: "You are signed out or no longer have access to this Endpoint.",
   notice_failed: "The Endpoint could not tell the people signed in to it, so no shell may run.",
+  refused: "Someone at the computer said no.",
+  no_answer: "Nobody at the computer answered within 30 seconds.",
+  cannot_ask: "Someone is signed in, but the Endpoint could not ask them. Linux Endpoints cannot ask yet.",
   start_failed: "The Endpoint did not start a shell.",
   input_overflow: "Too much was typed or pasted while the shell was not reading.",
   bad_message: "The Server did not accept a message from this page. Reload the page and try again.",
 };
 
-type State = "idle" | "starting" | "open" | "ended" | "refused";
+type State = "idle" | "starting" | "asking" | "open" | "ended" | "refused";
 
 function RemoteShell({ endpointId }: { endpointId: string }) {
-  const [endpoint, setEndpoint] = useState<{ hostname: string; environment: string }>();
+  const [endpoint, setEndpoint] = useState<{ hostname: string; environment: string; prompts: boolean }>();
   const [signedOut, setSignedOut] = useState(false);
   const [error, setError] = useState("");
   const [state, setState] = useState<State>("idle");
@@ -38,14 +41,14 @@ function RemoteShell({ endpointId }: { endpointId: string }) {
   const endButton = useRef<HTMLButtonElement>(null);
   const terminal = useRef<Terminal | undefined>(undefined);
   const socket = useRef<WebSocket | undefined>(undefined);
-  const running = state === "starting" || state === "open";
+  const running = state === "starting" || state === "asking" || state === "open";
 
   async function load() {
     try {
       const [ep, { environments }] = await Promise.all([api.getEndpoint({ id: endpointId }), api.listEnvironments({})]);
       const hostname = ep.hostname || "(hostname not reported yet)";
       document.title = `Remote shell: ${hostname}`;
-      setEndpoint({ hostname, environment: environments.find((e) => e.id === ep.environmentId)?.name ?? "" });
+      setEndpoint({ hostname, environment: environments.find((e) => e.id === ep.environmentId)?.name ?? "", prompts: ep.remoteShellPrompts });
       setSignedOut(false);
       setError("");
     } catch (e) {
@@ -160,7 +163,8 @@ function RemoteShell({ endpointId }: { endpointId: string }) {
         return;
       }
       const msg = JSON.parse(data) as { type: string; reason?: string; exit_code?: number };
-      if (msg.type === "started") {
+      if (msg.type === "asking") setState("asking");
+      else if (msg.type === "started") {
         setState("open");
         term.options.disableStdin = false;
         term.focus();
@@ -180,6 +184,7 @@ function RemoteShell({ endpointId }: { endpointId: string }) {
   const says = {
     idle: "Not started.",
     starting: "Starting…",
+    asking: "Waiting for someone at the computer to agree, for up to 30 seconds.",
     open: "Open.",
     ended: `Ended. ${ending}`,
     refused: ending ? `Not started: ${ending}` : "Not started.",
@@ -205,13 +210,13 @@ function RemoteShell({ endpointId }: { endpointId: string }) {
             Screen reader support
           </label>
           {running ? (
-            <button ref={endButton} class="danger" onClick={end}>End shell</button>
+            <button ref={endButton} class="danger" onClick={end}>{state === "asking" ? "Cancel" : "End shell"}</button>
           ) : (
-            <button onClick={() => void start()}>{state === "ended" ? "Start a new shell" : "Start shell"}</button>
+            <button onClick={() => void start()}>{endpoint?.prompts ? "Ask and start" : state === "ended" ? "Start a new shell" : "Start shell"}</button>
           )}
         </div>
       </div>
-      <p>Runs as root/SYSTEM. Anyone signed in to this computer is told. What you type is not recorded.</p>
+      <p>Runs as root/SYSTEM. {endpoint?.prompts ? "Someone signed in to this computer must agree first, and all of them are told." : "Anyone signed in to this computer is told."} What you type is not recorded.</p>
       <p ref={status} role="status" tabIndex={-1} class={state === "refused" ? "error" : undefined}>{says}</p>
       {error && <p class="error" role="alert">{error}</p>}
       {signedOut && (

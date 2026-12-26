@@ -50,7 +50,11 @@ _Avoid_: Terminal, console, SSH, session
 
 **Notice**:
 The message a person signed in to an Endpoint gets when remote control of it starts or ends. No setting turns it off.
-_Avoid_: Notification (that goes to an Operator), alert, prompt
+_Avoid_: Notification (that goes to an Operator), alert
+
+**Prompt**:
+The question a signed-in person must agree to before remote control of their Endpoint starts. No answer within 30 seconds means no.
+_Avoid_: Notice, consent, approval
 
 **Script**:
 A named interpreter, body and timeout saved on the Server, global to all Environments, that an Operator can run as a Command by name. Only Admins write Scripts; every Operator can read them, so they must not hold secrets. Commands record the Script's name, not a link, so deleting a Script keeps them.

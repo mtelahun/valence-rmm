@@ -41,7 +41,7 @@ const TABS: [string, string][] = [
   ["software", "Software"],
 ];
 
-export function EndpointDetail({ id, tab = "overview", onSessionEnded }: { id: string; tab?: string; onSessionEnded: () => void }) {
+export function EndpointDetail({ isAdmin, id, tab = "overview", onSessionEnded }: { isAdmin: boolean; id: string; tab?: string; onSessionEnded: () => void }) {
   const [endpoint, setEndpoint] = useState<Endpoint | undefined>(undefined);
   const [error, setError] = useState("");
 
@@ -138,6 +138,7 @@ export function EndpointDetail({ id, tab = "overview", onSessionEnded }: { id: s
             <Compliance endpoint={endpoint} />
             <Agent endpoint={endpoint} updated={load} failed={failed} />
           </div>
+          <RemoteControl key={endpoint.id} endpoint={endpoint} isAdmin={isAdmin} saved={load} failed={failed} />
           <Charts id={id} failed={failed} />
           <Services endpoint={endpoint} />
           <Processes id={id} failed={failed} />
@@ -160,6 +161,7 @@ function RemoteShellButton({ endpoint }: { endpoint: Endpoint }) {
     [RemoteShellState.UNSPECIFIED]: "Offline",
     [RemoteShellState.OFFLINE]: "Offline",
     [RemoteShellState.AGENT_TOO_OLD]: "Update the Agent to use Remote Shell",
+    [RemoteShellState.AGENT_CANNOT_PROMPT]: "The person must be asked first: update the Agent, which cannot",
     [RemoteShellState.OS_TOO_OLD]: "Needs Windows 10 1809 or Server 2019",
   }[endpoint.remoteShell];
   return (
@@ -173,6 +175,42 @@ function RemoteShellButton({ endpoint }: { endpoint: Endpoint }) {
         Remote shell
       </button>
     </>
+  );
+}
+
+function RemoteControl({ endpoint, isAdmin, saved, failed }: { endpoint: Endpoint; isAdmin: boolean; saved: () => void; failed: (e: unknown) => void }) {
+  const [always, setAlways] = useState(endpoint.alwaysPrompt);
+  const save = (e: Event) => {
+    e.preventDefault();
+    api.setEndpointAlwaysPrompt({ endpointId: endpoint.id, alwaysPrompt: always }).then(saved).catch(failed);
+  };
+  // Only Admins turn it off.
+  const locked = !isAdmin && endpoint.alwaysPrompt;
+  return (
+    <section>
+      <h3>Remote control</h3>
+      <form class="inline" onSubmit={save}>
+        <label>
+          <input
+            type="checkbox"
+            checked={locked || always}
+            disabled={locked}
+            aria-describedby="always-prompt"
+            onInput={(e) => {
+              setAlways(e.currentTarget.checked);
+            }}
+          />{" "}
+          Always ask the person first
+        </label>
+        {!locked && <button type="submit">Save</button>}
+      </form>
+      <p id="always-prompt" class="muted">
+        {!isAdmin && "Only an Admin can turn this off. "}
+        {endpoint.remoteShellPrompts
+          ? `A Remote Shell starts only if someone signed in agrees${endpoint.alwaysPrompt ? "" : ": the Environment asks for it"}, or nobody is signed in.`
+          : "A Remote Shell starts without asking. Anyone signed in is told."}
+      </p>
+    </section>
   );
 }
 

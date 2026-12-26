@@ -34,7 +34,7 @@ use crate::update_install::{self, Installer};
 /// 8: can install a pinned version of an application.
 /// 9: can install packages on Linux with apt or dnf.
 /// 10: can run a Remote Shell, if its Hello says so.
-pub const PROTOCOL_VERSION: u32 = 10;
+pub const PROTOCOL_VERSION: u32 = 11;
 /// Renew the certificate when it expires within this window.
 pub const RENEW_WITHIN: Duration = Duration::from_secs(30 * 86_400);
 const RENEW_CHECK_EVERY: Duration = Duration::from_secs(86_400);

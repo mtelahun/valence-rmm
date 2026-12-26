@@ -46,6 +46,8 @@ service OperatorService {
 
   rpc CreateEnvironment(CreateEnvironmentRequest) returns (Environment);
   rpc UpdateEnvironment(UpdateEnvironmentRequest) returns (Environment);
+  // Admins only.
+  rpc SetEnvironmentPrompts(SetEnvironmentPromptsRequest) returns (Environment);
   // Admin only. NOT_FOUND for an unknown id; INVALID_ARGUMENT unless confirm_name equals the
   // Environment's name exactly; FAILED_PRECONDITION while it has any Endpoint, revoked or not.
   rpc DeleteEnvironment(DeleteEnvironmentRequest) returns (DeleteEnvironmentResponse);
@@ -93,6 +95,8 @@ service OperatorService {
   // Replaces the Endpoint's watched-service additions and exclusions; takes effect when the
   // Agent reconnects.
   rpc SetEndpointWatchedServices(SetEndpointWatchedServicesRequest) returns (Endpoint);
+  // Any Operator with access turns it on; only Admins turn it off.
+  rpc SetEndpointAlwaysPrompt(SetEndpointAlwaysPromptRequest) returns (Endpoint);
   // Replaces the Endpoint's Required application exclusions (an empty list clears them); counts
   // at once for Compliance and the next window install. INVALID_ARGUMENT, PERMISSION_DENIED.
   rpc SetEndpointRequiredApplicationExclusions(SetEndpointRequiredApplicationExclusionsRequest) returns (Endpoint);
@@ -331,6 +335,13 @@ message Environment {
   repeated string watched_services = 10;
   // The Required applications for winget (Windows Endpoints), sorted.
   repeated string required_winget_applications = 11;
+  // Whether someone signed in must agree before a Remote Shell starts.
+  bool prompt_remote_shell = 12;
+}
+
+message SetEnvironmentPromptsRequest {
+  string environment_id = 1;
+  bool remote_shell = 2;
 }
 
 message AlertRecipient {
@@ -563,6 +574,16 @@ message Endpoint {
   repeated string required_applications_exclude = 29;
   // Whether a Remote Shell can be started now; only on GetEndpoint.
   RemoteShellState remote_shell = 30;
+  // Ask first for every kind of remote control, whatever the Environment says; not set
+  // in lists.
+  bool always_prompt = 31;
+  // Whether a Remote Shell started now would ask first; as above.
+  bool remote_shell_prompts = 32;
+}
+
+message SetEndpointAlwaysPromptRequest {
+  string endpoint_id = 1;
+  bool always_prompt = 2;
 }
 
 enum RemoteShellState {
@@ -572,6 +593,8 @@ enum RemoteShellState {
   REMOTE_SHELL_STATE_AGENT_TOO_OLD = 3;
   // Windows before version 1809 or Server 2019.
   REMOTE_SHELL_STATE_OS_TOO_OLD = 4;
+  // A Prompt is required, and the Agent does not know them.
+  REMOTE_SHELL_STATE_AGENT_CANNOT_PROMPT = 5;
 }
 
 message StartRemoteShellRequest {

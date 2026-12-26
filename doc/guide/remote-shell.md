@@ -7,7 +7,7 @@ To run something once and keep its output, or run it on many Endpoints, use a [C
 ## Open one
 
 1. Open the Endpoint's page and choose **Remote shell**. A new tab opens. Nothing has started yet.
-2. Choose **Start shell**.
+2. Choose **Start shell**, or **Ask and start** if [someone must agree first](#ask-the-person-first).
 
 When the button is disabled, the reason is beside it:
 
@@ -15,6 +15,7 @@ When the button is disabled, the reason is beside it:
 |---|---|
 | **Offline** | Wait for the Endpoint to be Online |
 | **Update the Agent to use Remote Shell** | [Update the Agent](agent-updates.md) |
+| **The person must be asked first: update the Agent, which cannot** | [Update the Agent](agent-updates.md) |
 | **Needs Windows 10 1809 or Server 2019** | Nothing: older Windows cannot run one |
 
 An Endpoint can have 5 Remote Shells at a time.
@@ -24,6 +25,22 @@ An Endpoint can have 5 Remote Shells at a time.
 Everyone signed in to the Endpoint gets a Notice with your username when the shell starts and when it ends. No setting turns this off. If someone cannot be told, the shell does not start.
 
 [Security](../security.md#remote-shells) lists who is not told, such as people connected to a Windows Endpoint over SSH.
+
+## Ask the person first
+
+By default a Remote Shell starts without asking. To require a yes, turn on a Prompt:
+
+- **For an Environment** (Admins only): open it and tick **Ask the person before a Remote Shell starts**.
+- **For one Endpoint:** on its page, tick **Always ask the person first**. Any Operator with access can turn this on; only an Admin can turn it off.
+
+Either one is enough. A change applies to the next Remote Shell.
+
+Everyone signed in at a desktop is asked at once, with your username. The first answer decides, and No is the default button. The shell does not start when:
+
+- the answer is No, or nobody answers within 30 seconds. A locked Windows PC usually ends this way.
+- someone is signed in but cannot be asked. This is so for people signed in only over SSH or at a text terminal, and for everyone on Linux: a Linux Agent cannot ask yet.
+
+When nobody is signed in there is nobody to ask, and the shell starts.
 
 ## In the terminal
 
@@ -44,4 +61,4 @@ What you started in it ends too, with some exceptions on Linux and macOS: what s
 
 ## What is recorded
 
-The [Audit log](operators-and-access.md#audit-log) shows who opened a Remote Shell, on which Endpoint, from which address, how long it lasted and why it ended. What you type and what the shell shows are not recorded on the Server. The shell itself may keep a history on the Endpoint, as `bash` does.
+The [Audit log](operators-and-access.md#audit-log) shows who opened a Remote Shell, on which Endpoint, from which address, how long it lasted, why it ended, whether a Prompt was required and how it was answered. Changes to the Prompt settings are there too. What you type and what the shell shows are not recorded on the Server. The shell itself may keep a history on the Endpoint, as `bash` does.

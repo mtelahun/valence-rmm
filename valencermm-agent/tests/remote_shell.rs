@@ -3,9 +3,10 @@
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Once};
+use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 
+use anyhow::Context;
 use futures_util::{SinkExt, StreamExt};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
@@ -20,17 +21,21 @@ use tokio_stream::wrappers::ReceiverStream;
 use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest, Message};
 use tokio_tungstenite::WebSocketStream;
 use uuid::Uuid;
-use valencermm_agent::notices::{Notices, Person};
+use valencermm_agent::notices::{Answer, Notices, Person};
 use valencermm_agent::{pairing, remote_shell, session, state::Paired};
 use valencermm_proto::agent::v1::agent_service_client::AgentServiceClient;
 use valencermm_proto::agent::v1::agent_service_server::AgentServiceServer;
+use valencermm_proto::agent::v1::remote_shell_from_agent::{
+    Asking, Attach, Message as FromAgent, Started,
+};
 use valencermm_proto::agent::v1::{
     agent_message, remote_shell_from_agent, server_message, AgentMessage, Hello,
     RemoteShellFromAgent, RemoteShellRequest,
 };
 use valencermm_proto::operator::v1::{
-    Endpoint, GetEndpointRequest, LoginRequest, LoginResponse, LogoutRequest, RemoteShellState,
-    RevokeEndpointRequest, StartRemoteShellRequest, StartRemoteShellResponse,
+    Endpoint, Environment, GetEndpointRequest, LoginRequest, LoginResponse, LogoutRequest,
+    RemoteShellState, RevokeEndpointRequest, SetEndpointAlwaysPromptRequest,
+    SetEnvironmentPromptsRequest, StartRemoteShellRequest, StartRemoteShellResponse,
 };
 use valencermm_server::agent_updates::Releases;
 use valencermm_server::ca::Ca;
@@ -42,7 +47,7 @@ type Tls = tokio_rustls::client::TlsStream<TcpStream>;
 type Socket = WebSocketStream<Tls>;
 
 #[derive(Clone, Default)]
-struct Fake(Arc<AtomicBool>);
+struct Fake(Arc<AtomicBool>, Arc<Mutex<Option<Answer>>>);
 
 impl Notices for Fake {
     async fn signed_in(&self) -> anyhow::Result<Vec<Person>> {
@@ -55,6 +60,9 @@ impl Notices for Fake {
     async fn notify(&self, _: &[Person], _: &str) -> anyhow::Result<()> {
         anyhow::ensure!(!self.0.load(Ordering::Relaxed), "broken");
         Ok(())
+    }
+    async fn ask(&self, _: &[Person], _: &str) -> anyhow::Result<Answer> {
+        self.1.lock().unwrap().context("cannot ask")
     }
 }
 
@@ -151,7 +159,7 @@ async fn start(pool: PgPool) -> Rig {
 
 impl Rig {
     async fn agent(&self) -> Agent {
-        self.agent_that(10, true, true).await
+        self.agent_that(11, true, true).await
     }
 
     async fn agent_that(&self, protocol_version: u32, supported: bool, answer: bool) -> Agent {
@@ -812,4 +820,141 @@ async fn output_waits_for_the_browser_and_input_does_not(pool: PgPool) {
     let last = browser.next().await;
     assert_eq!(last["exit_code"], 3, "{last}");
     assert!(browser.bytes < 1024 * 1024, "{}", browser.bytes);
+}
+
+#[sqlx::test(migrations = "../valencermm-server/migrations")]
+async fn a_shell_asks_first_when_a_setting_says_so(pool: PgPool) {
+    const PERMISSION_DENIED: i32 = 7;
+    const FAILED_PRECONDITION: i32 = 9;
+    let rig = start(pool).await;
+    let admin = rig.login("admin").await;
+    let (_, member) = rig.member("ann").await;
+    let agent = rig.agent().await;
+    let environment = |remote_shell| SetEnvironmentPromptsRequest {
+        environment_id: rig.environment_id.to_string(),
+        remote_shell,
+    };
+    let always = |always_prompt| SetEndpointAlwaysPromptRequest {
+        endpoint_id: agent.id.to_string(),
+        always_prompt,
+    };
+    let set = |cookie, msg| rig.call::<Environment>("SetEnvironmentPrompts", cookie, msg);
+    let set_always = |cookie, msg| rig.call::<Endpoint>("SetEndpointAlwaysPrompt", cookie, msg);
+
+    // Only an Admin changes the Environment or turns an Endpoint's own setting off.
+    assert_eq!(
+        set(&member, environment(true)).await.err(),
+        Some(PERMISSION_DENIED)
+    );
+    let (_, endpoint) = set_always(&member, always(true)).await.unwrap();
+    assert!(endpoint.always_prompt && endpoint.remote_shell_prompts);
+    assert_eq!(
+        set_always(&member, always(false)).await.err(),
+        Some(PERMISSION_DENIED)
+    );
+
+    let answer = |a| *agent.notices.1.lock().unwrap() = a;
+    for (given, reason) in [
+        (Some(Answer::No), "refused"),
+        (Some(Answer::None), "no_answer"),
+        (None, "cannot_ask"),
+    ] {
+        answer(given);
+        let mut browser = rig.opened(&admin, agent.id).await;
+        assert_eq!(browser.next().await, json!({"type": "asking"}));
+        browser.ended(reason).await;
+    }
+
+    // Either setting is enough.
+    let (_, environment_now) = set(&admin, environment(true)).await.unwrap();
+    assert!(environment_now.prompt_remote_shell);
+    let (_, endpoint) = set_always(&admin, always(false)).await.unwrap();
+    assert!(!endpoint.always_prompt && endpoint.remote_shell_prompts);
+    answer(Some(Answer::Yes));
+    let mut browser = rig.opened(&admin, agent.id).await;
+    assert_eq!(browser.next().await, json!({"type": "asking"}));
+    assert_eq!(browser.next().await, json!({"type": "started"}));
+    browser.send(json!({"type": "end"})).await;
+    browser.ended("closed").await;
+
+    // An Agent that would ignore the question gets no shell.
+    let old = rig.agent_that(10, true, true).await;
+    assert_eq!(
+        rig.ticket(&admin, old.id).await.err(),
+        Some(FAILED_PRECONDITION)
+    );
+
+    set(&admin, environment(false)).await.unwrap();
+    let mut browser = rig.shell(&admin, old.id).await;
+    browser.send(json!({"type": "end"})).await;
+    browser.ended("closed").await;
+
+    let entries = rig.audit(10).await;
+    let details = |action: &str, key: &str| -> Vec<Value> {
+        let of = entries.iter().filter(|(a, _)| a == action);
+        of.map(|(_, d)| d[key].clone()).collect()
+    };
+    let asked = json!([true, true, true, true, false]);
+    assert_eq!(json!(details("start_remote_shell", "prompt")), asked);
+    let mut answers = details("end_remote_shell", "prompt_answer");
+    answers.sort_by_key(|a| a.to_string());
+    assert_eq!(json!(answers), json!(["no", "none", "yes", null, null]));
+    let settings: Vec<(String, Value)> = sqlx::query_as(
+        "SELECT action, detail FROM audit_log WHERE action LIKE 'set_%_prompt%' ORDER BY id",
+    )
+    .fetch_all(&rig.pool)
+    .await
+    .unwrap();
+    let changes: Vec<_> = settings
+        .iter()
+        .map(|(a, d)| (a.as_str(), d.clone()))
+        .collect();
+    let environment = |old, new| json!({"old_remote_shell": old, "new_remote_shell": new});
+    assert_eq!(
+        changes,
+        [
+            (
+                "set_endpoint_always_prompt",
+                json!({"old": false, "new": true})
+            ),
+            ("set_environment_prompts", environment(false, true)),
+            (
+                "set_endpoint_always_prompt",
+                json!({"old": true, "new": false})
+            ),
+            ("set_environment_prompts", environment(true, false)),
+        ]
+    );
+}
+
+#[sqlx::test(migrations = "../valencermm-server/migrations")]
+async fn an_agent_that_asks_gets_longer_to_start(pool: PgPool) {
+    let rig = start(pool).await;
+    rig.limits(|l| {
+        l.start = Duration::from_millis(300);
+        l.answer = Duration::from_secs(2);
+    });
+    let admin = rig.login("admin").await;
+    let mut agent = rig.agent_that(11, true, false).await;
+    for ask in [true, false] {
+        let mut browser = rig.opened(&admin, agent.id).await;
+        let shell = agent.requests.recv().await.unwrap().id;
+        let paired = Paired::load(agent.dir.path()).unwrap();
+        let mut client = AgentServiceClient::new(session::connect(&paired).await.unwrap());
+        let (tx, rx) = mpsc::channel(4);
+        let send = |m| tx.send(RemoteShellFromAgent { message: Some(m) });
+        send(FromAgent::Attach(Attach { id: shell })).await.unwrap();
+        let _call = client.remote_shell(ReceiverStream::new(rx)).await.unwrap();
+        if ask {
+            send(FromAgent::Asking(Asking {})).await.unwrap();
+            assert_eq!(browser.next().await, json!({"type": "asking"}));
+            sleep(Duration::from_millis(900)).await;
+            send(FromAgent::Started(Started { people_notified: 1 }))
+                .await
+                .unwrap();
+            assert_eq!(browser.next().await, json!({"type": "started"}));
+        } else {
+            browser.ended("start_failed").await;
+        }
+    }
 }
