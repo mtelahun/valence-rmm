@@ -9,7 +9,7 @@ publish = false
 
 [dependencies]
 anyhow = "1"
-jpeg-encoder = "0.7.1"
+jpeg-encoder = { version = "0.7.1", features = ["simd"] }
 windows-service = "0.8.1"
 
 [dependencies.windows]

@@ -28,6 +28,7 @@ static OUT: Mutex<()> = Mutex::new(());
 /// Milliseconds since START of the person's last mouse movement.
 static LOCAL_MOUSE: AtomicU64 = AtomicU64::new(0);
 static BANNER: AtomicIsize = AtomicIsize::new(0);
+static READ_US: AtomicU64 = AtomicU64::new(0);
 static SECURE: AtomicBool = AtomicBool::new(false);
 /// The captured screen's place on the virtual desktop.
 static LEFT: AtomicI32 = AtomicI32::new(0);
@@ -448,50 +449,70 @@ impl Screen {
         let pitch = map.RowPitch as usize;
         let screen = std::slice::from_raw_parts(map.pData as *const u8, pitch * self.height as usize);
         let extra: &[i32] = if first { &[-258] } else { &[] };
+        // Read the mapped memory once, in one pass, then encode from ordinary memory.
+        let began = Instant::now();
+        let screen = screen.to_vec();
+        self.context.Unmap(&self.staging, 0);
+        READ_US.fetch_add(began.elapsed().as_micros() as u64, SeqCst);
         let mut out = vec![0, 0];
         out.extend(((areas.len() + extra.len()) as u16).to_be_bytes());
         for e in extra {
             out.extend([0; 8]);
             out.extend(e.to_be_bytes());
         }
-        for a in areas {
-            let (w, h) = ((a.right - a.left) as usize, (a.bottom - a.top) as usize);
-            for v in [a.left as u16, a.top as u16, w as u16, h as u16] {
-                out.extend(v.to_be_bytes());
-            }
-            out.extend(7i32.to_be_bytes());
-            let mut pixels = Vec::with_capacity(w * h * 4);
-            for y in a.top as usize..a.bottom as usize {
-                let from = y * pitch + a.left as usize * 4;
-                pixels.extend_from_slice(&screen[from..from + w * 4]);
-            }
-            let c = [pixels[0], pixels[1], pixels[2]];
-            if pixels.chunks_exact(4).all(|p| p[..3] == c) {
-                out.extend([0x80, c[2], c[1], c[0]]);
-                continue;
-            }
-            let mut jpeg = Vec::new();
-            let mut enc = jpeg_encoder::Encoder::new(&mut jpeg, 80);
-            enc.set_sampling_factor(jpeg_encoder::SamplingFactor::F_1_1);
-            enc.encode(&pixels, w as u16, h as u16, jpeg_encoder::ColorType::Bgra)?;
-            out.push(0x90);
-            let n = jpeg.len();
-            if n < 1 << 7 {
-                out.push(n as u8);
-            } else if n < 1 << 14 {
-                out.extend([n as u8 | 0x80, (n >> 7) as u8]);
-            } else {
-                out.extend([n as u8 | 0x80, (n >> 7) as u8 | 0x80, (n >> 14) as u8]);
-            }
-            out.extend(jpeg);
+        let half = areas.len().div_ceil(2).max(1);
+        let parts = std::thread::scope(|t| {
+            let work: Vec<_> = areas
+                .chunks(half)
+                .map(|c| t.spawn(|| encode(&screen, pitch, c)))
+                .collect();
+            work.into_iter().map(|w| w.join().unwrap()).collect::<Vec<_>>()
+        });
+        for p in parts {
+            out.extend(p?);
         }
-        self.context.Unmap(&self.staging, 0);
         Ok(out)
     }
 
     fn whole(&self) -> RECT {
         RECT { left: 0, top: 0, right: self.width as i32, bottom: self.height as i32 }
     }
+}
+
+fn encode(screen: &[u8], pitch: usize, areas: &[RECT]) -> anyhow::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    for a in areas {
+        let (w, h) = ((a.right - a.left) as usize, (a.bottom - a.top) as usize);
+        for v in [a.left as u16, a.top as u16, w as u16, h as u16] {
+            out.extend(v.to_be_bytes());
+        }
+        out.extend(7i32.to_be_bytes());
+        let mut pixels = Vec::with_capacity(w * h * 4);
+        for y in a.top as usize..a.bottom as usize {
+            let from = y * pitch + a.left as usize * 4;
+            pixels.extend_from_slice(&screen[from..from + w * 4]);
+        }
+        let c = [pixels[0], pixels[1], pixels[2]];
+        if pixels.chunks_exact(4).all(|p| p[..3] == c) {
+            out.extend([0x80, c[2], c[1], c[0]]);
+            continue;
+        }
+        let mut jpeg = Vec::new();
+        let mut enc = jpeg_encoder::Encoder::new(&mut jpeg, 80);
+        enc.set_sampling_factor(jpeg_encoder::SamplingFactor::F_1_1);
+        enc.encode(&pixels, w as u16, h as u16, jpeg_encoder::ColorType::Bgra)?;
+        out.push(0x90);
+        let n = jpeg.len();
+        if n < 1 << 7 {
+            out.push(n as u8);
+        } else if n < 1 << 14 {
+            out.extend([n as u8 | 0x80, (n >> 7) as u8]);
+        } else {
+            out.extend([n as u8 | 0x80, (n >> 7) as u8 | 0x80, (n >> 14) as u8]);
+        }
+        out.extend(jpeg);
+    }
+    Ok(out)
 }
 
 /// Joins what overlaps, then cuts to what one Tight area can hold.
@@ -514,10 +535,10 @@ fn tidy(mut areas: Vec<RECT>, whole: RECT) -> Vec<RECT> {
         let (top, bottom) = (a.top.max(0), a.bottom.min(whole.bottom));
         let (mut x, right) = (a.left.max(0), a.right.min(whole.right));
         while x < right && top < bottom {
-            let to = right.min(x + 1024);
+            let to = right.min(x + 320);
             let mut y = top;
             while y < bottom {
-                let end = bottom.min(y + 256);
+                let end = bottom.min(y + 128);
                 cut.push(RECT { left: x, top: y, right: to, bottom: end });
                 y = end;
             }
@@ -634,8 +655,8 @@ unsafe fn capture(wanted: Arc<Wanted>, size: std::sync::mpsc::Sender<(u16, u16)>
         }
         if report.elapsed() > Duration::from_secs(5) {
             log(format!(
-                "{pictures} pictures, {} KiB, {:?} each, in {:?}",
-                bytes / 1024, spent / pictures.max(1), report.elapsed()
+                "{pictures} pictures, {} KiB, read {} us each, {:?} each, in {:?}",
+                bytes / 1024, READ_US.swap(0, SeqCst) / pictures.max(1) as u64, spent / pictures.max(1), report.elapsed()
             ));
             (pictures, bytes, spent, report) = (0, 0, Duration::ZERO, Instant::now());
         }
