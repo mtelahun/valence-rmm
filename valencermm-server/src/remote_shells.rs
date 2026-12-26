@@ -353,7 +353,7 @@ impl From<&'static str> for End {
 /// What the parts of one relay share.
 struct Relay {
     input: mpsc::UnboundedSender<ToAgent>,
-    /// Input bytes the Agent's call has yet to take.
+    /// Input bytes the Agent's call has yet to take; see `cost`.
     queued: AtomicUsize,
     sent: AtomicU64,
     acknowledged: AtomicU64,
@@ -362,6 +362,24 @@ struct Relay {
     people_notified: AtomicU32,
     /// When input or output last passed.
     active: Mutex<Instant>,
+}
+
+impl Relay {
+    /// Queues a message for the Agent; `false` when too much waits already.
+    fn queue(&self, message: ToAgent) -> bool {
+        let size = cost(&message);
+        let fits = self.queued.fetch_add(size, Ordering::Relaxed) + size <= INPUT_LIMIT;
+        let _ = self.input.send(message);
+        fits
+    }
+}
+
+/// What a queued message counts for: a resize too takes memory while the Agent is stalled.
+fn cost(message: &ToAgent) -> usize {
+    match message {
+        ToAgent::Input(bytes) => bytes.len(),
+        ToAgent::Resize(_) => 64,
+    }
 }
 
 async fn relay(mut socket: WebSocket, mut shell: Shell, sessions: Arc<Sessions>) {
@@ -558,17 +576,17 @@ async fn browser(
                 relay
                     .bytes_in
                     .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-                let queued = relay.queued.fetch_add(bytes.len(), Ordering::Relaxed);
-                if queued + bytes.len() > INPUT_LIMIT {
-                    return "input_overflow".into();
-                }
                 for chunk in bytes.chunks(CHUNK) {
-                    let _ = relay.input.send(ToAgent::Input(chunk.to_vec()));
+                    if !relay.queue(ToAgent::Input(chunk.to_vec())) {
+                        return "input_overflow".into();
+                    }
                 }
             }
             Message::Text(text) => match browser_message(&text) {
                 Some(Browser::Resize(size)) => {
-                    let _ = relay.input.send(ToAgent::Resize(size));
+                    if !relay.queue(ToAgent::Resize(size)) {
+                        return "input_overflow".into();
+                    }
                 }
                 Some(Browser::Ack(bytes)) => {
                     relay.acknowledged.fetch_add(bytes, Ordering::Relaxed);
@@ -603,10 +621,7 @@ async fn feed(
 ) -> End {
     if let Ok(outbound) = outbound.await {
         while let Some(message) = input.recv().await {
-            let size = match &message {
-                ToAgent::Input(bytes) => bytes.len(),
-                ToAgent::Resize(_) => 0,
-            };
+            let size = cost(&message);
             let message = RemoteShellToAgent {
                 message: Some(message),
             };
