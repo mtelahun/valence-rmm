@@ -40,7 +40,7 @@ A Remote Shell ends when you choose **End shell**, type `exit` or close the tab.
 - when you sign out, your sign-in expires (after 12 hours) or you lose access to the Endpoint
 - when the connection to the Server or the Endpoint is lost, or the Server restarts. A lost shell cannot be picked up again.
 
-What you started in it ends too, with some exceptions on Linux and macOS: programs started with `nohup` when you type `exit`, and those that leave the shell's session, as with `setsid` or `tmux`.
+What you started in it ends too, with some exceptions on Linux and macOS: what still runs in the background when you type `exit`, and programs that leave the shell's session, as with `setsid` or `tmux`.
 
 ## What is recorded
 

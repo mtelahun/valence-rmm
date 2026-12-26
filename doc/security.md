@@ -120,7 +120,7 @@ Stated plainly, so you can decide whether they matter for you:
 - **No multi-factor sign-in, single sign-on or API keys.** Operators sign in with a username and password.
 - **One Server process.** Sign-in limits and live Sessions are held in that process's memory; restarting the Server clears the sign-in locks. Running several Server instances behind a load balancer is not supported.
 - **Broad Environment access.** There are no finer roles: an Operator in an Environment can run any Command and open a Remote Shell on all of its Endpoints.
-- **A program can outlive its Remote Shell.** On Linux and macOS, one that leaves the shell's session (as with `setsid`) keeps running after the shell ends; so does one started with `nohup` when the Operator types `exit`.
+- **A program can outlive its Remote Shell.** On Linux and macOS, one that leaves the shell's session (as with `setsid`) keeps running after the shell ends; so does anything still running in the background when the Operator types `exit`.
 - **Scripts are global.** Every Operator can read every saved Script.
 - **The Pairing Token is on the command line.** The install one-liner contains it, so it can stay in shell history and be seen in the process list while it runs.
 - **The CA key is unencrypted on disk**, protected only by file permissions.

@@ -752,14 +752,32 @@ async fn every_other_end_has_its_reason(pool: PgPool) {
     expected.push("endpoint_lost");
     rig.audit(16).await;
 
+    // More than an Agent that takes nothing may leave waiting, as input or as resizes.
+    let silent = rig.agent_that(10, true, false).await;
+    for (count, message) in [
+        (17, Message::Binary(vec![b'x'; 64 * 1024].into())),
+        (
+            17_000,
+            Message::Text(r#"{"type":"resize","cols":80,"rows":24}"#.into()),
+        ),
+    ] {
+        let mut browser = rig.opened(&cookie, silent.id).await;
+        for _ in 0..count {
+            browser.socket.feed(message.clone()).await.unwrap();
+        }
+        browser.socket.flush().await.unwrap();
+        browser.ended("input_overflow").await;
+        expected.push("input_overflow");
+    }
+    rig.audit(20).await;
+
     // No answer from the Agent.
     rig.limits(|l| l.start = Duration::from_millis(300));
-    let silent = rig.agent_that(10, true, false).await;
     let mut browser = rig.opened(&cookie, silent.id).await;
     browser.ended("start_failed").await;
     expected.push("start_failed");
 
-    let audit = rig.audit(18).await;
+    let audit = rig.audit(22).await;
     let reasons: Vec<_> = audit
         .iter()
         .filter(|(action, _)| action == "end_remote_shell")

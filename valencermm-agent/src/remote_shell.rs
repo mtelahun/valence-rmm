@@ -29,6 +29,8 @@ const CHUNK: usize = 16 * 1024;
 const NEW_PEOPLE_EVERY: Duration = Duration::from_secs(10);
 /// How long a shell that must end gets before it is killed.
 const END_GRACE: Duration = Duration::from_secs(2);
+/// How long what the shell wrote last may take to send after it exited.
+const LAST_OUTPUT: Duration = Duration::from_secs(10);
 
 /// Whether this OS has what a Remote Shell needs. Windows has ConPTY since version 1809 and
 /// Server 2019; portable-pty panics without it.
@@ -145,7 +147,10 @@ async fn relay(
     let started = Started {
         people_notified: users.len() as u32,
     };
-    tx.send(message(FromAgent::Started(started))).await.ok()?;
+    if tx.send(message(FromAgent::Started(started))).await.is_err() {
+        shell.end().await;
+        return None;
+    }
 
     let new_people = async {
         loop {
@@ -187,20 +192,23 @@ async fn relay(
             _ = tx.closed() => break None,
             code = &mut shell.exited => {
                 shell.close_terminal();
-                // What it wrote last. Something it left running can keep the terminal open.
-                let mut last = output.take();
-                loop {
-                    if let Some(chunk) = last {
-                        let send = tx.send(message(FromAgent::Output(chunk)));
-                        if !matches!(timeout(Duration::from_secs(30), send).await, Ok(Ok(()))) {
+                // What it wrote last. Something it left running can keep the terminal open, and
+                // print for ever.
+                let last = async {
+                    let mut last = output.take();
+                    loop {
+                        if let Some(chunk) = last {
+                            if tx.send(message(FromAgent::Output(chunk))).await.is_err() {
+                                break;
+                            }
+                        }
+                        last = timeout(END_GRACE, shell.output.recv()).await.ok().flatten();
+                        if last.is_none() {
                             break;
                         }
                     }
-                    last = timeout(END_GRACE, shell.output.recv()).await.ok().flatten();
-                    if last.is_none() {
-                        break;
-                    }
-                }
+                };
+                let _ = timeout(LAST_OUTPUT, last).await;
                 return Some(exited(code.ok()));
             }
             e = &mut new_people => {
@@ -740,6 +748,21 @@ mod tests {
             other => panic!("{other:?}"),
         }
         t.done().await;
+    }
+
+    /// What it left behind may print for ever, and nobody can type any more.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exit_ends_the_shell_while_a_leftover_program_prints() {
+        let mut t = start(Fake::default());
+        assert!(matches!(t.next().await, Some(FromAgent::Started(_))));
+        t.type_line("(while echo x; do sleep 0.2; done &); exit 4")
+            .await;
+        let ended = timeout(Duration::from_secs(20), t.next()).await;
+        let Ok(Some(FromAgent::Ended(ended))) = ended else {
+            panic!("{ended:?}");
+        };
+        assert_eq!(ended.exit_code, Some(4));
     }
 
     #[cfg(unix)]
