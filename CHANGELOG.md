@@ -8,6 +8,9 @@
   2019, or later. Other Agents keep working with this Server.
 - After the upgrade, every Operator who may run Commands on an Endpoint may also open a Remote
   Shell on it. No setting turns this off.
+- Remote Shell on Windows and macOS Endpoints, and its page in Safari, have been through automated tests
+  at most; nobody has checked them by hand. Try it on one Endpoint first, and check that the
+  person signed in there sees the notice.
 - A reverse proxy in front of the Operator port must pass WebSocket upgrades and keep the
   browser's `Host` header for Remote Shell to work: see [doc/deploy.md](doc/deploy.md).
 
