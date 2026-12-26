@@ -1,0 +1,26 @@
+# Throwaway: builds the Console Takeover prototype on this branch only.
+name: Prototype
+on:
+  push:
+    branches: ["prototype/console-takeover-windows"]
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+      - run: cargo build --release --manifest-path prototype/Cargo.toml
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+      - run: prototype/target/release/takeover-proto.exe selftest
+        continue-on-error: true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: takeover-proto-${{ matrix.os }}
+          path: prototype/target/release/takeover-proto.exe
+          retention-days: 7
