@@ -583,6 +583,7 @@ mod tests {
         shown: Mutex<Vec<(Vec<String>, String)>>,
         /// `None`: nobody can be asked.
         answer: Option<Answer>,
+        never_answers: bool,
         asked: Mutex<Vec<(Vec<String>, String)>>,
     }
 
@@ -600,6 +601,9 @@ mod tests {
         async fn ask(&self, people: &[Person], question: &str) -> anyhow::Result<Answer> {
             let sessions = people.iter().map(|p| p.session.clone()).collect();
             self.asked.lock().unwrap().push((sessions, question.into()));
+            if self.never_answers {
+                std::future::pending::<()>().await;
+            }
             self.answer.context("cannot ask")
         }
     }
@@ -935,6 +939,25 @@ mod tests {
         t.to = None;
         while t.from.recv().await.is_some() {}
         t.done().await;
+    }
+
+    #[tokio::test]
+    async fn nothing_starts_when_the_operator_gives_up_on_a_prompt() {
+        let mut t = start_with(
+            Fake {
+                people: Mutex::new(vec![person("1", "bob")]),
+                never_answers: true,
+                ..Default::default()
+            },
+            true,
+        );
+        assert!(matches!(t.next().await, Some(FromAgent::Asking(_))));
+        drop(t.from);
+        timeout(Duration::from_secs(5), t.serving)
+            .await
+            .expect("stops waiting")
+            .unwrap();
+        assert!(t.notices.shown.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

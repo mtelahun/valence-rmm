@@ -931,8 +931,8 @@ async fn a_shell_asks_first_when_a_setting_says_so(pool: PgPool) {
 async fn an_agent_that_asks_gets_longer_to_start(pool: PgPool) {
     let rig = start(pool).await;
     rig.limits(|l| {
-        l.start = Duration::from_millis(300);
-        l.answer = Duration::from_secs(2);
+        l.start = Duration::from_secs(2);
+        l.answer = Duration::from_secs(10);
     });
     let admin = rig.login("admin").await;
     let mut agent = rig.agent_that(11, true, false).await;
@@ -944,11 +944,13 @@ async fn an_agent_that_asks_gets_longer_to_start(pool: PgPool) {
         let (tx, rx) = mpsc::channel(4);
         let send = |m| tx.send(RemoteShellFromAgent { message: Some(m) });
         send(FromAgent::Attach(Attach { id: shell })).await.unwrap();
-        let _call = client.remote_shell(ReceiverStream::new(rx)).await.unwrap();
         if ask {
             send(FromAgent::Asking(Asking {})).await.unwrap();
+        }
+        let _call = client.remote_shell(ReceiverStream::new(rx)).await.unwrap();
+        if ask {
             assert_eq!(browser.next().await, json!({"type": "asking"}));
-            sleep(Duration::from_millis(900)).await;
+            sleep(Duration::from_millis(2500)).await;
             send(FromAgent::Started(Started { people_notified: 1 }))
                 .await
                 .unwrap();

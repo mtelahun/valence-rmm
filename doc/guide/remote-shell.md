@@ -40,6 +40,8 @@ Everyone signed in at a desktop is asked at once, with your username. The first 
 - the answer is No, or nobody answers within 30 seconds. A locked Windows PC usually ends this way.
 - someone is signed in but cannot be asked. This is so for people signed in only over SSH or at a text terminal, and for everyone on Linux: a Linux Agent cannot ask yet.
 
+If you cancel while waiting, the question stays on a Windows screen for up to 30 seconds, and answering it does nothing. Ask again only after that: a new question waits behind it.
+
 When nobody is signed in there is nobody to ask, and the shell starts.
 
 ## In the terminal

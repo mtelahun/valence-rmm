@@ -574,8 +574,8 @@ message Endpoint {
   repeated string required_applications_exclude = 29;
   // Whether a Remote Shell can be started now; only on GetEndpoint.
   RemoteShellState remote_shell = 30;
-  // Ask first for every kind of remote control, whatever the Environment says; not set
-  // in lists.
+  // Ask first for every kind of remote control, whatever the Environment says; as
+  // remote_shell, only where one Endpoint is read or this is changed.
   bool always_prompt = 31;
   // Whether a Remote Shell started now would ask first; as above.
   bool remote_shell_prompts = 32;

@@ -6,6 +6,8 @@
 
 - Where a Prompt is required, Remote Shell needs the Agent at this version. Other Agents keep
   working with this Server.
+- Nobody has checked the Prompt by hand on Windows or macOS Endpoints; only automated tests ran
+  there. Try it on one before you require it.
 
 ### Added
 

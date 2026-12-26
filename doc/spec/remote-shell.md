@@ -80,7 +80,7 @@ message RemoteShellToAgent {
 }
 ```
 
-The Agent's `Reason` values are `EXITED`, `NOTICE_FAILED` and `START_FAILED`. The Server ends a shell by ending the call.
+The Agent's `Reason` values are `EXITED`, `NOTICE_FAILED` and `START_FAILED`, and since protocol 11 `REFUSED`, `NO_ANSWER` and `CANNOT_ASK` for a Prompt (see [remote-desktop.md](remote-desktop.md#the-prompt)). The Server ends a shell by ending the call.
 
 ### Server side
 
@@ -88,7 +88,7 @@ The Agent's `Reason` values are `EXITED`, `NOTICE_FAILED` and `START_FAILED`. Th
 - **Do not put shell bytes in `OpenSession`.** Its channels hold 16 messages and carry the heartbeats.
 - Use a second connection, not a second stream on the first. In the transport research, a stalled stream on a shared connection starved the Session at default settings.
 - Send `RemoteShellRequest` with `try_send`. A full channel means Offline, as it does for Commands.
-- The Agent has 15 seconds to attach and 15 more to send `Started`.
+- The Agent has 15 seconds to attach and 15 more to send `Started`, or `Asking` when a Prompt is required; after `Asking` it has 45.
 
 ### Agent side
 
@@ -236,6 +236,7 @@ A browser message over 64 KiB or unknown JSON ends the shell, and so does anothe
 | A message the Server does not accept | `bad_message` |
 | Over 1 MiB of input waits for the shell | `input_overflow` |
 | A signed-in person could not be notified | `notice_failed` |
+| A required Prompt: someone said no, nobody answered, or nobody could be asked | `refused`, `no_answer`, `cannot_ask` |
 | The ticket was never used | `not_opened` |
 
 - Recheck access every 10 seconds with one query covering the sign-in, the Operator, membership and the Endpoint. After 3 failed queries in a row, end the shell.
@@ -249,8 +250,8 @@ A browser message over 64 KiB or unknown JSON ends the shell, and so does anothe
 
 | Action | Detail |
 |---|---|
-| `start_remote_shell` | shell id, client IP |
-| `end_remote_shell` | shell id, reason, exit code, seconds open, bytes in and out, how many people were notified at the start (0 means nobody was signed in) |
+| `start_remote_shell` | shell id, client IP, whether a Prompt was required |
+| `end_remote_shell` | shell id, reason, exit code, seconds open, bytes in and out, how many people were notified at the start (0 means nobody was signed in), whether a Prompt was required and its answer |
 
 Both have the Operator as actor and the Endpoint as target, with its Environment. Add the constants to `audit.rs`. The audit page prints action names as they are, so it needs no change.
 
