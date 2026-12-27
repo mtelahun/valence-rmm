@@ -977,8 +977,6 @@ async fn output(
 
     let mut ping = pings(limits);
     // A Private Desktop's output that waits for its picture socket.
-    // shortcut: an `Ended` behind two such messages is not seen until that socket opens. RDP
-    // clients speak first; watch the call separately if an Agent ever sends output unasked.
     let mut held = None;
     loop {
         let sent = relay.sent.load(Ordering::Relaxed);
@@ -989,6 +987,11 @@ async fn output(
         let next = tokio::select! {
             msg = inbound.next(), if open => match msg {
                 Some(Ok(FromAgent::Output(bytes))) => {
+                    // RDP clients speak first, so output ahead of the picture socket's input is
+                    // unasked for; dropping it keeps an `Ended` behind it in view.
+                    if relay.kind == Kind::Private && relay.bytes_in.load(Ordering::Relaxed) == 0 {
+                        continue;
+                    }
                     relay.sent.fetch_add(bytes.len() as u64, Ordering::Relaxed);
                     *relay.active.lock().unwrap() = Instant::now();
                     if relay.kind == Kind::Private {
