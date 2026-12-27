@@ -863,7 +863,8 @@ impl<W: Windows> Desktops<W> {
                     Ok(Found::Another) => return End::Reason(Reason::AccountInUse),
                     Err(e) => {
                         eprintln!("ending a Private Desktop: {e:#}");
-                        return End::Reason(Reason::AccountInUse);
+                        // Not `AccountInUse`: the last look tries again.
+                        return End::Reason(Reason::SignInFailed);
                     }
                 }
                 continue;
