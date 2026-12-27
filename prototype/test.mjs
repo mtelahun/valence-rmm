@@ -23,12 +23,12 @@ for(let i=0;i<8;i++){await sleep(5000);if(!ps('quser').includes(user))continue;b
 await sleep(20000);await shot('desktop');console.log(ps('quser; qwinsta'));console.log('state:',await ended(),'; password blanked',await p.evaluate(()=>window.blanked),'times');
 console.log('own screen during:',screen('own-during'));
 await p.locator('iron-remote-desktop').click({position:{x:640,y:350}});
-await sleep(12000);await shot('start');await p.locator('iron-remote-desktop').click({position:{x:640,y:350}});await type('who');console.log('typed command ran as:',await wait('C:\\pd\\who.txt',20));await shot('after-type');
-await type('up');await sleep(9000);await shot('uac');
+await sleep(12000);await shot('start');await p.locator('iron-remote-desktop').click({position:{x:640,y:350}});await sleep(1500);await type('who');console.log('typed command ran as:',await wait('C:\\pd\\who.txt',20));await shot('after-type');
+await type('up');await sleep(9000);await shot('uac');console.log('elevated before accepting:',fs.existsSync('C:\\pd\\admin.txt'),'; consent running:',ps('@(Get-Process consent -EA 0).Count'));
 await p.keyboard.press('Alt+y');const g=await wait('C:\\pd\\admin.txt',15);console.log('UAC accepted:',/S-1-16-12288/.test(g)?'ran elevated':g.slice(0,200));await shot('after-uac');
 const mem=()=>ps(`$c=(Get-Process chrome|Measure WorkingSet64 -Sum).Sum/1MB;$r=(Get-Process pd-relay).WorkingSet64/1MB;"chrome {0:n0} MB, relay {1:n1} MB" -f $c,$r`);
-await type('scroll');await sleep(4000);
-const cdp=await p.context().newCDPSession(p);console.log('memory, normal speed:',mem());await cdp.send('Emulation.setCPUThrottlingRate',{rate:20});
+await p.keyboard.press('Escape');await sleep(500);await type('scroll');await sleep(4000);
+const cdp=await p.context().newCDPSession(p);for(let i=0;i<3;i++){await sleep(5000);console.log('memory, normal speed:',mem())}await shot('scrolling');await cdp.send('Emulation.setCPUThrottlingRate',{rate:20});
 for(let i=0;i<6;i++){await sleep(10000);console.log(`memory, 20x slower, ${(i+1)*10} s:`,mem())}
 await cdp.send('Emulation.setCPUThrottlingRate',{rate:1});await sleep(5000);await shot('after-slow');await sleep(0);console.log('state:',await ended());
 await p.evaluate(()=>window.stop());await sleep(4000);console.log('after stop:',await ended());console.log(ps('quser'));

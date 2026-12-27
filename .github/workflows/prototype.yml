@@ -39,6 +39,11 @@ jobs:
           Disable-NetFirewallRule -DisplayGroup 'Remote Desktop'
           Set-NetFirewallProfile -All -Enabled True
           Restart-Service TermService -Force
+          # GitHub's image hides UAC prompts; put Windows' defaults back.
+          $u = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
+          "UAC before: " + (Get-ItemProperty $u | Select EnableLUA, ConsentPromptBehaviorAdmin, PromptOnSecureDesktop)
+          Set-ItemProperty $u ConsentPromptBehaviorAdmin 5
+          Set-ItemProperty $u PromptOnSecureDesktop 1
           New-Item -ItemType Directory -Force C:\pd, out | Out-Null
           'whoami > C:\pd\who.txt' | Set-Content C:\pd\who.cmd
           "powershell Start-Process C:\pd\adm.cmd -Verb RunAs" | Set-Content C:\pd\up.cmd
