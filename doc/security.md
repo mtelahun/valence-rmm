@@ -43,6 +43,10 @@ A Remote Shell is an interactive shell as root or SYSTEM, opened from the web UI
 - **A shell ends** when the Operator closes it or signs out, when their login expires (12 hours at most) or their access is taken away (within about 10 seconds), at once when the Endpoint is Revoked, when the Endpoint stays Offline, and after 30 minutes without input or output. An Endpoint has at most 5 at a time.
 - **On Windows** the Agent loads DLLs by name from the system directory only, so one planted in a `PATH` folder cannot run as SYSTEM.
 
+### Private Desktops
+
+The Server side only: no Agent offers a Private Desktop yet. The Server relays the RDP connection between the browser and the Agent. The Agent ends its TLS, so the Server can read what passes: the account name, the sign-in exchange (NTLM challenge and response, from which a weak password can be guessed offline) and what is typed inside the desktop, passwords included. The web page, not yet built, is to blank the copy of the account's password that RDP sends; a hacked Server could change the page and take it. The Server records none of what passes. The Audit log has who opened it, from which address, on which Endpoint, the account name, how long it lasted, how many bytes passed, how many people were notified, whether a Prompt was required and answered, why it ended, and whether the Operator asked to sign out.
+
 ### Operators
 
 The Operator port serves the web UI and the CLI over TLS with a certificate from a public CA. It speaks HTTP/2 and HTTP/1.1; gRPC itself, which the CLI uses, only over HTTP/2. A client has 10 seconds to finish the TLS handshake and, over HTTP/1.1, 10 seconds to send each request's headers. Passwords are stored as Argon2 hashes. Signing in gives a session token, stored on the Server only as a hash, that lasts 12 hours and ends at logout, on a password change or reset, or when the Operator is disabled.

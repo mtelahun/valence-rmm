@@ -20,6 +20,8 @@
   the person signed in, who must agree first and sees a banner with a Stop button throughout. Admins
   can turn the question off per Environment, not the banner. The web UI has no page for it yet, so
   only the Operator API can start one.
+- The Server side of Private Desktop, a desktop of the Operator's own over Windows Remote Desktop,
+  and Agent protocol 12. No Agent offers Private Desktop yet.
 
 ## 0.6.0 - 2026-12-26
 
