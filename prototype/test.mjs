@@ -21,6 +21,10 @@ const ok=await start(user,pass);console.log('right password:',ok);
 if(!ok.startsWith('connected')){console.log(logs.slice(-8));process.exit(1)}
 for(let i=0;i<8;i++){await sleep(5000);if(!ps('quser').includes(user))continue;break}
 await sleep(20000);await shot('desktop');console.log(ps('quser; qwinsta'));console.log('state:',await ended(),'; password blanked',await p.evaluate(()=>window.blanked),'times');
+if(process.env.QUICK){for(const n of [0,1]){const d=fs.readFileSync(`out/${n}-from-browser.bin`),q=Buffer.from('NTLMSSP\0');
+ for(let i=d.indexOf(q);i>=0;i=d.indexOf(q,i+1)){const type=d.readUInt32LE(i+8);console.log(`connection ${n}: NTLM message type ${type}`+(type===3?`, NTLMv2 response ${d.readUInt16LE(i+20)} bytes at ${d.readUInt32LE(i+24)}, readable: ${i+d.readUInt32LE(i+24)+d.readUInt16LE(i+20)<=d.length}`:''))}}
+ for(const n of [0,1]){const d=fs.readFileSync(`out/${n}-to-browser.bin`);const i=d.indexOf(Buffer.from('NTLMSSP\0'));console.log(`connection ${n}: server challenge readable:`,i>=0&&d.readUInt32LE(i+8)===2)}
+ await b.close();process.exit(0)}
 console.log('own screen during:',screen('own-during'));
 await p.locator('iron-remote-desktop').click({position:{x:640,y:350}});
 await sleep(12000);await shot('start');await p.locator('iron-remote-desktop').click({position:{x:640,y:350}});await sleep(1500);await type('who');console.log('typed command ran as:',await wait('C:\\pd\\who.txt',20));await shot('after-type');

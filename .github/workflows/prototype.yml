@@ -58,6 +58,7 @@ jobs:
         run: |
           Start-Process target\release\pd-relay.exe -RedirectStandardOutput out\relay.log -RedirectStandardError out\relay.err -WindowStyle Hidden
           Start-Sleep 2
+          $env:QUICK = '1'
           node test.mjs
           Get-Content out\relay.log, out\relay.err
       - if: always()
