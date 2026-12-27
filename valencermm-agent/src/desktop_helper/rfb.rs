@@ -343,7 +343,7 @@ impl Picture {
         };
         let mut pixels = vec![0; w * h * 4];
         for y in 0..h {
-            for (x, pixel) in row(y).chunks_exact(4).enumerate() {
+            for (x, pixel) in row(y).as_chunks::<4>().0.iter().enumerate() {
                 let (to_x, to_y) = match turn {
                     Turn::Quarter => (h - 1 - y, x),
                     Turn::ThreeQuarters => (y, w - 1 - x),
@@ -369,7 +369,7 @@ impl Picture {
         }
         let mut out = a.header(TIGHT);
         let blank = [pixels[0], pixels[1], pixels[2]];
-        if pixels.chunks_exact(4).all(|p| p[..3] == blank) {
+        if pixels.as_chunks::<4>().0.iter().all(|p| p[..3] == blank) {
             out.extend([0x80, blank[2], blank[1], blank[0]]);
             return Ok(out);
         }
