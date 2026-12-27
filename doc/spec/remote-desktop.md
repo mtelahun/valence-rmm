@@ -393,7 +393,7 @@ Windows sets these. Do not work around them.
 
 The Operator signs in to the computer with a Windows account, through Windows' own Remote Desktop service. The Agent connects to that service on loopback, and IronRDP's web client shows it. Our helper, banner and RFB code are not involved.
 
-**Built so far:** the contract and the Server. No Agent offers a Private Desktop yet. Nothing tells the Agent that the page sent `end`; the Agent half must add that, so it can sign the session out.
+**Built so far:** the contract, the Server and the Agent on Windows Server 2022 and 2025. There is no web page yet, and no Agent on Windows 10, 11 or Server 2016 offers it. The Server was built ahead of the checks on Windows 10 and 11. The Server tells the Agent of the page's `end` (`end`), and the Agent answers whether Windows signed the session out (`Ended.signed_out`). Nothing of the Agent half has been checked by hand on Windows.
 
 ## Why not the sign-in screen
 

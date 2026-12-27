@@ -21,7 +21,10 @@
   can turn the question off per Environment, not the banner. The web UI has no page for it yet, so
   only the Operator API can start one.
 - The Server side of Private Desktop, a desktop of the Operator's own over Windows Remote Desktop,
-  and Agent protocol 12. No Agent offers Private Desktop yet.
+  and Agent protocol 12.
+- Agents on Windows Server 2022 and 2025 now offer Private Desktop. Remote Desktop must be on, and
+  its port blocked from other computers: the Agent connects on loopback only. The web UI has no page
+  for it yet. It has not been checked by hand on Windows.
 
 ### Fixed
 

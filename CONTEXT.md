@@ -53,7 +53,7 @@ An Operator seeing and controlling the screen of the person signed in at one Onl
 _Avoid_: Remote desktop (that covers Private Desktop too), screen sharing, session
 
 **Private Desktop**:
-An Operator signed in to a desktop of their own on one Online Endpoint, with one of its Windows accounts, over Windows Remote Desktop. No Agent offers it yet. Only its start and end are stored.
+An Operator signed in to a desktop of their own on one Online Endpoint, with one of its Windows accounts, over Windows Remote Desktop. Only its start and end are stored.
 _Avoid_: Remote desktop (that covers Console Takeover too), RDP session, session
 
 **Notice**:
