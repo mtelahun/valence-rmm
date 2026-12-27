@@ -414,7 +414,7 @@ Remote Desktop is such an interface, and has three more advantages: the computer
 | Windows | Offered |
 |---|---|
 | 10 and 11 Pro, Enterprise, Education | While **nobody is using it**: no signed-in person has an unlocked desktop. Otherwise: "Someone is using this computer. Use Take over screen", or, when they are connected by Remote Desktop, "Someone is using this computer through Remote Desktop": neither mode reaches them yet |
-| Server | Always, within the two sessions Windows allows without the Remote Desktop Session Host role |
+| Server | While Windows has a place. Without the Remote Desktop Session Host role it lets two signed-in sessions be connected at once, the one at the screen included; disconnected ones do not count. An Operator may still return to their own session while it is connected |
 | Home | Never: "Windows Home does not allow this" |
 
 - Remote Desktop must be on. The Agent never turns it on, or changes its firewall rules or user list. If it is off: "Remote Desktop is off on this computer".

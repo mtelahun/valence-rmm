@@ -435,24 +435,79 @@ async fn every_refusal_ends_with_its_reason_and_connects_nowhere() {
     }
 }
 
+/// Bob's session at the computer's screen.
+fn at_screen() -> Session {
+    Session {
+        console: true,
+        ..windows_session(1, "S-bob")
+    }
+}
+
+fn disconnected(session: Session) -> Session {
+    Session {
+        connected: false,
+        disconnected_for: Some(Duration::from_secs(60)),
+        ..session
+    }
+}
+
 #[tokio::test]
-async fn the_session_host_role_or_the_console_leave_a_session_free() {
-    for host in [true, false] {
+async fn two_connected_sessions_leave_no_place_without_the_session_host_role() {
+    let dan = || windows_session(3, "S-dan");
+    for (host, sessions, free) in [
+        (false, vec![at_screen(), dan()], false),
+        (false, vec![dan(), windows_session(4, "S-eve")], false),
+        (false, vec![at_screen(), disconnected(dan())], true),
+        (false, vec![disconnected(at_screen()), dan()], true),
+        (true, vec![at_screen(), dan()], true),
+    ] {
         let rig = rig(|w, _| {
             w.host = host;
-            let console = Session {
-                console: true,
-                ..windows_session(1, "S-eve")
-            };
-            let mut sessions = vec![console, windows_session(3, "S-bob")];
-            if host {
-                sessions.push(windows_session(4, "S-dan"));
+            w.sessions = Mutex::new(sessions);
+        })
+        .await;
+        let mut call = rig.open(request_for("carol"));
+        if free {
+            call.started().await;
+        } else {
+            call.ends(Reason::NoFreeSession).await;
+            assert_eq!(rig.connections.load(Ordering::SeqCst), 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn going_back_to_the_own_session_needs_a_place_only_if_it_is_disconnected() {
+    for connected in [true, false] {
+        let rig = rig(|w, _| {
+            let own = windows_session(5, "S-carol");
+            let own = if connected { own } else { disconnected(own) };
+            let mut sessions = vec![at_screen(), own];
+            if !connected {
+                sessions.push(windows_session(3, "S-dan"));
             }
             w.sessions = Mutex::new(sessions);
         })
         .await;
-        rig.open(request_for("carol")).started().await;
+        rig.desktops.update(|e| e.push(remembered()));
+        let mut call = rig.open(request_for("carol"));
+        if connected {
+            call.started().await;
+        } else {
+            call.ends(Reason::NoFreeSession).await;
+        }
     }
+}
+
+#[tokio::test]
+async fn the_last_place_taken_after_started_is_seen_before_connecting() {
+    let rig = rig(|w, _| w.sessions = Mutex::new(vec![at_screen()])).await;
+    let mut call = rig.open(request_for("carol"));
+    call.started().await;
+    rig.add(windows_session(3, "S-dan"));
+    call.input(&first_request()).await;
+    call.ends(Reason::NoFreeSession).await;
+    assert_eq!(rig.connections.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -662,6 +717,21 @@ async fn a_second_desktop_takes_over_the_operators_own_session() {
     }
     assert_eq!(rig.desktops.load()[0].connected_at, 2000);
     assert!(rig.windows.disconnected.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn another_desktops_session_is_disconnected_when_this_one_reaches_it() {
+    let rig = rig(|w, _| w.host = true).await;
+    let _theirs = rig.relaying(5).await;
+    // Zed signs in as Carol, though he asked for Bob, and Windows hands him her desktop.
+    let mut call = rig.open(RemoteDesktopRequest {
+        operator_id: "zed-id".into(),
+        ..request_for("bob")
+    });
+    call.answered().await;
+    rig.windows.sessions.lock().unwrap()[0].connected_at = 2000;
+    call.ends(Reason::AccountInUse).await;
+    assert_eq!(*rig.windows.disconnected.lock().unwrap(), [5]);
 }
 
 #[tokio::test]

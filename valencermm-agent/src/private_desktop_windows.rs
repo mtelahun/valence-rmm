@@ -154,13 +154,12 @@ fn information(session: u32) -> anyhow::Result<Option<WTSINFOW>> {
             Err(e) if e.code() == ERROR_FILE_NOT_FOUND.to_hresult() => return Ok(None),
             Err(e) => return Err(e).context("a session's information"),
         }
-        let information = buffer.0.cast::<WTSINFOW>().read_unaligned();
+        let information = (size as usize >= size_of::<WTSINFOW>())
+            .then(|| buffer.0.cast::<WTSINFOW>().read_unaligned());
         WTSFreeMemory(buffer.0.cast());
-        anyhow::ensure!(
-            size as usize >= size_of::<WTSINFOW>(),
-            "a session's information is too short"
-        );
-        Ok(Some(information))
+        information
+            .context("a session's information is too short")
+            .map(Some)
     }
 }
 

@@ -659,10 +659,12 @@ impl<W: Windows> Desktops<W> {
             .windows
             .session_host()
             .map_err(refused(Reason::NoFreeSession))?;
-        let mine = sessions
-            .iter()
-            .any(|s| own.contains(&s.sign_in()) && s.sid.as_deref() == Some(&sid));
-        if !host && !mine && sessions.iter().filter(|s| !s.console).count() >= 2 {
+        // Windows lets two signed-in sessions be connected, the one at the screen included. Going
+        // back to a connected one needs no further place.
+        let connected = || sessions.iter().filter(|s| s.connected);
+        let mine =
+            connected().any(|s| own.contains(&s.sign_in()) && s.sid.as_deref() == Some(&sid));
+        if !host && !mine && connected().count() >= 2 {
             return Err(Reason::NoFreeSession);
         }
 
@@ -935,19 +937,13 @@ impl<W: Windows> Desktops<W> {
             // The Operator's own may be another of their desktops' too: Windows hands it over.
             let allowed = s.sid.as_deref() == Some(&before.sid)
                 && (was.is_none() || before.own.contains(&s.sign_in()));
-            let mut live = self.live.lock().unwrap();
+            // Also another live desktop's: only this one connects now, so this one reached it.
             if !allowed {
-                let theirs = live
-                    .1
-                    .iter()
-                    .any(|(k, c)| *k != place.key && c.session == Some(s.sign_in()));
-                drop(live);
-                if !theirs {
-                    self.windows.disconnect(s.id)?;
-                    found = Found::Another;
-                }
+                self.windows.disconnect(s.id)?;
+                found = Found::Another;
                 continue;
             }
+            let mut live = self.live.lock().unwrap();
             let claim = live.1.get_mut(&place.key).context("no claim")?;
             claim.session = Some(s.sign_in());
             let entry = Entry {
