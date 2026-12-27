@@ -1,13 +1,13 @@
-import { chromium } from 'playwright-core'; import fs from 'fs'; import { spawnSync } from 'child_process';
+import { chromium } from 'playwright-core'; import fs from 'fs'; import http from 'http'; import { spawnSync } from 'child_process';
 const M='node_modules/@devolutions/', files={'/':['web/index.html','text/html'],'/iron-remote-desktop.js':[M+'iron-remote-desktop/iron-remote-desktop.js','text/javascript'],'/iron-remote-desktop-rdp.js':[M+'iron-remote-desktop-rdp/iron-remote-desktop-rdp.js','text/javascript']};
 const sleep=ms=>new Promise(r=>setTimeout(r,ms)), win=process.platform==='win32';
 const ps=c=>{if(!win)return'';const r=spawnSync('powershell',['-NoProfile','-Command',c],{encoding:'utf8',timeout:60000});return (r.stdout+r.stderr).trim()};
 const b=await chromium.launch(win?{channel:'chrome'}:{executablePath:'/usr/bin/google-chrome',args:['--no-sandbox']});
 const p=await b.newPage({viewport:{width:1300,height:760}});
 const logs=[];p.on('console',m=>logs.push(m.text().slice(0,300)));p.on('pageerror',e=>logs.push('PAGE ERROR '+e));
-await p.route('http://localhost:9700/**',r=>{const f=files[new URL(r.request().url()).pathname];return f?r.fulfill({body:fs.readFileSync(f[0]),contentType:f[1]}):r.fulfill({status:404})});
-await p.goto('http://localhost:9700/');await p.waitForFunction(()=>window.isReady,null,{timeout:30000});console.log('page ready');
-if(!win){await b.close();process.exit(0)}
+http.createServer((q,r)=>{const f=files[q.url];if(!f){r.writeHead(404).end();return}r.writeHead(200,{'content-type':f[1]}).end(fs.readFileSync(f[0]))}).listen(9700,'127.0.0.1');
+await p.goto('http://127.0.0.1:9700/');await p.waitForFunction(()=>window.isReady,null,{timeout:30000});console.log('page ready');
+if(!win){console.log(await p.evaluate(()=>window.start('a','b')));await sleep(500);console.log(logs.slice(-4));await b.close();process.exit(0)}
 const {PD_USER:user,PD_PASS:pass}=process.env;
 const shot=n=>p.screenshot({path:`out/${n}.png`}), ended=()=>p.evaluate(()=>window.endedText??'still open');
 const screen=n=>ps(`Add-Type -A System.Windows.Forms,System.Drawing;$b=[Windows.Forms.SystemInformation]::VirtualScreen;$i=New-Object Drawing.Bitmap $b.Width,$b.Height;[Drawing.Graphics]::FromImage($i).CopyFromScreen($b.Location,[Drawing.Point]::Empty,$b.Size);$i.Save("$PWD\\out\\${n}.png");"$($b.Width)x$($b.Height) session $([Diagnostics.Process]::GetCurrentProcess().SessionId)"`);
