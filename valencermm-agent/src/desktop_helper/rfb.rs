@@ -253,12 +253,18 @@ impl Area {
 /// The largest piece encoded at once: small enough that blank ones are common.
 const TILE: (u32, u32) = (320, 128);
 
-/// Joins the areas that overlap, then cuts them into tiles within `whole`.
-pub fn tiles(mut areas: Vec<Area>, whole: Area) -> Vec<Area> {
-    // Many small ones cost more than one around them.
-    if areas.len() > 24 {
-        areas = areas.into_iter().reduce(Area::joined).into_iter().collect();
+/// One area around them all if there are many: they cost more than that one, and a browser that
+/// takes no pictures must not make them pile up.
+pub fn few(areas: Vec<Area>) -> Vec<Area> {
+    if areas.len() <= 24 {
+        return areas;
     }
+    areas.into_iter().reduce(Area::joined).into_iter().collect()
+}
+
+/// Joins the areas that overlap, then cuts them into tiles within `whole`.
+pub fn tiles(areas: Vec<Area>, whole: Area) -> Vec<Area> {
+    let mut areas = few(areas);
     let mut apart: Vec<Area> = Vec::new();
     while let Some(mut a) = areas.pop() {
         while let Some(at) = apart.iter().position(|b| a.overlaps(*b)) {

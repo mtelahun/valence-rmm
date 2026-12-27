@@ -145,6 +145,9 @@ impl Drop for Attributes {
 }
 
 /// Starts `exe desktop-helper` as the owner of `token`, or as this process's own user.
+///
+/// Microsoft's documentation says that handles are not inherited across sessions. From the service
+/// to the person's session it works all the same: tried on Windows 11 with the prototype.
 pub fn spawn(exe: &Path, token: Option<&OwnedHandle>) -> anyhow::Result<Helper<Running>> {
     let (helper_in, to) = pipe()?;
     let (from, helper_out) = pipe()?;

@@ -384,6 +384,7 @@ pub fn run() {
         match screen.next() {
             Ok(change) => {
                 changed.extend(change.areas);
+                changed = rfb::few(changed);
                 pointer = change.pointer.or(pointer);
             }
             // Among others after a change of the screen's size.

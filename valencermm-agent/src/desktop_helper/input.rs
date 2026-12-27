@@ -109,10 +109,12 @@ impl<D: Desk> Input<D> {
         if presses.is_empty() {
             return;
         }
+        let entry = (key, presses.iter().map(released).collect());
         // A key that repeats, perhaps as something else by now.
-        self.held.retain(|(k, _)| *k != key);
-        self.held
-            .push((key, presses.iter().map(released).collect()));
+        if !self.held.contains(&entry) {
+            self.let_go(key);
+            self.held.push(entry);
+        }
         presses.into_iter().for_each(|a| self.desk.act(a));
     }
 
@@ -215,19 +217,32 @@ fn position(code: u32) -> Option<Act> {
 /// Where a key without a character is, for keyboards on a screen that send no position.
 fn code_of(keysym: u32) -> u32 {
     match keysym {
-        0xff08 => 0x0e, // Backspace
-        0xff09 => 0x0f, // Tab
-        0xff0d => 0x1c, // Enter
-        0xff1b => 0x01, // Escape
-        0xffff => 0xd3, // Delete
-        0xff50 => 0xc7, // Home
-        0xff51 => 0xcb, // Left
-        0xff52 => 0xc8, // Up
-        0xff53 => 0xcd, // Right
-        0xff54 => 0xd0, // Down
-        0xff55 => 0xc9, // Page Up
-        0xff56 => 0xd1, // Page Down
-        0xff57 => 0xcf, // End
+        0xffe1 => 0x2a,                            // Shift
+        0xffe2 => 0x36,                            // right Shift
+        0xffe3 => 0x1d,                            // Ctrl
+        0xffe4 => 0x9d,                            // right Ctrl
+        0xffe5 => 0x3a,                            // Caps Lock
+        0xffe9 => 0x38,                            // Alt
+        0xffea | ISO_LEVEL3_SHIFT => 0xb8,         // right Alt, AltGr
+        0xffe7 | 0xffeb => 0xdb,                   // Windows
+        0xffe8 | 0xffec => 0xdc,                   // right Windows
+        0xff67 => 0xdd,                            // Menu
+        0xff63 => 0xd2,                            // Insert
+        0xffbe..=0xffc7 => keysym - 0xffbe + 0x3b, // F1 to F10
+        0xffc8 | 0xffc9 => keysym - 0xffc8 + 0x57, // F11 and F12
+        0xff08 => 0x0e,                            // Backspace
+        0xff09 => 0x0f,                            // Tab
+        0xff0d => 0x1c,                            // Enter
+        0xff1b => 0x01,                            // Escape
+        0xffff => 0xd3,                            // Delete
+        0xff50 => 0xc7,                            // Home
+        0xff51 => 0xcb,                            // Left
+        0xff52 => 0xc8,                            // Up
+        0xff53 => 0xcd,                            // Right
+        0xff54 => 0xd0,                            // Down
+        0xff55 => 0xc9,                            // Page Up
+        0xff56 => 0xd1,                            // Page Down
+        0xff57 => 0xcf,                            // End
         _ => 0,
     }
 }
@@ -338,9 +353,41 @@ mod tests {
         i.key(0xff0d, 0, true, false);
         assert_eq!(i.done(), [key(0x1c, true)]);
         // Nothing known.
-        i.key(0xffc8, 0, true, false);
+        i.key(0xff13, 0, true, false);
         i.key(0, 0x1234, true, false);
         assert_eq!(i.done(), []);
+    }
+
+    #[test]
+    fn shortcuts_work_without_positions() {
+        let mut i = input(false);
+        i.key(0xffe3, 0, true, false);
+        i.key('c' as u32, 0, true, false);
+        assert_eq!(i.done(), [key(0x1d, true), key(0x2e, true)]);
+        i.release_all();
+        i.done();
+        i.key(0xffc1, 0, true, false);
+        i.key(0xffc9, 0, true, false);
+        assert_eq!(i.done(), [key(0x3e, true), key(0x58, true)]);
+    }
+
+    #[test]
+    fn a_repeating_key_that_changes_lets_go_of_what_it_was() {
+        let mut i = input(false);
+        i.key('a' as u32, US_A, true, false);
+        i.by_character = true;
+        i.key('a' as u32, US_A, true, false);
+        i.key('a' as u32, US_A, true, false);
+        i.release_all();
+        let (old, new) = (0x1e, 0x10);
+        let expected = [
+            key(old, true),
+            key(old, false),
+            key(new, true),
+            key(new, true),
+            key(new, false),
+        ];
+        assert_eq!(i.done(), expected);
     }
 
     #[test]
