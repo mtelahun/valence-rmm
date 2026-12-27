@@ -4,6 +4,19 @@
 <script type="module">
 import '/iron-remote-desktop.js';
 import { Backend, init, credentialsCallback, displayControl } from '/iron-remote-desktop-rdp.js';
+// IronRDP sends the password a second time, in the Client Info message, which the Server can read.
+// Windows already has it from CredSSP, so blank it before it leaves the page.
+let secret; window.blanked = 0;
+const send = WebSocket.prototype.send;
+WebSocket.prototype.send = function (data) {
+  if (secret && typeof data !== 'string') {
+    const bytes = data instanceof ArrayBuffer ? new Uint8Array(data) : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+    const copy = bytes.slice();
+    for (let i = 0; i + secret.length <= copy.length; i++) if (secret.every((b, j) => copy[i + j] === b)) { copy.fill(0, i, i + secret.length); window.blanked++; }
+    data = copy;
+  }
+  return send.call(this, data);
+};
 await init('INFO');
 const el = document.createElement('iron-remote-desktop');
 el.setAttribute('scale', 'real'); el.setAttribute('verbose', 'true');
@@ -12,6 +25,7 @@ const ready = new Promise(r => el.addEventListener('ready', e => r(e.detail.irgU
 document.getElementById('box').append(el);
 const ui = await ready;
 window.start = async (username, password) => {
+  secret = Array.from(password).flatMap(c => [c.charCodeAt(0) & 255, c.charCodeAt(0) >> 8]);
   ui.setEnableClipboard(false);
   const config = ui.configBuilder().withDestination('10.9.8.7:1').withProxyAddress('ws://127.0.0.1:9600/').withAuthToken('none')
     .withDesktopSize({ width: 1280, height: 720 }).withExtension(credentialsCallback(() => ({ username, password, domain: '' }))).build();
@@ -22,6 +36,7 @@ window.start = async (username, password) => {
     return 'connected ' + JSON.stringify(s.initialDesktopSize);
   } catch (e) { return `error kind ${e.kind?.()}: ${e.backtrace?.() ?? e}`; }
 };
+window.metaKey = () => ui.metaKey();
 window.stop = () => ui.shutdown();
 window.isReady = true;
 </script>

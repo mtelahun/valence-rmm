@@ -1,7 +1,7 @@
 import { chromium } from 'playwright-core'; import fs from 'fs'; import http from 'http'; import { spawnSync } from 'child_process';
 const M='node_modules/@devolutions/', files={'/':['web/index.html','text/html'],'/iron-remote-desktop.js':[M+'iron-remote-desktop/iron-remote-desktop.js','text/javascript'],'/iron-remote-desktop-rdp.js':[M+'iron-remote-desktop-rdp/iron-remote-desktop-rdp.js','text/javascript']};
 const sleep=ms=>new Promise(r=>setTimeout(r,ms)), win=process.platform==='win32';
-const ps=c=>{if(!win)return'';const r=spawnSync('powershell',['-NoProfile','-Command',c],{encoding:'utf8',timeout:60000});return (r.stdout+r.stderr).trim()};
+const ps=c=>{if(!win)return'';const r=spawnSync('powershell',['-NoProfile','-Command',c],{encoding:'utf8',timeout:60000});return (r.stdout+r.stderr).trim().replace(/^/gm,'| ')};
 const b=await chromium.launch(win?{channel:'chrome'}:{executablePath:'/usr/bin/google-chrome',args:['--no-sandbox']});
 const p=await b.newPage({viewport:{width:1300,height:760}});
 const logs=[];p.on('console',m=>logs.push(m.text().slice(0,300)));p.on('pageerror',e=>logs.push('PAGE ERROR '+e));
@@ -11,7 +11,7 @@ if(!win){console.log(await p.evaluate(()=>window.start('a','b')));await sleep(50
 const {PD_USER:user,PD_PASS:pass}=process.env;
 const shot=n=>p.screenshot({path:`out/${n}.png`}), ended=()=>p.evaluate(()=>window.endedText??'still open');
 const screen=n=>ps(`Add-Type -A System.Windows.Forms,System.Drawing;$b=[Windows.Forms.SystemInformation]::VirtualScreen;$i=New-Object Drawing.Bitmap $b.Width,$b.Height;[Drawing.Graphics]::FromImage($i).CopyFromScreen($b.Location,[Drawing.Point]::Empty,$b.Size);$i.Save("$PWD\\out\\${n}.png");"$($b.Width)x$($b.Height) session $([Diagnostics.Process]::GetCurrentProcess().SessionId)"`);
-const run=async t=>{await p.keyboard.press('Meta+r');await sleep(2500);await p.keyboard.type(t,{delay:40});await sleep(500);await p.keyboard.press('Enter')};
+const type=async t=>{await p.keyboard.type(t,{delay:40});await sleep(400);await p.keyboard.press('Enter')};
 const wait=async(f,s)=>{for(let i=0;i<s;i++){if(fs.existsSync(f))return fs.readFileSync(f,'latin1').replace(/\0/g,'').trim();await sleep(1000)}return'MISSING'};
 const start=(u,w)=>Promise.race([p.evaluate(([u,w])=>window.start(u,w),[u,w]),sleep(60000).then(()=>'no answer in 60 s')]);
 console.log('own screen before:',screen('own-before'));console.log(ps('quser; qwinsta'));
@@ -20,14 +20,14 @@ await p.reload();await p.waitForFunction(()=>window.isReady);
 const ok=await start(user,pass);console.log('right password:',ok);
 if(!ok.startsWith('connected')){console.log(ps("Get-WinEvent -FilterHashtable @{LogName='Security';Id=4625} -MaxEvents 2|%{$_.Message.Substring(0,900)}"));console.log(logs.slice(-8));process.exit(1)}
 for(let i=0;i<8;i++){await sleep(5000);if(!ps('quser').includes(user))continue;break}
-await sleep(20000);await shot('desktop');console.log(ps('quser; qwinsta'));console.log('state:',await ended());
+await sleep(20000);await shot('desktop');console.log(ps('quser; qwinsta'));console.log('state:',await ended(),'; password blanked',await p.evaluate(()=>window.blanked),'times');
 console.log('own screen during:',screen('own-during'));
 await p.locator('iron-remote-desktop').click({position:{x:640,y:350}});
-await run('cmd /c whoami > C:\\pd\\who.txt');console.log('typed command ran as:',await wait('C:\\pd\\who.txt',20));await shot('after-type');
-await run(`powershell Start-Process cmd -Verb RunAs -Args '/c whoami /groups > C:\\pd\\admin.txt'`);await sleep(9000);await shot('uac');
+await p.evaluate(()=>window.metaKey());await sleep(3500);await shot('start');await type('cmd');await sleep(5000);await type('whoami > C:\\pd\\who.txt');console.log('typed command ran as:',await wait('C:\\pd\\who.txt',20));await shot('after-type');
+await type(`powershell Start-Process cmd -Verb RunAs -Args '/c whoami /groups > C:\\pd\\admin.txt'`);await sleep(9000);await shot('uac');
 await p.keyboard.press('Alt+y');const g=await wait('C:\\pd\\admin.txt',15);console.log('UAC accepted:',/S-1-16-12288/.test(g)?'ran elevated':g.slice(0,200));await shot('after-uac');
 const mem=()=>ps(`$c=(Get-Process chrome|Measure WorkingSet64 -Sum).Sum/1MB;$r=(Get-Process pd-relay).WorkingSet64/1MB;"chrome {0:n0} MB, relay {1:n1} MB" -f $c,$r`);
-await run('cmd /k for /l %i in (1,1,400) do @dir C:\\Windows\\System32');await sleep(4000);
+await type('for /l %i in (1,1,400) do @dir C:\\Windows\\System32');await sleep(4000);
 const cdp=await p.context().newCDPSession(p);console.log('memory, normal speed:',mem());await cdp.send('Emulation.setCPUThrottlingRate',{rate:20});
 for(let i=0;i<6;i++){await sleep(10000);console.log(`memory, 20x slower, ${(i+1)*10} s:`,mem())}
 await cdp.send('Emulation.setCPUThrottlingRate',{rate:1});await sleep(5000);await shot('after-slow');console.log('state:',await ended());
