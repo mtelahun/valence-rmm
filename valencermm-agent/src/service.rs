@@ -210,7 +210,8 @@ mod os {
     use std::sync::OnceLock;
     use std::time::Duration;
     use windows_service::service::{
-        ServiceAccess, ServiceControl, ServiceControlAccept, ServiceErrorControl, ServiceExitCode,
+        ServiceAccess, ServiceAction, ServiceActionType, ServiceControl, ServiceControlAccept,
+        ServiceErrorControl, ServiceExitCode, ServiceFailureActions, ServiceFailureResetPeriod,
         ServiceInfo, ServiceStartType, ServiceState, ServiceStatus, ServiceType,
     };
     use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
@@ -250,6 +251,33 @@ mod os {
         Ok(())
     }
 
+    /// Restarts the service when its process dies without reporting `Stopped`, so not after a stop,
+    /// an uninstall or a self-update. Windows repeats the last action for every later failure.
+    fn failure_actions() -> ServiceFailureActions {
+        let restart = |secs| ServiceAction {
+            action_type: ServiceActionType::Restart,
+            delay: Duration::from_secs(secs),
+        };
+        ServiceFailureActions {
+            reset_period: ServiceFailureResetPeriod::After(Duration::from_secs(24 * 60 * 60)),
+            reboot_msg: None,
+            command: None,
+            actions: Some(vec![restart(5), restart(30), restart(60)]),
+        }
+    }
+
+    /// Sets the failure actions on a service installed by an older Agent, which a self-update does
+    /// not reinstall.
+    fn update_failure_actions() -> windows_service::Result<()> {
+        ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?
+            .open_service(
+                SERVICE_NAME,
+                // Restart actions need START too.
+                ServiceAccess::CHANGE_CONFIG | ServiceAccess::START,
+            )?
+            .update_failure_actions(failure_actions())
+    }
+
     pub fn install(exe: &Path, state_dir: &Path) -> anyhow::Result<()> {
         // The state directory holds the Agent key: SYSTEM and Administrators only.
         crate::state::restrict_dir(state_dir)?;
@@ -280,6 +308,7 @@ mod os {
             Err(_) => manager.create_service(&info, access)?,
         };
         service.set_description("Keeps this Endpoint connected to its ValenceRMM Server.")?;
+        service.update_failure_actions(failure_actions())?;
         service.start::<&str>(&[])?;
         Ok(())
     }
@@ -344,6 +373,9 @@ mod os {
             })
         };
         set(ServiceState::Running)?;
+        if let Err(e) = update_failure_actions() {
+            eprintln!("could not set the service to restart after a crash: {e}");
+        }
         let state_dir = STATE_DIR.get().expect("set before dispatch").clone();
         let result = tokio::runtime::Runtime::new()?.block_on(async {
             tokio::select! {
@@ -353,6 +385,20 @@ mod os {
         });
         set(ServiceState::Stopped)?;
         result
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn every_crash_restarts_the_service() {
+            let actions = failure_actions().actions.unwrap();
+            assert!(!actions.is_empty());
+            assert!(actions
+                .iter()
+                .all(|a| a.action_type == ServiceActionType::Restart));
+        }
     }
 }
 
