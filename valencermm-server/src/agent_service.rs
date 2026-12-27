@@ -196,6 +196,7 @@ impl AgentService for AgentApi {
             registration.id,
             hello.remote_shell,
             hello.console_takeover,
+            hello.private_desktop,
         );
         // Revoking marks the Endpoint, then disconnects its Session. A Session registered after
         // that disconnect (the Agent held back its Hello) must see the mark here.
@@ -791,6 +792,7 @@ mod tests {
             target: String::new(),
             remote_shell: false,
             console_takeover: false,
+            private_desktop: false,
             boot_time: boot_secs.map(|seconds| prost_types::Timestamp { seconds, nanos: 0 }),
         }))
     }

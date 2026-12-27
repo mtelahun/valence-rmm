@@ -1,9 +1,9 @@
-//! A Remote Shell or Console Takeover from the browser's WebSocket through the real Server to the
+//! A Remote Shell, Console Takeover or Private Desktop from the browser's WebSocket through the real Server to the
 //! real Agent.
 #![cfg(unix)]
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 
@@ -36,10 +36,12 @@ use valencermm_proto::agent::v1::{
     RemoteDesktopRequest, RemoteDesktopToAgent, RemoteShellFromAgent, RemoteShellRequest,
 };
 use valencermm_proto::operator::v1::{
-    ConsoleTakeoverState, Endpoint, Environment, GetEndpointRequest, LoginRequest, LoginResponse,
-    LogoutRequest, RemoteShellState, RevokeEndpointRequest, SetEndpointAlwaysPromptRequest,
+    operator_service_client::OperatorServiceClient, ConsoleTakeoverState, Endpoint, Environment,
+    GetEndpointRequest, LoginRequest, LoginResponse, LogoutRequest, PrivateDesktopState,
+    RemoteShellState, RevokeEndpointRequest, SetEndpointAlwaysPromptRequest,
     SetEnvironmentPromptsRequest, StartConsoleTakeoverRequest, StartConsoleTakeoverResponse,
-    StartRemoteShellRequest, StartRemoteShellResponse,
+    StartPrivateDesktopRequest, StartPrivateDesktopResponse, StartRemoteShellRequest,
+    StartRemoteShellResponse,
 };
 use valencermm_server::agent_updates::Releases;
 use valencermm_server::ca::Ca;
@@ -51,10 +53,16 @@ type Tls = tokio_rustls::client::TlsStream<TcpStream>;
 type Socket = WebSocketStream<Tls>;
 
 #[derive(Clone, Default)]
-struct Fake(Arc<AtomicBool>, Arc<Mutex<Option<Answer>>>);
+struct Fake(
+    Arc<AtomicBool>,
+    Arc<Mutex<Option<Answer>>>,
+    /// How often it was called.
+    Arc<AtomicUsize>,
+);
 
 impl Notices for Fake {
     async fn signed_in(&self) -> anyhow::Result<Vec<Person>> {
+        self.2.fetch_add(1, Ordering::Relaxed);
         Ok(vec![Person {
             session: "1".into(),
             user: "bob".into(),
@@ -62,10 +70,12 @@ impl Notices for Fake {
         }])
     }
     async fn notify(&self, _: &[Person], _: &str) -> anyhow::Result<()> {
+        self.2.fetch_add(1, Ordering::Relaxed);
         anyhow::ensure!(!self.0.load(Ordering::Relaxed), "broken");
         Ok(())
     }
     async fn ask(&self, _: &[Person], _: &str) -> anyhow::Result<Answer> {
+        self.2.fetch_add(1, Ordering::Relaxed);
         self.1.lock().unwrap().context("cannot ask")
     }
 }
@@ -111,6 +121,8 @@ struct Rig {
     agent_addr: SocketAddr,
     operator_addr: SocketAddr,
     roots: rustls::RootCertStore,
+    /// The operator port's certificate.
+    cert: String,
     fingerprint: String,
     environment_id: Uuid,
     _dir: tempfile::TempDir,
@@ -192,6 +204,7 @@ async fn start(pool: PgPool) -> Rig {
         agent_addr,
         operator_addr,
         roots,
+        cert: cert.pem(),
         fingerprint,
         environment_id,
         _dir: dir,
@@ -226,6 +239,7 @@ impl Rig {
             protocol_version,
             remote_shell: supported,
             console_takeover: supported,
+            private_desktop: supported && protocol_version >= 12,
             ..Default::default()
         });
         tx.send(AgentMessage {
@@ -377,7 +391,17 @@ impl Rig {
         cookie: &str,
         origin: Option<&str>,
     ) -> Result<Socket, u16> {
-        let mut req = format!("wss://localhost:8443/{kind}/ws/{ticket}")
+        self.open_path(&format!("{kind}/ws/{ticket}"), cookie, origin)
+            .await
+    }
+
+    async fn open_path(
+        &self,
+        path: &str,
+        cookie: &str,
+        origin: Option<&str>,
+    ) -> Result<Socket, u16> {
+        let mut req = format!("wss://localhost:8443/{path}")
             .into_client_request()
             .unwrap();
         if !cookie.is_empty() {
@@ -968,6 +992,7 @@ async fn a_shell_asks_first_when_a_setting_says_so(pool: PgPool) {
         environment_id: rig.environment_id.to_string(),
         remote_shell: Some(remote_shell),
         console_takeover: None,
+        private_desktop: None,
     };
     let always = |always_prompt| SetEndpointAlwaysPromptRequest {
         endpoint_id: agent.id.to_string(),
@@ -1048,6 +1073,7 @@ async fn a_shell_asks_first_when_a_setting_says_so(pool: PgPool) {
         json!({
             "old_remote_shell": old, "new_remote_shell": new,
             "old_console_takeover": true, "new_console_takeover": true,
+            "old_private_desktop": false, "new_private_desktop": false,
         })
     };
     assert_eq!(
@@ -1407,6 +1433,7 @@ async fn only_what_is_named_changes_in_the_prompt_settings(pool: PgPool) {
             environment_id: rig.environment_id.to_string(),
             remote_shell: shell,
             console_takeover: takeover,
+            private_desktop: None,
         };
         let (_, e) = rig
             .call::<Environment>("SetEnvironmentPrompts", &admin, msg)
@@ -1430,4 +1457,577 @@ async fn only_what_is_named_changes_in_the_prompt_settings(pool: PgPool) {
         browser.send(json!({"type": "end"})).await;
         browser.ended("closed").await;
     }
+}
+
+impl Rig {
+    async fn private_ticket(
+        &self,
+        cookie: &str,
+        endpoint_id: Uuid,
+        account: &str,
+    ) -> Result<String, i32> {
+        let msg = StartPrivateDesktopRequest {
+            endpoint_id: endpoint_id.to_string(),
+            account: account.into(),
+        };
+        self.call::<StartPrivateDesktopResponse>("StartPrivateDesktop", cookie, msg)
+            .await
+            .map(|(_, r)| r.ticket)
+    }
+
+    /// The JSON socket of a new Private Desktop.
+    async fn private(&self, cookie: &str, endpoint_id: Uuid) -> Browser {
+        let ticket = self.private_ticket(cookie, endpoint_id, "carol").await;
+        let socket = self
+            .open_at("remote-desktop", &ticket.unwrap(), cookie, ORIGIN)
+            .await
+            .unwrap();
+        Browser {
+            socket,
+            seen: String::new(),
+            bytes: 0,
+        }
+    }
+
+    /// A started Private Desktop: its JSON socket, the Agent's call and the picture ticket.
+    async fn private_started(&self, cookie: &str, agent: &mut Agent) -> (Browser, Call, String) {
+        let mut browser = self.private(cookie, agent.id).await;
+        let call = agent.started().await;
+        let started = browser.next().await;
+        assert_eq!(started["type"], "started");
+        let ticket = started["ticket"].as_str().unwrap().to_owned();
+        (browser, call, ticket)
+    }
+
+    async fn picture(
+        &self,
+        ticket: &str,
+        cookie: &str,
+        origin: Option<&str>,
+    ) -> Result<Socket, u16> {
+        let path = format!("remote-desktop/rdp/{ticket}");
+        self.open_path(&path, cookie, origin).await
+    }
+
+    async fn private_state(&self, cookie: &str, endpoint_id: Uuid) -> Endpoint {
+        let get = GetEndpointRequest {
+            id: endpoint_id.to_string(),
+        };
+        let (_, endpoint) = self
+            .call::<Endpoint>("GetEndpoint", cookie, get)
+            .await
+            .unwrap();
+        endpoint
+    }
+}
+
+/// The next binary message on a picture socket.
+async fn picture_bytes(socket: &mut Socket) -> Vec<u8> {
+    loop {
+        match timeout(Duration::from_secs(20), socket.next()).await {
+            Ok(Some(Ok(Message::Binary(bytes)))) => return bytes.to_vec(),
+            Ok(Some(Ok(Message::Ping(_)))) => {}
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// Waits for the Server to close a picture socket, which gets nothing but that.
+async fn picture_closed(socket: &mut Socket) {
+    loop {
+        match timeout(Duration::from_secs(20), socket.next()).await {
+            Ok(Some(Ok(Message::Close(_))) | None) => return,
+            Ok(Some(Ok(Message::Ping(_)))) => {}
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+async fn call_over(call: &mut Call) {
+    let next = timeout(Duration::from_secs(20), call.from_server.message()).await;
+    assert!(next.unwrap().unwrap().is_none());
+}
+
+#[sqlx::test(migrations = "../valencermm-server/migrations")]
+async fn a_private_desktop_is_offered_and_refused_by_the_rules(pool: PgPool) {
+    const INVALID_ARGUMENT: i32 = 3;
+    const PERMISSION_DENIED: i32 = 7;
+    const RESOURCE_EXHAUSTED: i32 = 8;
+    const FAILED_PRECONDITION: i32 = 9;
+    const UNAVAILABLE: i32 = 14;
+    let rig = start(pool).await;
+    let admin = rig.login("admin").await;
+    let agent = rig.agent_that(12, true, false).await;
+    let old = rig.agent_that(11, true, false).await;
+    let other_os = rig.agent_that(12, false, false).await;
+    let offline = rig.agent_that(12, true, false).await;
+    offline.session.abort();
+    while rig.sessions.is_online(offline.id) {
+        sleep(Duration::from_millis(20)).await;
+    }
+    for (id, state, code) in [
+        (offline.id, PrivateDesktopState::Offline, Some(UNAVAILABLE)),
+        (
+            old.id,
+            PrivateDesktopState::AgentTooOld,
+            Some(FAILED_PRECONDITION),
+        ),
+        (
+            other_os.id,
+            PrivateDesktopState::OsUnsupported,
+            Some(FAILED_PRECONDITION),
+        ),
+        (agent.id, PrivateDesktopState::Available, None),
+    ] {
+        assert_eq!(rig.private_state(&admin, id).await.private_desktop(), state);
+        if code.is_some() {
+            let refused = rig.private_ticket(&admin, id, "carol").await;
+            assert_eq!(refused.err(), code, "{state:?}");
+        }
+    }
+
+    let (ann, member) = rig.member("ann").await;
+    rig.sql(
+        "DELETE FROM environment_members WHERE operator_id = $1",
+        ann,
+    )
+    .await;
+    let refused = rig.private_ticket(&member, agent.id, "carol").await;
+    assert_eq!(refused.err(), Some(PERMISSION_DENIED));
+    let long = "a".repeat(257);
+    for account in ["", &long, "car\nol"] {
+        let refused = rig.private_ticket(&admin, agent.id, account).await;
+        assert_eq!(refused.err(), Some(INVALID_ARGUMENT), "{account:?}");
+    }
+
+    // Not from a script or the CLI.
+    let tls = tonic::transport::ClientTlsConfig::new()
+        .ca_certificate(tonic::transport::Certificate::from_pem(&rig.cert))
+        .domain_name("localhost");
+    let channel = tonic::transport::Channel::from_shared(format!("https://{}", rig.operator_addr))
+        .unwrap()
+        .tls_config(tls)
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut request = tonic::Request::new(StartPrivateDesktopRequest {
+        endpoint_id: agent.id.to_string(),
+        account: "carol".into(),
+    });
+    let bearer = format!("Bearer {}", admin.split_once('=').unwrap().1);
+    request
+        .metadata_mut()
+        .insert("authorization", bearer.parse().unwrap());
+    let refused = OperatorServiceClient::new(channel)
+        .start_private_desktop(request)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
+    assert!(rig.audit_of("%private_desktop", 0).await.is_empty());
+
+    // Characters count, not bytes. Two per Endpoint.
+    let account = "é".repeat(256);
+    rig.private_ticket(&admin, agent.id, &account)
+        .await
+        .unwrap();
+    rig.private_ticket(&admin, agent.id, "carol").await.unwrap();
+    let third = rig.private_ticket(&admin, agent.id, "carol").await;
+    assert_eq!(third.err(), Some(RESOURCE_EXHAUSTED));
+    rig.takeover_ticket(&admin, agent.id).await.unwrap();
+    rig.ticket(&admin, agent.id).await.unwrap();
+    let entries = rig.audit_of("start_private_desktop", 2).await;
+    assert_eq!(entries[0].1["account"], json!(account));
+}
+
+#[sqlx::test(migrations = "../valencermm-server/migrations")]
+async fn a_real_agent_refuses_a_private_desktop(pool: PgPool) {
+    assert_eq!(session::PROTOCOL_VERSION, 12);
+    let rig = start(pool).await;
+    let admin = rig.login("admin").await;
+    let msg = SetEnvironmentPromptsRequest {
+        environment_id: rig.environment_id.to_string(),
+        remote_shell: None,
+        console_takeover: None,
+        private_desktop: Some(true),
+    };
+    rig.call::<Environment>("SetEnvironmentPrompts", &admin, msg)
+        .await
+        .unwrap();
+    // Its Hello claims it can.
+    let agent = rig.agent_that(12, true, true).await;
+    *agent.notices.1.lock().unwrap() = Some(Answer::Yes);
+    let mut browser = rig.private(&admin, agent.id).await;
+    browser.ended("start_failed").await;
+    assert_eq!(agent.notices.2.load(Ordering::Relaxed), 0);
+    assert!(agent.desktop.0.lock().unwrap().is_none());
+}
+
+#[sqlx::test(migrations = "../valencermm-server/migrations")]
+async fn the_private_desktop_prompt_setting_is_its_own(pool: PgPool) {
+    let rig = start(pool).await;
+    let admin = rig.login("admin").await;
+    let (_, member) = rig.member("ann").await;
+    let mut agent = rig.agent_that(12, true, false).await;
+    let set = |on| SetEnvironmentPromptsRequest {
+        environment_id: rig.environment_id.to_string(),
+        remote_shell: None,
+        console_takeover: None,
+        private_desktop: on,
+    };
+    let refused = rig
+        .call::<Environment>("SetEnvironmentPrompts", &member, set(Some(true)))
+        .await;
+    assert_eq!(refused.err(), Some(7));
+    // Nothing named: nothing changes, and it is off unless someone turned it on.
+    let (_, e) = rig
+        .call::<Environment>("SetEnvironmentPrompts", &admin, set(None))
+        .await
+        .unwrap();
+    assert!(!e.prompt_private_desktop);
+
+    for (on, always, prompts) in [
+        (false, false, false),
+        (true, false, true),
+        (false, true, true),
+    ] {
+        let (_, e) = rig
+            .call::<Environment>("SetEnvironmentPrompts", &admin, set(Some(on)))
+            .await
+            .unwrap();
+        assert_eq!(e.prompt_private_desktop, on);
+        assert!(!e.prompt_remote_shell && e.prompt_console_takeover);
+        let msg = SetEndpointAlwaysPromptRequest {
+            endpoint_id: agent.id.to_string(),
+            always_prompt: always,
+        };
+        let (_, endpoint) = rig
+            .call::<Endpoint>("SetEndpointAlwaysPrompt", &admin, msg)
+            .await
+            .unwrap();
+        assert_eq!(endpoint.private_desktop_prompts, prompts);
+        let mut browser = rig.private(&admin, agent.id).await;
+        assert_eq!(agent.takeovers.recv().await.unwrap().prompt, prompts);
+        browser.send(json!({"type": "end"})).await;
+        browser.ended("closed").await;
+    }
+    let entries = rig.audit_of("set_environment_prompts", 4).await;
+    let changed = |i: usize| {
+        let d = &entries[i].1;
+        (
+            d["old_private_desktop"].clone(),
+            d["new_private_desktop"].clone(),
+        )
+    };
+    assert_eq!(changed(2), (json!(false), json!(true)));
+    assert_eq!(changed(3), (json!(true), json!(false)));
+}
+
+#[sqlx::test(migrations = "../valencermm-server/migrations")]
+async fn a_private_desktop_relays_both_ways_and_records_none_of_it(pool: PgPool) {
+    let rig = start(pool).await;
+    let admin = rig.login("admin").await;
+    let mut agent = rig.agent_that(12, true, false).await;
+    let mut browser = rig.private(&admin, agent.id).await;
+    let request = agent.takeovers.recv().await.unwrap();
+    let operator: Uuid = sqlx::query_scalar("SELECT id FROM operators WHERE username = 'admin'")
+        .fetch_one(&rig.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        request.mode(),
+        valencermm_proto::agent::v1::remote_desktop_request::Mode::PrivateDesktop
+    );
+    assert_eq!(
+        (&*request.account, &*request.operator_username),
+        ("carol", "admin")
+    );
+    assert_eq!(request.operator_id, operator.to_string());
+    let mut call = agent.attach(request.id).await.unwrap();
+    call.send(desktop::Message::Asking(desktop::Asking {}))
+        .await;
+    assert_eq!(browser.next().await, json!({"type": "asking"}));
+    call.send(desktop::Message::Started(desktop::Started {
+        people_notified: 1,
+        user: "bob".into(),
+    }))
+    .await;
+    let started = browser.next().await;
+    assert_eq!(started["user"], "bob");
+    let ticket = started["ticket"].as_str().unwrap();
+    // Neither this nor output before the picture socket is open reaches the JSON socket.
+    call.send(desktop::Message::State(desktop::State::default()))
+        .await;
+    let early = b"early \0\xff marker".to_vec();
+    call.send(desktop::Message::Output(early.clone())).await;
+    let mut picture = rig.picture(ticket, &admin, ORIGIN).await.unwrap();
+    assert_eq!(picture_bytes(&mut picture).await, early);
+
+    let output: Vec<u8> = (0..60_000u32).map(|i| (i % 251) as u8).collect();
+    call.send(desktop::Message::Output(output.clone())).await;
+    assert_eq!(picture_bytes(&mut picture).await, output);
+
+    let mut input = b"secret-marker".to_vec();
+    input.extend(&output[..40_000]);
+    picture
+        .send(Message::Binary(input.clone().into()))
+        .await
+        .unwrap();
+    let mut got = vec![];
+    while got.len() < input.len() {
+        match call.from_server.message().await.unwrap().unwrap().message {
+            Some(remote_desktop_to_agent::Message::Input(bytes)) => {
+                assert!(bytes.len() <= 16 * 1024);
+                got.extend(bytes);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(got, input);
+    assert!(timeout(Duration::from_millis(500), browser.next())
+        .await
+        .is_err());
+    browser.send(json!({"type": "end"})).await;
+    browser.ended("closed").await;
+    picture_closed(&mut picture).await;
+
+    let entries = rig.audit_of("%private_desktop", 2).await;
+    let (start, end) = (&entries[0].1, &entries[1].1);
+    assert_eq!(start["client_ip"], "127.0.0.1");
+    assert_eq!(
+        (&start["account"], &start["prompt"]),
+        (&json!("carol"), &json!(false))
+    );
+    assert_eq!(end["private_desktop_id"], start["private_desktop_id"]);
+    let kept = ["reason", "session", "user", "bytes_in", "bytes_out"];
+    assert_eq!(
+        json!(kept.map(|k| end[k].clone())),
+        json!([
+            "closed",
+            "signed_out",
+            "bob",
+            input.len(),
+            early.len() + output.len()
+        ])
+    );
+    let all: String = sqlx::query_scalar("SELECT string_agg(a::text, ' ') FROM audit_log a")
+        .fetch_one(&rig.pool)
+        .await
+        .unwrap();
+    assert!(!all.contains("marker"), "{all}");
+}
+
+#[sqlx::test(migrations = "../valencermm-server/migrations")]
+async fn the_picture_socket_needs_its_own_ticket(pool: PgPool) {
+    let rig = start(pool).await;
+    let admin = rig.login("admin").await;
+    let mut agent = rig.agent_that(12, true, false).await;
+
+    let ticket = rig.private_ticket(&admin, agent.id, "carol").await.unwrap();
+    // The first ticket opens no picture socket, and is still good afterwards.
+    let refused = rig.picture(&ticket, &admin, ORIGIN).await;
+    assert_eq!(refused.err(), Some(404));
+    let socket = rig.open_at("remote-desktop", &ticket, &admin, ORIGIN);
+    let mut browser = Browser {
+        socket: socket.await.unwrap(),
+        seen: String::new(),
+        bytes: 0,
+    };
+    let _call = agent.started().await;
+    let ticket = browser.next().await["ticket"].as_str().unwrap().to_owned();
+    for origin in [None, Some("https://evil.example")] {
+        let refused = rig.picture(&ticket, &admin, origin).await;
+        assert_eq!(refused.err(), Some(403));
+    }
+    assert_eq!(rig.picture(&ticket, "", ORIGIN).await.err(), Some(401));
+    let at_json = rig.open_at("remote-desktop", &ticket, &admin, ORIGIN);
+    assert_eq!(at_json.await.err(), Some(404));
+    let _picture = rig.picture(&ticket, &admin, ORIGIN).await.unwrap();
+    let reused = rig.picture(&ticket, &admin, ORIGIN).await;
+    assert_eq!(reused.err(), Some(404));
+
+    // Another login's, also the same Operator's, which uses it up.
+    let (_browser, _call, ticket) = rig.private_started(&admin, &mut agent).await;
+    let other = rig.login("admin").await;
+    for cookie in [&other, &admin] {
+        let refused = rig.picture(&ticket, cookie, ORIGIN).await;
+        assert_eq!(refused.err(), Some(404));
+    }
+    browser.send(json!({"type": "end"})).await;
+    browser.ended("closed").await;
+
+    // Its desktop has ended.
+    let (mut browser, _call, ticket) = rig.private_started(&admin, &mut agent).await;
+    browser.send(json!({"type": "end"})).await;
+    browser.ended("closed").await;
+    let ended = rig.picture(&ticket, &admin, ORIGIN).await;
+    assert_eq!(ended.err(), Some(404));
+
+    // Too old. The desktop goes on without its picture.
+    let mut browser = rig.private(&admin, agent.id).await;
+    rig.limits(|l| l.ticket = Duration::from_millis(200));
+    let _call = agent.started().await;
+    let ticket = browser.next().await["ticket"].as_str().unwrap().to_owned();
+    sleep(Duration::from_millis(400)).await;
+    let late = rig.picture(&ticket, &admin, ORIGIN).await;
+    assert_eq!(late.err(), Some(404));
+    assert!(timeout(Duration::from_millis(500), browser.next())
+        .await
+        .is_err());
+    rig.limits(|l| l.ticket = Duration::from_secs(30));
+
+    // Access lost since the start.
+    let (ann, member) = rig.member("ann").await;
+    let other = rig.agent_that(12, true, false).await;
+    let mut other = other;
+    let (_browser, _call, ticket) = rig.private_started(&member, &mut other).await;
+    rig.sql(
+        "DELETE FROM environment_members WHERE operator_id = $1",
+        ann,
+    )
+    .await;
+    let refused = rig.picture(&ticket, &member, ORIGIN).await;
+    assert_eq!(refused.err(), Some(403));
+}
+
+#[sqlx::test(migrations = "../valencermm-server/migrations")]
+async fn a_private_desktop_takes_only_its_own_messages(pool: PgPool) {
+    let rig = start(pool).await;
+    let admin = rig.login("admin").await;
+    let mut agent = rig.agent_that(12, true, false).await;
+    for message in [
+        Message::Binary(b"x".to_vec().into()),
+        Message::Text(r#"{"type":"monitor","index":1}"#.into()),
+        Message::Text(r#"{"type":"keyboard","by":"character"}"#.into()),
+        Message::Text(r#"{"type":"ack","bytes":1}"#.into()),
+        Message::Text(r#"{"type":"resize","cols":80,"rows":24}"#.into()),
+    ] {
+        let (mut browser, mut call, _) = rig.private_started(&admin, &mut agent).await;
+        browser.socket.send(message).await.unwrap();
+        browser.ended("bad_message").await;
+        call_over(&mut call).await;
+    }
+    let (mut browser, mut call, ticket) = rig.private_started(&admin, &mut agent).await;
+    let mut picture = rig.picture(&ticket, &admin, ORIGIN).await.unwrap();
+    let end = Message::Text(r#"{"type":"end"}"#.into());
+    picture.send(end).await.unwrap();
+    browser.ended("bad_message").await;
+    picture_closed(&mut picture).await;
+    call_over(&mut call).await;
+    let entries = rig.audit_of("end_private_desktop", 6).await;
+    assert!(entries.iter().all(|(_, d)| d["session"] == "left"));
+}
+
+#[sqlx::test(migrations = "../valencermm-server/migrations")]
+async fn closing_either_socket_ends_a_private_desktop(pool: PgPool) {
+    let rig = start(pool).await;
+    let admin = rig.login("admin").await;
+    let mut agent = rig.agent_that(12, true, false).await;
+
+    // The page's `end`.
+    let (mut browser, mut call, ticket) = rig.private_started(&admin, &mut agent).await;
+    let mut picture = rig.picture(&ticket, &admin, ORIGIN).await.unwrap();
+    browser.send(json!({"type": "end"})).await;
+    browser.ended("closed").await;
+    picture_closed(&mut picture).await;
+    call_over(&mut call).await;
+
+    // The JSON socket closes.
+    let (mut browser, mut call, ticket) = rig.private_started(&admin, &mut agent).await;
+    let mut picture = rig.picture(&ticket, &admin, ORIGIN).await.unwrap();
+    browser.socket.close(None).await.unwrap();
+    picture_closed(&mut picture).await;
+    call_over(&mut call).await;
+    rig.audit_of("end_private_desktop", 2).await;
+
+    // The picture socket closes.
+    let (mut browser, mut call, ticket) = rig.private_started(&admin, &mut agent).await;
+    let mut picture = rig.picture(&ticket, &admin, ORIGIN).await.unwrap();
+    picture.close(None).await.unwrap();
+    browser.ended("closed").await;
+    call_over(&mut call).await;
+
+    // The picture's connection drops.
+    let (mut browser, _call, ticket) = rig.private_started(&admin, &mut agent).await;
+    drop(rig.picture(&ticket, &admin, ORIGIN).await.unwrap());
+    browser.ended("connection_lost").await;
+
+    // The Agent ends it.
+    let (mut browser, call, _) = rig.private_started(&admin, &mut agent).await;
+    call.send(desktop::Message::Ended(desktop::Ended {
+        reason: desktop::ended::Reason::Idle.into(),
+    }))
+    .await;
+    browser.ended("idle").await;
+
+    // `end` before `started`.
+    let mut browser = rig.private(&admin, agent.id).await;
+    agent.takeovers.recv().await.unwrap();
+    browser.send(json!({"type": "end"})).await;
+    browser.ended("closed").await;
+
+    // Access revoked.
+    rig.limits(|l| l.recheck = Duration::from_millis(200));
+    let (ann, member) = rig.member("ann").await;
+    let (mut browser, mut call, ticket) = rig.private_started(&member, &mut agent).await;
+    let mut picture = rig.picture(&ticket, &member, ORIGIN).await.unwrap();
+    rig.sql(
+        "DELETE FROM environment_members WHERE operator_id = $1",
+        ann,
+    )
+    .await;
+    browser.ended("access_lost").await;
+    picture_closed(&mut picture).await;
+    call_over(&mut call).await;
+
+    let entries = rig.audit_of("%private_desktop", 14).await;
+    let of = |action: &str| entries.iter().filter(|(a, _)| a == action).count();
+    assert_eq!(of("start_private_desktop"), 7);
+    let ends: Vec<_> = entries
+        .iter()
+        .filter(|(a, _)| a == "end_private_desktop")
+        .map(|(_, d)| (d["reason"].as_str(), d["session"].as_str()))
+        .collect();
+    let expected = [
+        ("closed", "signed_out"),
+        ("closed", "left"),
+        ("closed", "left"),
+        ("connection_lost", "left"),
+        ("idle", "left"),
+        ("closed", "left"),
+        ("access_lost", "left"),
+    ]
+    .map(|(reason, session)| (Some(reason), Some(session)));
+    assert_eq!(ends, expected);
+}
+
+#[sqlx::test(migrations = "../valencermm-server/migrations")]
+async fn every_private_desktop_reason_reaches_the_page_and_the_audit_log(pool: PgPool) {
+    let rig = start(pool).await;
+    let admin = rig.login("admin").await;
+    let mut agent = rig.agent_that(12, true, false).await;
+    use desktop::ended::Reason;
+    let reasons = [
+        (Reason::InUse, "in_use"),
+        (Reason::InUseRemotely, "in_use_remotely"),
+        (Reason::RemoteDesktopOff, "remote_desktop_off"),
+        (Reason::AccountInUse, "account_in_use"),
+        (Reason::UnknownAccount, "unknown_account"),
+        (Reason::SignInFailed, "sign_in_failed"),
+        (Reason::NoFreeSession, "no_free_session"),
+        (Reason::PersonReturned, "person_returned"),
+    ];
+    for (reason, word) in reasons {
+        let mut browser = rig.private(&admin, agent.id).await;
+        let id = agent.takeovers.recv().await.unwrap().id;
+        let call = agent.attach(id).await.unwrap();
+        call.send(desktop::Message::Ended(desktop::Ended {
+            reason: reason.into(),
+        }))
+        .await;
+        browser.ended(word).await;
+    }
+    let entries = rig.audit_of("end_private_desktop", reasons.len()).await;
+    let recorded: Vec<_> = entries.iter().map(|(_, d)| d["reason"].clone()).collect();
+    assert_eq!(json!(recorded), json!(reasons.map(|(_, word)| word)));
 }

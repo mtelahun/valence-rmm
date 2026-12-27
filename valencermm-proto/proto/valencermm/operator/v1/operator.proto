@@ -94,6 +94,10 @@ service OperatorService {
   // Prepares a Console Takeover of an Online Windows Endpoint, as StartRemoteShell does a shell;
   // the WebSocket is /remote-desktop/ws/<ticket>. One at a time on each Endpoint.
   rpc StartConsoleTakeover(StartConsoleTakeoverRequest) returns (StartConsoleTakeoverResponse);
+  // Prepares a Private Desktop on an Online Endpoint, as StartConsoleTakeover does. The WebSocket
+  // at /remote-desktop/ws/<ticket> carries only the JSON messages; its "started" has the ticket
+  // for /remote-desktop/rdp/<ticket>, which carries the RDP bytes. At most two on each Endpoint.
+  rpc StartPrivateDesktop(StartPrivateDesktopRequest) returns (StartPrivateDesktopResponse);
   rpc SetEndpointAlertSettings(SetEndpointAlertSettingsRequest) returns (Endpoint);
   // Replaces the Endpoint's watched-service additions and exclusions; takes effect when the
   // Agent reconnects.
@@ -342,6 +346,8 @@ message Environment {
   bool prompt_remote_shell = 12;
   // Whether the person at the screen must agree before a Console Takeover starts.
   bool prompt_console_takeover = 13;
+  // Whether someone signed in must agree before a Private Desktop starts.
+  bool prompt_private_desktop = 14;
 }
 
 // A setting that is absent stays as it is.
@@ -349,6 +355,7 @@ message SetEnvironmentPromptsRequest {
   string environment_id = 1;
   optional bool remote_shell = 2;
   optional bool console_takeover = 3;
+  optional bool private_desktop = 4;
 }
 
 message AlertRecipient {
@@ -589,6 +596,9 @@ message Endpoint {
   // Whether a Console Takeover can be started now, and would ask first; as above.
   ConsoleTakeoverState console_takeover = 33;
   bool console_takeover_prompts = 34;
+  // Whether a Private Desktop can be started now, and would ask first; as above.
+  PrivateDesktopState private_desktop = 35;
+  bool private_desktop_prompts = 36;
 }
 
 message SetEndpointAlwaysPromptRequest {
@@ -633,6 +643,26 @@ message StartConsoleTakeoverRequest {
 message StartConsoleTakeoverResponse {
   string id = 1;
   // Works once, within 30 seconds, for this login only.
+  string ticket = 2;
+}
+
+enum PrivateDesktopState {
+  PRIVATE_DESKTOP_STATE_UNSPECIFIED = 0;
+  PRIVATE_DESKTOP_STATE_AVAILABLE = 1;
+  PRIVATE_DESKTOP_STATE_OFFLINE = 2;
+  PRIVATE_DESKTOP_STATE_AGENT_TOO_OLD = 3;
+  PRIVATE_DESKTOP_STATE_OS_UNSUPPORTED = 4;
+}
+
+message StartPrivateDesktopRequest {
+  string endpoint_id = 1;
+  // The Endpoint's account to sign in as.
+  string account = 2;
+}
+
+message StartPrivateDesktopResponse {
+  string id = 1;
+  // Opens /remote-desktop/ws/<ticket>. Works once, within 30 seconds, for this login only.
   string ticket = 2;
 }
 

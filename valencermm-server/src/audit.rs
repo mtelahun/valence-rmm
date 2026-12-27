@@ -40,13 +40,17 @@ pub const DELETE_SCRIPT: &str = "delete_script";
 // Audited RPCs: disable_operator, enable_operator, add_endpoint_tag, remove_endpoint_tag,
 // set_endpoint_watched_services, set_environment_required_applications,
 // set_endpoint_required_application_exclusions, set_environment_prompts,
-// set_endpoint_always_prompt, start_remote_shell, start_console_takeover (plus those named by the constants above).
+// set_endpoint_always_prompt, start_remote_shell, start_console_takeover,
+// start_private_desktop (plus those named by the constants above).
 /// A Remote Shell's end, whoever ended it; its start is START_REMOTE_SHELL.
 pub const END_REMOTE_SHELL: &str = "end_remote_shell";
 pub const START_REMOTE_SHELL: &str = "start_remote_shell";
 /// As END_REMOTE_SHELL.
 pub const END_CONSOLE_TAKEOVER: &str = "end_console_takeover";
 pub const START_CONSOLE_TAKEOVER: &str = "start_console_takeover";
+/// As END_REMOTE_SHELL.
+pub const END_PRIVATE_DESKTOP: &str = "end_private_desktop";
+pub const START_PRIVATE_DESKTOP: &str = "start_private_desktop";
 pub const SET_ENVIRONMENT_PROMPTS: &str = "set_environment_prompts";
 pub const SET_ENDPOINT_ALWAYS_PROMPT: &str = "set_endpoint_always_prompt";
 pub const DISABLE_OPERATOR: &str = "disable_operator";
