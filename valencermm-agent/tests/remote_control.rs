@@ -1768,7 +1768,8 @@ async fn a_private_desktop_relays_both_ways_and_records_none_of_it(pool: PgPool)
         .await
         .is_err());
 
-    let output: Vec<u8> = (0..60_000u32).map(|i| (i % 251) as u8).collect();
+    let mut output = b"output-marker".to_vec();
+    output.extend((0..60_000u32).map(|i| (i % 251) as u8));
     let mut input = b"secret-marker".to_vec();
     input.extend(&output[..40_000]);
     picture
