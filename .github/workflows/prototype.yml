@@ -40,6 +40,11 @@ jobs:
           Set-NetFirewallProfile -All -Enabled True
           Restart-Service TermService -Force
           New-Item -ItemType Directory -Force C:\pd, out | Out-Null
+          'whoami > C:\pd\who.txt' | Set-Content C:\pd\who.cmd
+          "powershell Start-Process C:\pd\adm.cmd -Verb RunAs" | Set-Content C:\pd\up.cmd
+          'whoami /groups > C:\pd\admin.txt' | Set-Content C:\pd\adm.cmd
+          'for /l %%i in (1,1,400) do dir C:\Windows\System32' | Set-Content C:\pd\scroll.cmd
+          'start /max cmd /k cd /d C:\pd' | Set-Content "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\Startup\pd.cmd"
           icacls C:\pd /grant 'Users:(OI)(CI)M' | Out-Null
           "firewall: " + (Get-NetFirewallRule -DisplayGroup 'Remote Desktop' | Group Enabled | % { "$($_.Name)=$($_.Count)" })
           (Get-CimInstance Win32_OperatingSystem).Caption
