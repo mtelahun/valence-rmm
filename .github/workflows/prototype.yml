@@ -1,0 +1,59 @@
+# Throwaway: runs the Private Desktop prototype on this branch only.
+name: Private Desktop prototype
+on:
+  push:
+    branches: ["prototype/private-desktop-windows"]
+permissions:
+  contents: read
+jobs:
+  run:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: prototype
+    steps:
+      - uses: actions/checkout@v6
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: prototype
+      - run: cargo build --release --locked
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      # The machine is deleted after the job. Remote Desktop on, its firewall rules off.
+      - shell: powershell
+        run: |
+          $p = 'Pd1!' + [guid]::NewGuid().ToString('N')
+          Write-Host "::add-mask::$p"
+          net user pdtest $p /add | Out-Null
+          net localgroup Administrators pdtest /add | Out-Null
+          "PD_USER=pdtest`nPD_PASS=$p" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          $t = 'HKLM:\System\CurrentControlSet\Control\Terminal Server'
+          Set-ItemProperty $t fDenyTSConnections 0
+          Set-ItemProperty "$t\WinStations\RDP-Tcp" UserAuthentication 1
+          Disable-NetFirewallRule -DisplayGroup 'Remote Desktop'
+          Set-NetFirewallProfile -All -Enabled True
+          Restart-Service TermService -Force
+          New-Item -ItemType Directory -Force C:\pd, out | Out-Null
+          icacls C:\pd /grant 'Users:(OI)(CI)M' | Out-Null
+          "firewall: " + (Get-NetFirewallRule -DisplayGroup 'Remote Desktop' | Group Enabled | % { "$($_.Name)=$($_.Count)" })
+          (Get-CimInstance Win32_OperatingSystem).Caption
+          netstat -an | Select-String ':3389'
+      - shell: powershell
+        run: |
+          Start-Process target\release\pd-relay.exe -RedirectStandardOutput out\relay.log -RedirectStandardError out\relay.err -WindowStyle Hidden
+          Start-Sleep 2
+          node test.mjs
+          Get-Content out\relay.log, out\relay.err
+      - if: always()
+        shell: powershell
+        run: Remove-Item out\*.bin -ErrorAction SilentlyContinue
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: out-${{ matrix.os }}
+          path: prototype/out
+          retention-days: 3

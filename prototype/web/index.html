@@ -1,0 +1,27 @@
+<!doctype html><meta charset="utf-8"><title>Private Desktop prototype</title>
+<style>html,body{margin:0;height:100%}iron-remote-desktop{display:block;width:1280px;height:720px}</style>
+<div id="box"></div>
+<script type="module">
+import '/iron-remote-desktop.js';
+import { Backend, init, credentialsCallback, displayControl } from '/iron-remote-desktop-rdp.js';
+await init('INFO');
+const el = document.createElement('iron-remote-desktop');
+el.setAttribute('scale', 'real'); el.setAttribute('verbose', 'true');
+el.module = Backend;
+const ready = new Promise(r => el.addEventListener('ready', e => r(e.detail.irgUserInteraction)));
+document.getElementById('box').append(el);
+const ui = await ready;
+window.start = async (username, password) => {
+  ui.setEnableClipboard(false);
+  const config = ui.configBuilder().withDestination('10.9.8.7:1').withProxyAddress('ws://127.0.0.1:9600/').withAuthToken('none')
+    .withDesktopSize({ width: 1280, height: 720 }).withExtension(credentialsCallback(() => ({ username, password, domain: '' }))).build();
+  try {
+    const s = await ui.connect(config); ui.setVisibility(true);
+    window.ended = s.run().then(i => 'ended: ' + i.reason(), e => 'failed: ' + (e.backtrace?.() ?? e));
+    window.ended.then(t => { window.endedText = t; });
+    return 'connected ' + JSON.stringify(s.initialDesktopSize);
+  } catch (e) { return `error kind ${e.kind?.()}: ${e.backtrace?.() ?? e}`; }
+};
+window.stop = () => ui.shutdown();
+window.isReady = true;
+</script>

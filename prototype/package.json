@@ -1,0 +1,1 @@
+{"private":true,"type":"module","dependencies":{"@devolutions/iron-remote-desktop":"0.12.1","@devolutions/iron-remote-desktop-rdp":"0.9.0","playwright-core":"^1.56.0"}}
