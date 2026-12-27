@@ -358,7 +358,7 @@ Windows sets these. Do not work around them.
 - In a takeover, browser input is parsed as the signed-in person, never as SYSTEM. For a Private Desktop the service parses one small request itself, then only copies bytes; Windows' own service handles the rest.
 - A Private Desktop needs a Windows account on top of the ValenceRMM sign-in, and gives no more than that account has.
 - The picture comes from a computer that may be compromised, and goes to noVNC in a page that can load scripts only from our own files.
-- The Server can see pictures and keys pass in both modes, as it can with a Remote Shell, including passwords typed inside the desktop. It must not log or store them.
+- The Server can see pictures and keys pass in both modes, as it can with a Remote Shell, including passwords typed inside the desktop. It must not log or store them. The password that opens a Private Desktop is blanked, but a weak one can be guessed from recorded traffic, see [The password and the Server](#the-password-and-the-server).
 
 ## Part A: tests
 
@@ -393,7 +393,7 @@ The Operator signs in to the computer with a Windows account, through Windows' o
 
 Showing the sign-in or lock screen and typing a password there would need a SYSTEM process on it. Since the January 2026 updates, Windows [refuses simulated typing in its authentication dialogs](https://support.microsoft.com/help/5080542). Programs with administrator rights are still let through, but Microsoft calls relying on that temporary and tells vendors to use its supported sign-in interfaces. Whether the sign-in screen itself is covered, Microsoft does not say.
 
-Remote Desktop is such an interface, and has three more advantages: the computer's own screen should stay locked, so a passer-by cannot use the Operator's desktop; UAC prompts should work; and the browser encrypts the password for Windows, so our Server should never see it. The prototype has to confirm all three.
+Remote Desktop is such an interface, and has three more advantages: the computer's own screen should stay locked, so a passer-by cannot use the Operator's desktop; UAC prompts work; and the browser proves the password to Windows without sending it, though IronRDP then sends it anyway, see [The password and the Server](#the-password-and-the-server). The prototype confirmed the second and third; the first still needs a locked screen, see [Results](#part-b-results-so-far).
 
 ## Licences
 
@@ -430,6 +430,47 @@ On Windows 10 and 11 Pro, Server 2016 and Server 2025. Build only if 1 to 5 pass
 | 7 | Does a slow browser hold the picture back without memory growing? | Page and Server memory stay flat | IronRDP owns its WebSocket, so we cannot add acknowledgements. Limit what the Server sends per second; if that is not enough, stop |
 | 8 | Which accounts fail? | Local, domain, Microsoft and Entra accounts tried and listed | Record the limits |
 
+### Part B: results so far
+
+Run in December 2026 on GitHub's Windows Server 2022 and 2025 runners, with a temporary local account, a small relay in place of our Server and Agent, and headless Chrome on the same computer. Both gave the same results. The code is on the throwaway branch `prototype/private-desktop-windows`.
+
+| # | Result on Server 2022 and 2025 | Seen |
+|---|---|---|
+| 1 | **Passes** | Sign-in over loopback worked with Remote Desktop's firewall rules off. A wrong password was refused with a clear error |
+| 2 | **Works, but the password was readable** | Network Level Authentication worked. IronRDP then sent the password again, readable to the Server. Decided: [the page blanks it](#the-password-and-the-server) |
+| 3 | Not tested | Needs Windows 10 or 11 |
+| 4 | **Partly** | The computer's own screen kept showing its own user's desktop, never the Operator's. That user was signed in and unlocked; a locked or signed-out screen was not tried |
+| 5 | Not tested | Needs Windows 10 or 11 |
+| 6 | **Passes** | The UAC prompt was visible on the secure desktop, and accepting it by keyboard worked |
+| 7 | **Passes for a slow processor** | With Chrome slowed 20 times for 60 seconds while scrolling, the relay stayed at 6 to 8 MB and Chrome did not grow. A slow network was not tried |
+| 8 | **Partly** | A local account works. Domain, Microsoft and Entra accounts were not tried |
+
+**Not tested yet:** Windows 10 and 11, Server 2016, and passwords with special characters. Questions 1 to 5 need those Windows versions before Private Desktop is built.
+
+Also learned: closing the connection leaves the Windows session disconnected, not signed out, so the Agent has to sign it out.
+
+## The password and the Server
+
+The Agent ends the TLS connection, so the Server can read what the browser sends inside it. The prototype found two things there:
+
+- **The password itself.** After Network Level Authentication, IronRDP 0.9.0 sends it once more in RDP's Client Info message, as plain UTF-16. Windows does not need it by then.
+- **The sign-in exchange.** The account name, and the NTLM challenge and response.
+
+**Decided: the page blanks the password.** It overwrites the password in that message with zeros before the message leaves the browser. In the prototype, sign-in still worked, and the password was nowhere in what was recorded, in UTF-8, UTF-16 or base64.
+
+- Blank only the password field of the Client Info message. The prototype overwrote every match in everything sent, which could damage other data when a password is very short.
+- Handle a message split over two sends; the prototype did not.
+- If the page cannot find and blank the field, it closes the connection instead of sending it.
+- Prefer an IronRDP option that leaves the password out, if one appears. None was found in 0.9.0.
+
+**What remains, and the docs must say:**
+
+- Whoever records this traffic on the Server can try to guess a weak password offline from the NTLM exchange. Use a long, random password for these accounts.
+- A hacked Server can change the page itself and take the password as it is typed. Blanking does not prevent that.
+- Passwords typed inside the desktop pass through the Server, as in a Remote Shell.
+
+Encrypting from the page to the Agent was considered. It would hide the whole session from someone recording traffic, but not stop a hacked Server from changing the page.
+
 ## Part B: flow
 
 1. On the Private Desktop page the Operator enters a Windows account and its password, and clicks **Start**. The page keeps the password to itself and sends only the account name.
@@ -437,7 +478,7 @@ On Windows 10 and 11 Pro, Server 2016 and Server 2025. Build only if 1 to 5 pass
 3. The Agent checks that a Private Desktop is possible, then the account. It turns the name into a SID with `LookupAccountNameW` and compares SIDs, never names: `user`, `.\user`, `DOMAIN\user` and `user@domain` can be the same account. **If someone is signed in with it, or the name cannot be resolved, refuse** (`account_in_use`, `unknown_account`), because Windows would hand over that person's desktop. The exception is a session this Operator opened through ValenceRMM before.
 4. It asks, if a Prompt is required and someone is signed in. Then it sends the start Notice to everyone signed in. If that fails, nothing starts.
 5. It reports `Started`. The Server's `started` message carries a second ticket for the picture, valid once and for 30 seconds.
-6. The page hands account and password to IronRDP, which opens its own WebSocket with that ticket and sends an RDCleanPath request.
+6. The page hands account and password to IronRDP, which opens its own WebSocket with that ticket and sends an RDCleanPath request. The page [blanks the password](#the-password-and-the-server) in what IronRDP sends.
 7. The Agent connects to the Remote Desktop service, does the TLS handshake, answers, and from then on copies bytes.
 8. It finds the session that appears and checks that it is new, or the Operator's own from before, and belongs to that SID. If not, it disconnects it at once (`account_in_use`). Some pictures can get out before that, so step 3 has to be the real guard and this one the backstop.
 9. No request within 30 seconds of `Started`, or no session within 60, ends it (`sign_in_failed`).
@@ -514,7 +555,7 @@ A **Private desktop** button beside **Take over screen**, and its own document, 
 3. Each way to write an account name finds the person signed in with it. A session that existed before and is not the Operator's own is disconnected. One left behind is signed out after an hour, also after an Agent restart.
 4. A locked person gets both Notices. With the Prompt on or "always prompt", a locked computer is refused; with nobody signed in it starts.
 5. The second ticket has the same refusals as the first and does not open the other WebSocket.
-6. A password typed on the page is in no Server log, audit entry or message the Server can read.
+6. The password that opens the desktop is in no Server log, audit entry or message the Server can read, in UTF-8, UTF-16 or base64; also when it has special characters or is split over two sends. A one-letter password still signs in. When it cannot be blanked, the connection closes. Run this again for every IronRDP update.
 7. The page under its exact policy.
 
 **By hand, before release:** the prototype's questions again with the finished product; a person returning to a locked PC with unsaved work open; both sessions of a Server taken; Chrome, Firefox and Safari.
@@ -524,7 +565,7 @@ A **Private desktop** button beside **Take over screen**, and its own document, 
 ## Documentation
 
 - `doc/guide/console-takeover.md` and `doc/guide/private-desktop.md`, linked from `doc/README.md` and `doc/feature-list.md`; the Prompt in `doc/guide/remote-shell.md`; the settings in `doc/guide/endpoints.md`.
-- `doc/security.md`: who is asked and told, the limits above, what is and is not recorded, that the Prompt does not stop an Operator who can run Commands, and that customers must find out what their law requires before turning it off.
+- `doc/security.md`: who is asked and told, the limits above, [what the Server can learn about a Private Desktop's password](#the-password-and-the-server), what is and is not recorded, that the Prompt does not stop an Operator who can run Commands, and that customers must find out what their law requires before turning it off.
 - `doc/deploy.md`: allow for up to about 30 Mbit/s in and out of the Server per open takeover while a full 1080p page scrolls (measured in the prototype), and well under 1 Mbit/s while typing.
 
 ## Build order
@@ -579,4 +620,4 @@ Decided in [#416](https://github.com/mtelahun/valence-rmm/issues/416). Each reus
 | Customers turn the Prompt off where the law requires it | On by default, a confirmation, an audit entry, and docs. The lawyer questions in [#415](https://github.com/mtelahun/valence-rmm/issues/415) are still open |
 | Licence advice rules out Private Desktop on Windows 10 and 11, or for some Operators | Ask before building. Commands and Remote Shell still reach those PCs |
 | Customers turn on Remote Desktop and leave its port open | The docs put the firewall rule first |
-| IronRDP changes often before 1.0 | Pin it; only one page and one Agent module use it |
+| IronRDP changes often before 1.0 | Pin it; only one page and one Agent module use it. The password test runs for every update |
