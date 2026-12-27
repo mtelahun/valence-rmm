@@ -300,14 +300,16 @@ pub(crate) fn now() -> impl std::fmt::Display {
     chrono::Local::now().format("%Y-%m-%d %H:%M")
 }
 
+/// Could rearrange or hide the text around it.
+pub(crate) fn hidden(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
+}
+
 /// The Operator's name as a notice shows it. Someone chose it freely, so nothing that could
 /// rearrange or hide the rest of the text stays.
 pub(crate) fn shown_name(username: &str) -> String {
-    let hidden = |c: &char| {
-        c.is_control()
-            || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
-    };
-    let name: String = username.chars().filter(|c| !hidden(c)).take(64).collect();
+    let name: String = username.chars().filter(|c| !hidden(*c)).take(64).collect();
     match name.trim() {
         "" => "An Operator".into(),
         name => name.into(),

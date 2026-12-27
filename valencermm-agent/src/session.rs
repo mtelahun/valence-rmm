@@ -11,6 +11,7 @@ use tokio::time::{interval, sleep, Instant, MissedTickBehavior};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Identity};
 use valencermm_proto::agent::v1::agent_service_client::AgentServiceClient;
+use valencermm_proto::agent::v1::remote_desktop_request::Mode;
 use valencermm_proto::agent::v1::{
     agent_message, server_message, AgentMessage, Heartbeat, Hello, InstallReport, ProcessList,
     RenewCertificateRequest,
@@ -18,6 +19,7 @@ use valencermm_proto::agent::v1::{
 
 use crate::commands::{self, Outbox};
 use crate::pairing::host;
+use crate::private_desktop::{self, Desktops};
 use crate::remote_desktop;
 use crate::remote_shell;
 use crate::self_update::{self, Updater};
@@ -57,6 +59,9 @@ pub async fn run(dir: &Path) -> anyhow::Result<()> {
     tokio::spawn(installer.clone().reattach());
     let software_installer = SoftwareInstaller::new(dir);
     tokio::spawn(software_installer.clone().reattach());
+    // Signs out Private Desktops left disconnected, also while no Session can be opened.
+    let desktops = Desktops::new(dir, private_desktop::System);
+    tokio::spawn(desktops.clone().sweep_forever());
     let updater = Arc::new(Updater::default());
     let mut backoff = BACKOFF_MIN;
     loop {
@@ -64,7 +69,15 @@ pub async fn run(dir: &Path) -> anyhow::Result<()> {
         // Reload each time: the certificate may have been renewed.
         let result = match Paired::load(dir) {
             Ok(paired) => {
-                session_once(&paired, &outbox, &installer, &software_installer, &updater).await
+                session_once(
+                    &paired,
+                    &outbox,
+                    &installer,
+                    &software_installer,
+                    &updater,
+                    &desktops,
+                )
+                .await
             }
             Err(e) => Err(e),
         };
@@ -118,6 +131,7 @@ pub async fn session_once(
     installer: &Arc<Installer<update_install::System>>,
     software_installer: &Arc<SoftwareInstaller>,
     updater: &Arc<Updater>,
+    desktops: &Arc<Desktops<private_desktop::System>>,
 ) -> anyhow::Result<()> {
     let mut client = AgentServiceClient::new(connect(paired).await?);
     let (tx, rx) = mpsc::channel(16);
@@ -127,7 +141,7 @@ pub async fn session_once(
         target: self_update::TARGET.into(),
         remote_shell: remote_shell::supported(),
         console_takeover: remote_desktop::supported(),
-        private_desktop: false,
+        private_desktop: private_desktop::supported(),
         // An error or 0 means the boot time is unreadable.
         boot_time: match sysinfo::System::boot_time().unwrap_or(0) {
             0 => None,
@@ -253,12 +267,20 @@ pub async fn session_once(
                         tokio::spawn(remote_shell::run(paired.dir.clone(), req, crate::notices::System));
                     }
                     Some(server_message::Message::RemoteDesktop(req)) => {
-                        tokio::spawn(remote_desktop::run(
-                            paired.dir.clone(),
-                            req,
-                            crate::notices::System,
-                            remote_desktop::System,
-                        ));
+                        if req.mode() == Mode::PrivateDesktop {
+                            tokio::spawn(desktops.clone().run(
+                                paired.dir.clone(),
+                                req,
+                                crate::notices::System,
+                            ));
+                        } else {
+                            tokio::spawn(remote_desktop::run(
+                                paired.dir.clone(),
+                                req,
+                                crate::notices::System,
+                                remote_desktop::System,
+                            ));
+                        }
                     }
                     // Restarts the Agent on success; an error goes back on this Session.
                     Some(server_message::Message::AgentUpdate(req)) => {

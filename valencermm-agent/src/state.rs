@@ -237,7 +237,7 @@ fn pin_dir(dir: &Path) -> std::io::Result<fs::File> {
 
 /// Writes a file readable only by its owner (root, as the Agent runs as a service). On Windows
 /// the state directory was already restricted by `restrict_dir` before the key is written.
-fn write_private(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_private(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     let mut opts = fs::OpenOptions::new();
     // A new file, not one a user created earlier and may still hold open.
     if let Err(e) = fs::remove_file(path) {
