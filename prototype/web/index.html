@@ -8,14 +8,15 @@ import { Backend, init, credentialsCallback, displayControl } from '/iron-remote
 // Windows already has it from CredSSP, so blank it before it leaves the page.
 let secret; window.blanked = 0;
 const send = WebSocket.prototype.send;
+let queue = Promise.resolve();
 WebSocket.prototype.send = function (data) {
-  if (secret && typeof data !== 'string') {
-    const bytes = data instanceof ArrayBuffer ? new Uint8Array(data) : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-    const copy = bytes.slice();
+  // Blobs are read asynchronously, so keep the order.
+  queue = queue.then(async () => {
+    if (typeof data === 'string') return send.call(this, data);
+    const copy = new Uint8Array(await new Blob([data]).arrayBuffer());
     for (let i = 0; i + secret.length <= copy.length; i++) if (secret.every((b, j) => copy[i + j] === b)) { copy.fill(0, i, i + secret.length); window.blanked++; }
-    data = copy;
-  }
-  return send.call(this, data);
+    send.call(this, copy);
+  });
 };
 await init('INFO');
 const el = document.createElement('iron-remote-desktop');

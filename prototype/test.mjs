@@ -18,7 +18,7 @@ console.log('own screen before:',screen('own-before'));console.log(ps('quser; qw
 console.log('wrong password:',await start(user,'not the password'));
 await p.reload();await p.waitForFunction(()=>window.isReady);
 const ok=await start(user,pass);console.log('right password:',ok);
-if(!ok.startsWith('connected')){console.log(ps("Get-WinEvent -FilterHashtable @{LogName='Security';Id=4625} -MaxEvents 2|%{$_.Message.Substring(0,900)}"));console.log(logs.slice(-8));process.exit(1)}
+if(!ok.startsWith('connected')){console.log(logs.slice(-8));process.exit(1)}
 for(let i=0;i<8;i++){await sleep(5000);if(!ps('quser').includes(user))continue;break}
 await sleep(20000);await shot('desktop');console.log(ps('quser; qwinsta'));console.log('state:',await ended(),'; password blanked',await p.evaluate(()=>window.blanked),'times');
 console.log('own screen during:',screen('own-during'));
