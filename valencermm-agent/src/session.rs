@@ -36,7 +36,8 @@ use crate::update_install::{self, Installer};
 /// 9: can install packages on Linux with apt or dnf.
 /// 10: can run a Remote Shell, if its Hello says so.
 /// 11: can ask before remote control, and do a Console Takeover, if its Hello says so.
-pub const PROTOCOL_VERSION: u32 = 11;
+/// 12: knows Private Desktop requests; does them if its Hello says so.
+pub const PROTOCOL_VERSION: u32 = 12;
 /// Renew the certificate when it expires within this window.
 pub const RENEW_WITHIN: Duration = Duration::from_secs(30 * 86_400);
 const RENEW_CHECK_EVERY: Duration = Duration::from_secs(86_400);
@@ -126,6 +127,7 @@ pub async fn session_once(
         target: self_update::TARGET.into(),
         remote_shell: remote_shell::supported(),
         console_takeover: remote_desktop::supported(),
+        private_desktop: false,
         // An error or 0 means the boot time is unreadable.
         boot_time: match sysinfo::System::boot_time().unwrap_or(0) {
             0 => None,

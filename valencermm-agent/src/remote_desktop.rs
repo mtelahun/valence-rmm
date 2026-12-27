@@ -683,6 +683,7 @@ mod tests {
                 operator_username: "ann".into(),
                 prompt,
                 mode: Mode::ConsoleTakeover.into(),
+                ..Default::default()
             };
             serve(&req, ReceiverStream::new(inbound), tx, &shared, &shared).await;
         });

@@ -52,6 +52,10 @@ _Avoid_: Terminal, console, SSH, session
 An Operator seeing and controlling the screen of the person signed in at one Online Endpoint, who sees a banner with a Stop button throughout. Windows only. Only its start and end are stored.
 _Avoid_: Remote desktop (that covers Private Desktop too), screen sharing, session
 
+**Private Desktop**:
+An Operator signed in to a desktop of their own on one Online Endpoint, with one of its Windows accounts, over Windows Remote Desktop. No Agent offers it yet. Only its start and end are stored.
+_Avoid_: Remote desktop (that covers Console Takeover too), RDP session, session
+
 **Notice**:
 The message a person signed in to an Endpoint gets when remote control of it starts or ends. No setting turns it off.
 _Avoid_: Notification (that goes to an Operator), alert

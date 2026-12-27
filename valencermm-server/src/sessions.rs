@@ -17,7 +17,7 @@ use valencermm_proto::agent::v1::{
     ServerMessage,
 };
 use valencermm_proto::common::v1::ProcessInfo;
-use valencermm_proto::operator::v1::{ConsoleTakeoverState, RemoteShellState};
+use valencermm_proto::operator::v1::{ConsoleTakeoverState, PrivateDesktopState, RemoteShellState};
 
 pub type Outbound = mpsc::Sender<Result<ServerMessage, Status>>;
 type ProcessListReply = oneshot::Sender<Vec<ProcessInfo>>;
@@ -60,6 +60,8 @@ struct Handle {
     remote_shell: bool,
     /// Whether it said it can do a Console Takeover.
     console_takeover: bool,
+    /// Whether it said it can do a Private Desktop.
+    private_desktop: bool,
     /// Unique to this Session, stored on the installs requested over it. A UUID v7 made under
     /// the `live` lock, so a later Session's token sorts after an earlier one's: a report ends
     /// only records with an older token.
@@ -131,6 +133,7 @@ impl Sessions {
                 protocol_version,
                 remote_shell: false,
                 console_takeover: false,
+                private_desktop: false,
                 token,
                 outbound,
                 close: close.clone(),
@@ -166,11 +169,13 @@ impl Sessions {
         session_id: u64,
         remote_shell: bool,
         console_takeover: bool,
+        private_desktop: bool,
     ) {
         let mut live = self.live.lock().unwrap();
         if let Some(h) = live.get_mut(&endpoint_id).filter(|h| h.id == session_id) {
             h.remote_shell = remote_shell;
             h.console_takeover = console_takeover;
+            h.private_desktop = private_desktop;
         }
     }
 
@@ -194,6 +199,16 @@ impl Sessions {
             Some(h) if h.protocol_version < 11 => ConsoleTakeoverState::AgentTooOld,
             Some(h) if !h.console_takeover => ConsoleTakeoverState::OsUnsupported,
             Some(_) => ConsoleTakeoverState::Available,
+        }
+    }
+
+    /// Whether a Private Desktop can be started on the Endpoint now.
+    pub fn private_desktop_state(&self, endpoint_id: Uuid) -> PrivateDesktopState {
+        match self.live.lock().unwrap().get(&endpoint_id) {
+            None => PrivateDesktopState::Offline,
+            Some(h) if h.protocol_version < 12 => PrivateDesktopState::AgentTooOld,
+            Some(h) if !h.private_desktop => PrivateDesktopState::OsUnsupported,
+            Some(_) => PrivateDesktopState::Available,
         }
     }
 

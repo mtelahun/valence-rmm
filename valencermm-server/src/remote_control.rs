@@ -1,6 +1,6 @@
-//! Remote control, which is a Remote Shell or a Console Takeover: the tickets that open them, and
-//! the relay between the browser's WebSocket and the Agent's call. In memory only: a Server
-//! restart ends them all. What passes is never read, logged or stored.
+//! Remote control, which is a Remote Shell, a Console Takeover or a Private Desktop: the tickets
+//! that open them, and the relay between the browser's WebSockets and the Agent's call. In memory
+//! only: a Server restart ends them all. What passes is never read, logged or stored.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -15,7 +15,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
 use sqlx::PgPool;
 use tokio::sync::{mpsc, oneshot, Notify};
-use tokio::time::{interval_at, sleep, timeout, MissedTickBehavior};
+use tokio::time::{interval_at, sleep, timeout, Interval, MissedTickBehavior};
 use tonic::codegen::BoxStream;
 use tonic::Status;
 use uuid::Uuid;
@@ -42,6 +42,7 @@ const CHUNK: usize = 16 * 1024;
 pub enum Kind {
     Shell,
     Takeover,
+    Private,
 }
 
 impl Kind {
@@ -50,6 +51,7 @@ impl Kind {
         match self {
             Self::Shell => 5,
             Self::Takeover => 1,
+            Self::Private => 2,
         }
     }
 
@@ -58,7 +60,15 @@ impl Kind {
     fn input_limit(self) -> usize {
         match self {
             Self::Shell => 1024 * 1024,
-            Self::Takeover => 64 * 1024,
+            Self::Takeover | Self::Private => 64 * 1024,
+        }
+    }
+
+    /// The kind whose route and Agent call this one uses: a Private Desktop shares a takeover's.
+    fn channel(self) -> Self {
+        match self {
+            Self::Private => Self::Takeover,
+            kind => kind,
         }
     }
 
@@ -66,6 +76,7 @@ impl Kind {
         match self {
             Self::Shell => audit::START_REMOTE_SHELL,
             Self::Takeover => audit::START_CONSOLE_TAKEOVER,
+            Self::Private => audit::START_PRIVATE_DESKTOP,
         }
     }
 
@@ -73,6 +84,7 @@ impl Kind {
         match self {
             Self::Shell => audit::END_REMOTE_SHELL,
             Self::Takeover => audit::END_CONSOLE_TAKEOVER,
+            Self::Private => audit::END_PRIVATE_DESKTOP,
         }
     }
 
@@ -81,6 +93,7 @@ impl Kind {
         match self {
             Self::Shell => "shell_id",
             Self::Takeover => "takeover_id",
+            Self::Private => "private_desktop_id",
         }
     }
 }
@@ -148,6 +161,14 @@ impl From<RemoteDesktopFromAgent> for FromAgent {
                     Reason::StartFailed => "start_failed",
                     Reason::PersonLeft => "person_left",
                     Reason::Idle => "idle",
+                    Reason::InUse => "in_use",
+                    Reason::InUseRemotely => "in_use_remotely",
+                    Reason::RemoteDesktopOff => "remote_desktop_off",
+                    Reason::AccountInUse => "account_in_use",
+                    Reason::UnknownAccount => "unknown_account",
+                    Reason::SignInFailed => "sign_in_failed",
+                    Reason::NoFreeSession => "no_free_session",
+                    Reason::PersonReturned => "person_returned",
                     Reason::Unspecified => "endpoint_lost",
                 }
                 .into(),
@@ -232,7 +253,19 @@ pub struct RemoteControls {
     live: Mutex<HashMap<Uuid, Live>>,
     /// By the ticket's hash.
     waiting: Mutex<HashMap<Vec<u8>, Control>>,
+    /// The picture sockets still to be opened, by their tickets' hashes.
+    pictures: Mutex<HashMap<Vec<u8>, Picture>>,
     pub limits: Mutex<Limits>,
+}
+
+/// A Private Desktop's second ticket.
+struct Picture {
+    /// The desktop's id.
+    id: Uuid,
+    token_hash: Vec<u8>,
+    endpoint_id: Uuid,
+    until: Instant,
+    socket: oneshot::Sender<WebSocket>,
 }
 
 /// One that waits to be opened or is open.
@@ -249,6 +282,9 @@ struct Live {
 pub struct Start {
     pub kind: Kind,
     pub operator: String,
+    pub operator_id: Uuid,
+    /// The account a Private Desktop signs in as.
+    pub account: Option<String>,
     /// Of the login that started it, and with which it ends.
     pub token_hash: Vec<u8>,
     pub endpoint_id: Uuid,
@@ -258,7 +294,7 @@ pub struct Start {
     pub prompt: bool,
 }
 
-/// One Remote Shell's or takeover's place in the registry. However it ends, dropping this frees the place and writes
+/// One remote control's place in the registry. However it ends, dropping this frees the place and writes
 /// the end audit entry.
 pub struct Control {
     id: Uuid,
@@ -280,6 +316,8 @@ struct Outcome {
     people_notified: Option<u32>,
     /// Whose screen was taken over.
     user: Option<String>,
+    /// The page sent `end` on a Private Desktop that had started.
+    signed_out: bool,
     bytes_in: u64,
     bytes_out: u64,
 }
@@ -320,6 +358,7 @@ impl RemoteControls {
                 asked: false,
                 people_notified: None,
                 user: None,
+                signed_out: false,
                 bytes_in: 0,
                 bytes_out: 0,
             },
@@ -328,8 +367,7 @@ impl RemoteControls {
 
     /// Keeps `control` until its ticket, returned, is used or too old.
     pub fn issue(self: &Arc<Self>, control: Control) -> String {
-        let ticket = hex::encode(rand::random::<[u8; 32]>());
-        let hash = hash_secret(&ticket);
+        let (ticket, hash) = new_ticket();
         self.waiting.lock().unwrap().insert(hash.clone(), control);
         let (controls, life) = (self.clone(), self.limits.lock().unwrap().ticket);
         tokio::spawn(async move {
@@ -345,7 +383,15 @@ impl RemoteControls {
     fn redeem(&self, kind: Kind, ticket: &str, token_hash: &[u8]) -> Option<Control> {
         let hash = hash_secret(ticket);
         let control = self.waiting.lock().unwrap().remove(&hash)?;
-        (control.start.token_hash == token_hash && control.start.kind == kind).then_some(control)
+        (control.start.token_hash == token_hash && control.start.kind.channel() == kind)
+            .then_some(control)
+    }
+
+    /// As `redeem`, for a picture socket.
+    fn redeem_picture(&self, ticket: &str, token_hash: &[u8]) -> Option<Picture> {
+        let hash = hash_secret(ticket);
+        let picture = self.pictures.lock().unwrap().remove(&hash)?;
+        (picture.token_hash == token_hash && picture.until > Instant::now()).then_some(picture)
     }
 
     /// Hands the Agent's call to what waits for it on that Endpoint.
@@ -355,7 +401,7 @@ impl RemoteControls {
             .lock()
             .unwrap()
             .get_mut(&id)
-            .filter(|l| l.endpoint_id == endpoint_id && l.kind == call.kind)
+            .filter(|l| l.endpoint_id == endpoint_id && l.kind.channel() == call.kind)
             .and_then(|l| l.agent.take());
         waiting
             .and_then(|w| w.send(call).ok())
@@ -370,6 +416,13 @@ impl RemoteControls {
             control.end.notify_one();
         }
     }
+}
+
+/// A new ticket and its hash.
+fn new_ticket() -> (String, Vec<u8>) {
+    let ticket = hex::encode(rand::random::<[u8; 32]>());
+    let hash = hash_secret(&ticket);
+    (ticket, hash)
 }
 
 pub fn not_waiting() -> Status {
@@ -389,11 +442,30 @@ impl Control {
         rx
     }
 
-    /// Whether the login that started it still works and may use the Endpoint, and that
-    /// is not Revoked.
     async fn has_access(&self) -> sqlx::Result<bool> {
-        sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM operator_sessions s
+        has_access(&self.pool, &self.start.token_hash, self.start.endpoint_id).await
+    }
+
+    /// The ticket that opens this desktop's picture socket, which is then sent on `socket`.
+    fn picture_ticket(&self, socket: oneshot::Sender<WebSocket>) -> String {
+        let (ticket, hash) = new_ticket();
+        let life = self.controls.limits.lock().unwrap().ticket;
+        let picture = Picture {
+            id: self.id,
+            token_hash: self.start.token_hash.clone(),
+            endpoint_id: self.start.endpoint_id,
+            until: Instant::now() + life,
+            socket,
+        };
+        self.controls.pictures.lock().unwrap().insert(hash, picture);
+        ticket
+    }
+}
+
+/// Whether the login still works and may use the Endpoint, and that is not Revoked.
+async fn has_access(pool: &PgPool, token_hash: &[u8], endpoint_id: Uuid) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM operator_sessions s
                               JOIN operators o ON o.id = s.operator_id
                               JOIN endpoints e ON e.id = $2
                             WHERE s.token_hash = $1 AND s.revoked_at IS NULL
@@ -402,12 +474,11 @@ impl Control {
                               AND (o.is_admin OR EXISTS (SELECT 1 FROM environment_members m
                                    WHERE m.environment_id = e.environment_id
                                      AND m.operator_id = o.id)))",
-        )
-        .bind(&self.start.token_hash)
-        .bind(self.start.endpoint_id)
-        .fetch_one(&self.pool)
-        .await
-    }
+    )
+    .bind(token_hash)
+    .bind(endpoint_id)
+    .fetch_one(pool)
+    .await
 }
 
 impl Control {
@@ -421,19 +492,29 @@ impl Control {
         })
     }
 
-    fn takeover_request(&self) -> server_message::Message {
-        server_message::Message::RemoteDesktop(RemoteDesktopRequest {
+    fn desktop_request(&self) -> server_message::Message {
+        let mut request = RemoteDesktopRequest {
             id: self.id.to_string(),
             operator_username: self.start.operator.clone(),
             prompt: self.start.prompt,
             mode: Mode::ConsoleTakeover.into(),
-        })
+            ..Default::default()
+        };
+        if let Some(account) = &self.start.account {
+            request.mode = Mode::PrivateDesktop.into();
+            request.account = account.clone();
+            request.operator_id = self.start.operator_id.to_string();
+        }
+        server_message::Message::RemoteDesktop(request)
     }
 }
 
 impl Drop for Control {
     fn drop(&mut self) {
         self.controls.live.lock().unwrap().remove(&self.id);
+        let mut pictures = self.controls.pictures.lock().unwrap();
+        pictures.retain(|_, p| p.id != self.id);
+        drop(pictures);
         // No runtime: the Server is stopping.
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
@@ -450,6 +531,9 @@ impl Drop for Control {
             "prompt": start.prompt,
         });
         detail[start.kind.id_key()] = json!(self.id.to_string());
+        if start.kind == Kind::Private {
+            detail["session"] = json!(if o.signed_out { "signed_out" } else { "left" });
+        }
         if let Some(user) = &o.user {
             detail["user"] = json!(user);
         }
@@ -486,17 +570,57 @@ impl Drop for Control {
 
 /// The browser's side, on the Operator port.
 pub fn routes(pool: PgPool, sessions: Arc<Sessions>) -> axum::Router {
-    let route = move |kind| {
+    let route = {
         let (pool, sessions) = (pool.clone(), sessions.clone());
-        axum::routing::get(
-            move |Path(ticket): Path<String>, headers: HeaderMap, ws: WebSocketUpgrade| {
-                open(kind, pool, sessions, ticket, headers, ws)
-            },
-        )
+        move |kind| {
+            let (pool, sessions) = (pool.clone(), sessions.clone());
+            axum::routing::get(
+                move |Path(ticket): Path<String>, headers: HeaderMap, ws: WebSocketUpgrade| {
+                    open(kind, pool, sessions, ticket, headers, ws)
+                },
+            )
+        }
     };
+    let picture = axum::routing::get(
+        move |Path(ticket): Path<String>, headers: HeaderMap, ws: WebSocketUpgrade| {
+            open_picture(pool, sessions, ticket, headers, ws)
+        },
+    );
     axum::Router::new()
         .route("/remote-shell/ws/{ticket}", route(Kind::Shell))
         .route("/remote-desktop/ws/{ticket}", route(Kind::Takeover))
+        .route("/remote-desktop/rdp/{ticket}", picture)
+}
+
+/// Who opens a WebSocket from this Server's own page; the response refuses anyone else.
+async fn operator(pool: &PgPool, headers: &HeaderMap) -> Result<auth::Operator, StatusCode> {
+    // Browsers send the cookie with any site's WebSocket and ask no one first.
+    if !same_origin(headers) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    auth::authenticate_cookie(pool, headers)
+        .await
+        .map_err(|e| match e.code() {
+            tonic::Code::Unauthenticated => StatusCode::UNAUTHORIZED,
+            _ => StatusCode::INTERNAL_SERVER_ERROR,
+        })
+}
+
+/// The refusal when the access check did not pass.
+fn require_access(access: sqlx::Result<bool>) -> Result<(), StatusCode> {
+    match access {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(StatusCode::FORBIDDEN),
+        Err(e) => {
+            auth::internal(e);
+            Err(StatusCode::INTERNAL_SERVER_ERROR)
+        }
+    }
+}
+
+fn limited(ws: WebSocketUpgrade) -> WebSocketUpgrade {
+    ws.max_message_size(MESSAGE_LIMIT)
+        .max_frame_size(MESSAGE_LIMIT)
 }
 
 async fn open(
@@ -507,16 +631,9 @@ async fn open(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
-    // Browsers send the cookie with any site's WebSocket and ask no one first.
-    if !same_origin(&headers) {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-    let operator = match auth::authenticate_cookie(&pool, &headers).await {
+    let operator = match operator(&pool, &headers).await {
         Ok(operator) => operator,
-        Err(e) if e.code() == tonic::Code::Unauthenticated => {
-            return StatusCode::UNAUTHORIZED.into_response()
-        }
-        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        Err(status) => return status.into_response(),
     };
     let Some(control) = sessions
         .remote_control
@@ -524,17 +641,37 @@ async fn open(
     else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    match control.has_access().await {
-        Ok(true) => {}
-        Ok(false) => return StatusCode::FORBIDDEN.into_response(),
-        Err(e) => {
-            auth::internal(e);
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        }
+    if let Err(status) = require_access(control.has_access().await) {
+        return status.into_response();
     }
-    ws.max_message_size(MESSAGE_LIMIT)
-        .max_frame_size(MESSAGE_LIMIT)
-        .on_upgrade(move |socket| relay(socket, control, sessions))
+    limited(ws).on_upgrade(move |socket| relay(socket, control, sessions))
+}
+
+async fn open_picture(
+    pool: PgPool,
+    sessions: Arc<Sessions>,
+    ticket: String,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let operator = match operator(&pool, &headers).await {
+        Ok(operator) => operator,
+        Err(status) => return status.into_response(),
+    };
+    let Some(picture) = sessions
+        .remote_control
+        .redeem_picture(&ticket, &operator.token_hash)
+    else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let access = has_access(&pool, &picture.token_hash, picture.endpoint_id).await;
+    if let Err(status) = require_access(access) {
+        return status.into_response();
+    }
+    limited(ws).on_upgrade(move |socket| async move {
+        // Ended meanwhile: dropping the socket closes it.
+        let _ = picture.socket.send(socket);
+    })
 }
 
 /// Whether the page that opens the WebSocket is this Server's own, by scheme, host and port.
@@ -583,6 +720,8 @@ struct Relay {
     asked: AtomicBool,
     /// When input or output last passed.
     active: Mutex<Instant>,
+    /// The page sent `end` on a Private Desktop that had started.
+    signed_out: AtomicBool,
 }
 
 impl Relay {
@@ -603,6 +742,20 @@ fn cost(message: &ToAgent) -> usize {
     }
 }
 
+/// The picture socket once opened, and the two ends of the channel of what goes out on it.
+type PictureSide<'a> = (
+    &'a mut Option<WebSocket>,
+    mpsc::Sender<Vec<u8>>,
+    &'a mut mpsc::Receiver<Vec<u8>>,
+);
+
+/// What the output part needs for a Private Desktop: who issues the picture ticket, with where
+/// its socket goes, and where the output goes.
+type ToPicture<'a> = (
+    Option<(&'a Control, oneshot::Sender<WebSocket>)>,
+    mpsc::Sender<Vec<u8>>,
+);
+
 async fn relay(mut socket: WebSocket, mut control: Control, sessions: Arc<Sessions>) {
     let limits = *sessions.remote_control.limits.lock().unwrap();
     let request = match control.start.kind {
@@ -610,10 +763,24 @@ async fn relay(mut socket: WebSocket, mut control: Control, sessions: Arc<Sessio
             Ok(Some(size)) => Some(control.shell_request(size)),
             _ => None,
         },
-        Kind::Takeover => Some(control.takeover_request()),
+        Kind::Takeover | Kind::Private => Some(control.desktop_request()),
     };
+    // A Private Desktop's second socket, and what has yet to go out on it.
+    let mut picture = None;
+    let (to_picture, mut pictures) = mpsc::channel(1);
     let end = match request {
-        Some(request) => run(&mut socket, &mut control, &sessions, limits, request).await,
+        Some(request) => {
+            let second = (&mut picture, to_picture, &mut pictures);
+            run(
+                &mut socket,
+                &mut control,
+                &sessions,
+                limits,
+                request,
+                second,
+            )
+            .await
+        }
         None => "start_failed".into(),
     };
     control.outcome.reason = end.reason;
@@ -630,7 +797,16 @@ async fn relay(mut socket: WebSocket, mut control: Control, sessions: Arc<Sessio
         // arrive would reset it and lose what it has yet to read.
         while let Some(Ok(_)) = socket.recv().await {}
     };
-    let _ = timeout(Duration::from_secs(5), goodbye).await;
+    let picture_goodbye = async {
+        let Some(mut socket) = picture else { return };
+        while let Ok(bytes) = pictures.try_recv() {
+            let _ = socket.send(Message::Binary(bytes.into())).await;
+        }
+        let _ = socket.send(Message::Close(None)).await;
+        while let Some(Ok(_)) = socket.recv().await {}
+    };
+    let both = async { tokio::join!(goodbye, picture_goodbye) };
+    let _ = timeout(Duration::from_secs(5), both).await;
 }
 
 async fn first_size(socket: &mut WebSocket) -> Option<shell_to::Resize> {
@@ -695,6 +871,7 @@ async fn run(
     sessions: &Sessions,
     limits: Limits,
     request: server_message::Message,
+    (picture_socket, to_picture, pictures): PictureSide<'_>,
 ) -> End {
     let agent = control.expect_agent();
     let request = ServerMessage {
@@ -719,14 +896,21 @@ async fn run(
         bytes_in: AtomicU64::new(0),
         asked: AtomicBool::new(false),
         active: Mutex::new(Instant::now()),
+        signed_out: AtomicBool::new(false),
     };
     let (outbound_tx, outbound_rx) = oneshot::channel();
     let (mut to_browser, mut from_browser) = socket.split();
 
+    let (picture_tx, picture_rx) = oneshot::channel();
+    // Only a Private Desktop issues the ticket; otherwise the picture part just waits.
+    let ticket = (control.start.kind == Kind::Private).then_some((&*control, picture_tx));
+    let second = (ticket, to_picture);
+
     // Each part waits for one thing only, so none can hold up another.
     let end = tokio::select! {
-        end = output(&relay, agent, outbound_tx, &mut to_browser, limits) => end,
-        end = browser(&relay, &mut from_browser, limits) => end,
+        end = output(&relay, agent, outbound_tx, &mut to_browser, second, limits) => end,
+        end = browser(&relay, &mut from_browser, limits, false) => end,
+        end = picture(&relay, picture_socket, picture_rx, pictures, limits) => end,
         end = feed(&relay, outbound_rx, input_rx) => end,
         end = watch(&relay, control, sessions, limits) => end,
         _ = control.end.notified() => "access_lost".into(),
@@ -739,6 +923,7 @@ async fn run(
     }
     control.outcome.bytes_in = relay.bytes_in.load(Ordering::Relaxed);
     control.outcome.bytes_out = relay.sent.load(Ordering::Relaxed);
+    control.outcome.signed_out = relay.signed_out.load(Ordering::Relaxed);
     end
 }
 
@@ -748,6 +933,7 @@ async fn output(
     agent: oneshot::Receiver<AgentCall>,
     outbound: oneshot::Sender<Outbound>,
     to_browser: &mut (impl SinkExt<Message> + Unpin),
+    (picture_ticket, to_picture): ToPicture<'_>,
     limits: Limits,
 ) -> End {
     let Ok(Ok(call)) = timeout(limits.start, agent).await else {
@@ -776,6 +962,9 @@ async fn output(
     if let Some(user) = &user {
         text["user"] = json!(user);
     }
+    if let Some((control, socket)) = picture_ticket {
+        text["ticket"] = json!(control.picture_ticket(socket));
+    }
     let _ = relay.started.set(Started {
         at: Instant::now(),
         people_notified,
@@ -786,26 +975,39 @@ async fn output(
         return "connection_lost".into();
     }
 
-    let every = limits.silence / 3;
-    let mut ping = interval_at(tokio::time::Instant::now() + every, every);
-    ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut ping = pings(limits);
+    // A Private Desktop's output that waits for its picture socket.
+    // shortcut: an `Ended` behind two such messages is not seen until that socket opens. RDP
+    // clients speak first; watch the call separately if an Agent ever sends output unasked.
+    let mut held = None;
     loop {
         let sent = relay.sent.load(Ordering::Relaxed);
         // A takeover's pictures are held back by the socket alone, one message at a time.
-        let open = relay.kind == Kind::Takeover
-            || sent.saturating_sub(relay.acknowledged.load(Ordering::Relaxed)) < WINDOW;
+        let open = held.is_none()
+            && (relay.kind != Kind::Shell
+                || sent.saturating_sub(relay.acknowledged.load(Ordering::Relaxed)) < WINDOW);
         let next = tokio::select! {
             msg = inbound.next(), if open => match msg {
                 Some(Ok(FromAgent::Output(bytes))) => {
                     relay.sent.fetch_add(bytes.len() as u64, Ordering::Relaxed);
                     *relay.active.lock().unwrap() = Instant::now();
+                    if relay.kind == Kind::Private {
+                        held = Some(bytes);
+                        continue;
+                    }
                     Message::Binary(bytes.into())
                 }
-                Some(Ok(FromAgent::State(state))) => Message::Text(state_message(&state).into()),
+                Some(Ok(FromAgent::State(state))) if relay.kind == Kind::Takeover => Message::Text(state_message(&state).into()),
                 Some(Ok(FromAgent::Ended(end))) => return end,
                 Some(Ok(_)) => continue,
                 None | Some(Err(_)) => return "endpoint_lost".into(),
             },
+            Ok(room) = to_picture.reserve(), if held.is_some() => {
+                if let Some(bytes) = held.take() {
+                    room.send(bytes);
+                }
+                continue;
+            }
             _ = relay.acknowledgement.notified() => continue,
             _ = ping.tick() => Message::Ping(Default::default()),
         };
@@ -815,11 +1017,50 @@ async fn output(
     }
 }
 
-/// Takes the browser's messages. Never waits for the Agent.
+fn pings(limits: Limits) -> Interval {
+    let every = limits.silence / 3;
+    let mut ping = interval_at(tokio::time::Instant::now() + every, every);
+    ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    ping
+}
+
+/// Passes a Private Desktop's RDP bytes over its second socket, once that is opened.
+async fn picture(
+    relay: &Relay,
+    slot: &mut Option<WebSocket>,
+    socket: oneshot::Receiver<WebSocket>,
+    output: &mut mpsc::Receiver<Vec<u8>>,
+    limits: Limits,
+) -> End {
+    let Ok(socket) = socket.await else {
+        // No ticket, or one that expired unused: that alone ends nothing.
+        return std::future::pending().await;
+    };
+    let (mut to_browser, mut from_browser) = slot.insert(socket).split();
+    let write = async {
+        let mut ping = pings(limits);
+        loop {
+            let next = tokio::select! {
+                Some(bytes) = output.recv() => Message::Binary(bytes.into()),
+                _ = ping.tick() => Message::Ping(Default::default()),
+            };
+            if to_browser.send(next).await.is_err() {
+                return "connection_lost".into();
+            }
+        }
+    };
+    tokio::select! {
+        end = write => end,
+        end = browser(relay, &mut from_browser, limits, true) => end,
+    }
+}
+
+/// Takes the browser's messages from one socket. Never waits for the Agent.
 async fn browser(
     relay: &Relay,
     from_browser: &mut (impl StreamExt<Item = Result<Message, axum::Error>> + Unpin),
     limits: Limits,
+    picture: bool,
 ) -> End {
     loop {
         let msg = match timeout(limits.silence, from_browser.next()).await {
@@ -833,6 +1074,11 @@ async fn browser(
             Message::Binary(_) if relay.kind == Kind::Takeover && relay.started.get().is_none() => {
                 return "bad_message".into()
             }
+            // A Private Desktop's bytes belong on the picture socket, and only they do.
+            Message::Binary(_) if relay.kind == Kind::Private && !picture => {
+                return "bad_message".into()
+            }
+            Message::Text(_) if picture => return "bad_message".into(),
             Message::Binary(bytes) => {
                 *relay.active.lock().unwrap() = Instant::now();
                 relay
@@ -854,7 +1100,12 @@ async fn browser(
                     relay.acknowledged.fetch_add(bytes, Ordering::Relaxed);
                     relay.acknowledgement.notify_one();
                 }
-                Some(Browser::End) => return "closed".into(),
+                Some(Browser::End) => {
+                    if relay.kind == Kind::Private && relay.started.get().is_some() {
+                        relay.signed_out.store(true, Ordering::Relaxed);
+                    }
+                    return "closed".into();
+                }
                 None => return "bad_message".into(),
             },
             _ => {}

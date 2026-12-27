@@ -393,6 +393,8 @@ Windows sets these. Do not work around them.
 
 The Operator signs in to the computer with a Windows account, through Windows' own Remote Desktop service. The Agent connects to that service on loopback, and IronRDP's web client shows it. Our helper, banner and RFB code are not involved.
 
+**Built so far:** the contract and the Server. No Agent offers a Private Desktop yet. Nothing tells the Agent that the page sent `end`; the Agent half must add that, so it can sign the session out.
+
 ## Why not the sign-in screen
 
 Showing the sign-in or lock screen and typing a password there would need a SYSTEM process on it. Since the January 2026 updates, Windows [refuses simulated typing in its authentication dialogs](https://support.microsoft.com/help/5080542). Programs with administrator rights are still let through, but Microsoft calls relying on that temporary and tells vendors to use its supported sign-in interfaces. Whether the sign-in screen itself is covered, Microsoft does not say.

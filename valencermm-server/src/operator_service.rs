@@ -206,6 +206,7 @@ impl OperatorService for OperatorApi {
             required_winget_applications: Vec::new(),
             prompt_remote_shell: false,
             prompt_console_takeover: true,
+            prompt_private_desktop: false,
         }))
     }
 
@@ -318,24 +319,28 @@ impl OperatorService for OperatorApi {
         let req = req.into_inner();
         let id = parse_id(&req.environment_id, "environment_id")?;
         let mut tx = self.pool.begin().await.map_err(internal)?;
-        let (name, old_shell, old_takeover): (String, bool, bool) = sqlx::query_as(
-            "SELECT name, prompt_remote_shell, prompt_console_takeover
+        let (name, old_shell, old_takeover, old_private): (String, bool, bool, bool) =
+            sqlx::query_as(
+                "SELECT name, prompt_remote_shell, prompt_console_takeover, prompt_private_desktop
              FROM environments WHERE id = $1 FOR UPDATE",
-        )
-        .bind(id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(internal)?
-        .ok_or_else(|| Status::not_found("no such Environment"))?;
+            )
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(internal)?
+            .ok_or_else(|| Status::not_found("no such Environment"))?;
         let shell = req.remote_shell.unwrap_or(old_shell);
         let takeover = req.console_takeover.unwrap_or(old_takeover);
+        let private = req.private_desktop.unwrap_or(old_private);
         sqlx::query(
-            "UPDATE environments SET prompt_remote_shell = $2, prompt_console_takeover = $3
+            "UPDATE environments SET prompt_remote_shell = $2, prompt_console_takeover = $3,
+                    prompt_private_desktop = $4
              WHERE id = $1",
         )
         .bind(id)
         .bind(shell)
         .bind(takeover)
+        .bind(private)
         .execute(&mut *tx)
         .await
         .map_err(internal)?;
@@ -352,6 +357,8 @@ impl OperatorService for OperatorApi {
                     "new_remote_shell": shell,
                     "old_console_takeover": old_takeover,
                     "new_console_takeover": takeover,
+                    "old_private_desktop": old_private,
+                    "new_private_desktop": private,
                 }),
             },
         )
@@ -1000,7 +1007,9 @@ impl OperatorService for OperatorApi {
         req: Request<StartRemoteShellRequest>,
     ) -> Result<Response<StartRemoteShellResponse>, Status> {
         let id = req.get_ref().endpoint_id.clone();
-        let (id, ticket) = self.start_remote_control(Kind::Shell, &req, &id).await?;
+        let (id, ticket) = self
+            .start_remote_control(Kind::Shell, &req, &id, None)
+            .await?;
         Ok(Response::new(StartRemoteShellResponse { id, ticket }))
     }
 
@@ -1009,8 +1018,21 @@ impl OperatorService for OperatorApi {
         req: Request<StartConsoleTakeoverRequest>,
     ) -> Result<Response<StartConsoleTakeoverResponse>, Status> {
         let id = req.get_ref().endpoint_id.clone();
-        let (id, ticket) = self.start_remote_control(Kind::Takeover, &req, &id).await?;
+        let (id, ticket) = self
+            .start_remote_control(Kind::Takeover, &req, &id, None)
+            .await?;
         Ok(Response::new(StartConsoleTakeoverResponse { id, ticket }))
+    }
+
+    async fn start_private_desktop(
+        &self,
+        req: Request<StartPrivateDesktopRequest>,
+    ) -> Result<Response<StartPrivateDesktopResponse>, Status> {
+        let (id, account) = (&req.get_ref().endpoint_id, &req.get_ref().account);
+        let (id, ticket) = self
+            .start_remote_control(Kind::Private, &req, id, Some(account))
+            .await?;
+        Ok(Response::new(StartPrivateDesktopResponse { id, ticket }))
     }
 
     async fn set_endpoint_alert_settings(
@@ -3616,7 +3638,7 @@ const ENVIRONMENT_SELECT: &str =
         e.watched_services,
         coalesce((SELECT r.ids FROM environment_required_applications r
                   WHERE r.environment_id = e.id AND r.package_manager = 'winget'), '{}'),
-        e.prompt_remote_shell, e.prompt_console_takeover
+        e.prompt_remote_shell, e.prompt_console_takeover, e.prompt_private_desktop
      FROM environments e";
 type EnvironmentRow = (
     Uuid,
@@ -3630,6 +3652,7 @@ type EnvironmentRow = (
     Vec<i32>,
     Vec<String>,
     Vec<String>,
+    bool,
     bool,
     bool,
 );
@@ -3649,6 +3672,7 @@ fn environment(
         required_winget_applications,
         prompt_remote_shell,
         prompt_console_takeover,
+        prompt_private_desktop,
     ): EnvironmentRow,
 ) -> Environment {
     let percent = |i: usize| percents.get(i).copied().unwrap_or(0) as u32;
@@ -3665,6 +3689,7 @@ fn environment(
         required_winget_applications,
         prompt_remote_shell,
         prompt_console_takeover,
+        prompt_private_desktop,
         alert_recipients: usernames
             .into_iter()
             .zip(dashboards)
@@ -4796,6 +4821,8 @@ impl OperatorApi {
             remote_shell_prompts: false,
             console_takeover: ConsoleTakeoverState::Unspecified.into(),
             console_takeover_prompts: false,
+            private_desktop: PrivateDesktopState::Unspecified.into(),
+            private_desktop_prompts: false,
             tags: Vec::new(),
             services: Vec::new(),
             watched_services_add: Vec::new(),
@@ -4806,12 +4833,13 @@ impl OperatorApi {
         }
     }
 
-    /// Whether the Endpoint always prompts, and whether a Remote Shell and a Console Takeover
-    /// would ask first.
-    async fn prompts(&self, endpoint_id: Uuid) -> Result<(bool, bool, bool), Status> {
+    /// Whether the Endpoint always prompts, and whether a Remote Shell, a Console Takeover and a
+    /// Private Desktop would ask first.
+    async fn prompts(&self, endpoint_id: Uuid) -> Result<(bool, bool, bool, bool), Status> {
         sqlx::query_as(
             "SELECT e.always_prompt, e.always_prompt OR v.prompt_remote_shell,
-                    e.always_prompt OR v.prompt_console_takeover
+                    e.always_prompt OR v.prompt_console_takeover,
+                    e.always_prompt OR v.prompt_private_desktop
              FROM endpoints e JOIN environments v ON v.id = e.environment_id WHERE e.id = $1",
         )
         .bind(endpoint_id)
@@ -4824,12 +4852,14 @@ impl OperatorApi {
     /// Fills which kinds of remote control can start, and whether they ask.
     async fn fill_remote_control(&self, endpoint: &mut Endpoint) -> Result<(), Status> {
         let id = parse_id(&endpoint.id, "id")?;
-        let (always, shell, takeover) = self.prompts(id).await?;
+        let (always, shell, takeover, private) = self.prompts(id).await?;
         endpoint.always_prompt = always;
         endpoint.remote_shell_prompts = shell;
         endpoint.console_takeover_prompts = takeover;
+        endpoint.private_desktop_prompts = private;
         endpoint.remote_shell = self.sessions.remote_shell_state(id, shell).into();
         endpoint.console_takeover = self.sessions.console_takeover_state(id).into();
+        endpoint.private_desktop = self.sessions.private_desktop_state(id).into();
         Ok(())
     }
 
@@ -4840,12 +4870,14 @@ impl OperatorApi {
         kind: Kind,
         req: &Request<T>,
         endpoint_id: &str,
+        account: Option<&str>,
     ) -> Result<(String, String), Status> {
         let operator = authenticate(&self.pool, req).await?;
         if !auth::is_grpc_web(req) {
             return Err(Status::failed_precondition(match kind {
                 Kind::Shell => "a Remote Shell can only be opened from the web UI",
                 Kind::Takeover => "a Console Takeover can only be opened from the web UI",
+                Kind::Private => "a Private Desktop can only be opened from the web UI",
             }));
         }
         let ip = req.remote_addr().map(|a| a.ip());
@@ -4858,7 +4890,8 @@ impl OperatorApi {
                 .await
                 .map_err(internal)?
                 .ok_or_else(no_endpoint)?;
-        let (_, shell_prompts, takeover_prompts) = self.prompts(endpoint_id).await?;
+        let (_, shell_prompts, takeover_prompts, private_prompts) =
+            self.prompts(endpoint_id).await?;
         let (prompt, refusal) = match kind {
             Kind::Shell => (
                 shell_prompts,
@@ -4891,13 +4924,38 @@ impl OperatorApi {
                     }
                 },
             ),
+            Kind::Private => (
+                private_prompts,
+                match self.sessions.private_desktop_state(endpoint_id) {
+                    PrivateDesktopState::Available => None,
+                    PrivateDesktopState::AgentTooOld => {
+                        Some("update the Agent to use Private Desktop")
+                    }
+                    PrivateDesktopState::OsUnsupported => {
+                        Some("this Endpoint does not offer Private Desktop")
+                    }
+                    PrivateDesktopState::Offline | PrivateDesktopState::Unspecified => {
+                        return Err(self.live_error(endpoint_id, LiveError::Offline).await)
+                    }
+                },
+            ),
         };
         if let Some(refusal) = refusal {
             return Err(Status::failed_precondition(refusal));
         }
+        // It goes into the audit log.
+        if account.is_some_and(|a| {
+            a.is_empty() || a.chars().count() > 256 || a.chars().any(char::is_control)
+        }) {
+            return Err(Status::invalid_argument(
+                "account must be 1 to 256 characters with no control characters",
+            ));
+        }
         let start = crate::remote_control::Start {
             kind,
             operator: operator.username,
+            operator_id: operator.id,
+            account: account.map(Into::into),
             token_hash: operator.token_hash,
             endpoint_id,
             environment_id,
@@ -4909,11 +4967,15 @@ impl OperatorApi {
             Status::resource_exhausted(match kind {
                 Kind::Shell => "this Endpoint already has 5 Remote Shells",
                 Kind::Takeover => "this Endpoint already has a Console Takeover",
+                Kind::Private => "this Endpoint already has 2 Private Desktops",
             })
         })?;
         let id = control.id().to_string();
         let mut detail = json!({ "client_ip": ip, "prompt": prompt });
         detail[kind.id_key()] = json!(id);
+        if let Some(account) = &start.account {
+            detail["account"] = json!(account);
+        }
         audit::record(
             &self.pool,
             audit::Entry {

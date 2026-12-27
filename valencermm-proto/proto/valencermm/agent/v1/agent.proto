@@ -96,6 +96,8 @@ message Hello {
   bool remote_shell = 5;
   // Whether this OS can do a Console Takeover (protocol 11): Windows only.
   bool console_takeover = 6;
+  // Whether this Endpoint can do a Private Desktop (protocol 12).
+  bool private_desktop = 7;
 }
 
 // The installs the Agent knows: running, accepted but not yet on disk, and finished with the
@@ -206,6 +208,9 @@ message RemoteDesktopRequest {
     MODE_UNSPECIFIED = 0;
     // The actual screen of the person signed in at it.
     MODE_CONSOLE_TAKEOVER = 1;
+    // A desktop of the Operator's own, over Remote Desktop (protocol 12). Input and output
+    // carry RDP.
+    MODE_PRIVATE_DESKTOP = 2;
   }
   string id = 1;
   // For the Prompt, the banner and the notices.
@@ -213,6 +218,9 @@ message RemoteDesktopRequest {
   // The person at the screen must agree first.
   bool prompt = 3;
   Mode mode = 4;
+  // For a Private Desktop: the account to sign in as, and the Operator's stable id.
+  string account = 5;
+  string operator_id = 6;
 }
 
 message RemoteDesktopFromAgent {
@@ -259,6 +267,15 @@ message RemoteDesktopFromAgent {
       // They signed out, or someone else took over the screen.
       REASON_PERSON_LEFT = 7;
       REASON_IDLE = 8;
+      // The rest are for a Private Desktop.
+      REASON_IN_USE = 9;
+      REASON_IN_USE_REMOTELY = 10;
+      REASON_REMOTE_DESKTOP_OFF = 11;
+      REASON_ACCOUNT_IN_USE = 12;
+      REASON_UNKNOWN_ACCOUNT = 13;
+      REASON_SIGN_IN_FAILED = 14;
+      REASON_NO_FREE_SESSION = 15;
+      REASON_PERSON_RETURNED = 16;
     }
     Reason reason = 1;
   }
