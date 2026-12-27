@@ -278,6 +278,8 @@ message RemoteDesktopFromAgent {
       REASON_PERSON_RETURNED = 16;
     }
     Reason reason = 1;
+    // Windows confirmed the sign-out that `end` asked for. Only a Private Desktop sets it.
+    bool signed_out = 2;
   }
   oneof message {
     Attach attach = 1;
@@ -300,6 +302,9 @@ message RemoteDesktopToAgent {
     uint32 monitor = 2;
     // Read keys by the character they give, not by their position.
     bool by_character = 3;
+    // The Operator ended a Private Desktop: sign its Windows session out. Every other ending only
+    // disconnects it.
+    bool end = 4;
   }
 }
 

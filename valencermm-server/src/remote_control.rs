@@ -35,6 +35,8 @@ use crate::sessions::Sessions;
 /// Output the browser may have yet to acknowledge before the relay stops reading more.
 const WINDOW: u64 = 256 * 1024;
 const MESSAGE_LIMIT: usize = 64 * 1024;
+/// How long the page's `end` is still waited for once the picture socket has closed.
+const END_BEHIND: Duration = Duration::from_millis(500);
 /// The most input in one message to the Agent.
 const CHUNK: usize = 16 * 1024;
 
@@ -126,6 +128,7 @@ impl From<RemoteShellFromAgent> for FromAgent {
                 Reason::Exited => End {
                     reason: "exited",
                     exit_code: ended.exit_code,
+                    signed_out: false,
                 },
                 Reason::NoticeFailed => "notice_failed".into(),
                 Reason::StartFailed => "start_failed".into(),
@@ -151,8 +154,9 @@ impl From<RemoteDesktopFromAgent> for FromAgent {
             },
             Some(Message::State(state)) => Self::State(state),
             Some(Message::Output(bytes)) => Self::Output(bytes),
-            Some(Message::Ended(ended)) => Self::Ended(
-                match ended.reason() {
+            Some(Message::Ended(ended)) => Self::Ended(End {
+                signed_out: ended.signed_out,
+                ..match ended.reason() {
                     Reason::Stopped => "stopped",
                     Reason::Refused => "refused",
                     Reason::NoAnswer => "no_answer",
@@ -171,8 +175,8 @@ impl From<RemoteDesktopFromAgent> for FromAgent {
                     Reason::PersonReturned => "person_returned",
                     Reason::Unspecified => "endpoint_lost",
                 }
-                .into(),
-            ),
+                .into()
+            }),
             Some(Message::Attach(_)) | None => Self::Other,
         }
     }
@@ -184,6 +188,8 @@ pub enum ToAgent {
     Resize(shell_to::Resize),
     Monitor(u32),
     ByCharacter(bool),
+    /// The Operator ended a Private Desktop.
+    End,
 }
 
 /// One for the other kind of call becomes an empty message, which the Agent ignores.
@@ -192,7 +198,7 @@ impl From<ToAgent> for RemoteShellToAgent {
         let message = match m {
             ToAgent::Input(bytes) => Some(shell_to::Message::Input(bytes)),
             ToAgent::Resize(size) => Some(shell_to::Message::Resize(size)),
-            ToAgent::Monitor(_) | ToAgent::ByCharacter(_) => None,
+            ToAgent::Monitor(_) | ToAgent::ByCharacter(_) | ToAgent::End => None,
         };
         Self { message }
     }
@@ -204,6 +210,7 @@ impl From<ToAgent> for RemoteDesktopToAgent {
             ToAgent::Input(bytes) => Some(desktop_to::Message::Input(bytes)),
             ToAgent::Monitor(index) => Some(desktop_to::Message::Monitor(index)),
             ToAgent::ByCharacter(on) => Some(desktop_to::Message::ByCharacter(on)),
+            ToAgent::End => Some(desktop_to::Message::End(true)),
             ToAgent::Resize(_) => None,
         };
         Self { message }
@@ -224,6 +231,8 @@ pub struct Limits {
     pub idle: Duration,
     /// How long the browser may be silent; it is pinged three times as often.
     pub silence: Duration,
+    /// How long the Agent may take to sign a Private Desktop out, which itself waits 30 seconds.
+    pub sign_out: Duration,
 }
 
 impl Default for Limits {
@@ -235,6 +244,7 @@ impl Default for Limits {
             recheck: Duration::from_secs(10),
             idle: Duration::from_secs(30 * 60),
             silence: Duration::from_secs(90),
+            sign_out: Duration::from_secs(40),
         }
     }
 }
@@ -689,6 +699,8 @@ fn same_origin(headers: &HeaderMap) -> bool {
 pub struct End {
     reason: &'static str,
     exit_code: Option<i32>,
+    /// What the Agent said of a Private Desktop's Windows session.
+    signed_out: bool,
 }
 
 impl From<&'static str> for End {
@@ -696,6 +708,7 @@ impl From<&'static str> for End {
         Self {
             reason,
             exit_code: None,
+            signed_out: false,
         }
     }
 }
@@ -721,7 +734,8 @@ struct Relay {
     /// When input or output last passed.
     active: Mutex<Instant>,
     /// The page sent `end` on a Private Desktop that had started.
-    signed_out: AtomicBool,
+    ending: AtomicBool,
+    end_asked: Notify,
 }
 
 impl Relay {
@@ -738,7 +752,7 @@ impl Relay {
 fn cost(message: &ToAgent) -> usize {
     match message {
         ToAgent::Input(bytes) => bytes.len(),
-        ToAgent::Resize(_) | ToAgent::Monitor(_) | ToAgent::ByCharacter(_) => 64,
+        ToAgent::Resize(_) | ToAgent::Monitor(_) | ToAgent::ByCharacter(_) | ToAgent::End => 64,
     }
 }
 
@@ -896,7 +910,8 @@ async fn run(
         bytes_in: AtomicU64::new(0),
         asked: AtomicBool::new(false),
         active: Mutex::new(Instant::now()),
-        signed_out: AtomicBool::new(false),
+        ending: AtomicBool::new(false),
+        end_asked: Notify::new(),
     };
     let (outbound_tx, outbound_rx) = oneshot::channel();
     let (mut to_browser, mut from_browser) = socket.split();
@@ -906,14 +921,52 @@ async fn run(
     let ticket = (control.start.kind == Kind::Private).then_some((&*control, picture_tx));
     let second = (ticket, to_picture);
 
-    // Each part waits for one thing only, so none can hold up another.
-    let end = tokio::select! {
-        end = output(&relay, agent, outbound_tx, &mut to_browser, second, limits) => end,
-        end = browser(&relay, &mut from_browser, limits, false) => end,
-        end = picture(&relay, picture_socket, picture_rx, pictures, limits) => end,
-        end = feed(&relay, outbound_rx, input_rx) => end,
-        end = watch(&relay, control, sessions, limits) => end,
-        _ = control.end.notified() => "access_lost".into(),
+    // The parts borrow `control` until this block ends.
+    let (end, signed_out) = {
+        // Each part waits for one thing only, so none can hold up another.
+        let mut output = std::pin::pin!(output(
+            &relay,
+            agent,
+            outbound_tx,
+            &mut to_browser,
+            second,
+            limits
+        ));
+        let mut feed = std::pin::pin!(feed(&relay, outbound_rx, input_rx));
+        let mut answer = None;
+        let mut end = tokio::select! {
+            end = &mut output => {
+                answer = Some(end.signed_out);
+                end
+            }
+            end = browser(&relay, &mut from_browser, limits, false) => end,
+            end = picture(&relay, picture_socket, picture_rx, pictures, limits) => end,
+            end = &mut feed => end,
+            end = watch(&relay, control, sessions, limits) => end,
+            _ = control.end.notified() => "access_lost".into(),
+        };
+        // The page's `end` may arrive just behind the close of the picture socket.
+        if relay.kind == Kind::Private
+            && relay.started.get().is_some()
+            && end.reason == "closed"
+            && !relay.ending.load(Ordering::Relaxed)
+        {
+            let behind = browser(&relay, &mut from_browser, limits, false);
+            let _ = timeout(END_BEHIND, behind).await;
+        }
+        // The call stays open until the Agent says whether it signed the session out.
+        let mut signed_out = false;
+        if relay.ending.load(Ordering::Relaxed) {
+            signed_out = match answer {
+                Some(signed_out) => signed_out,
+                None => tokio::select! {
+                    said = timeout(limits.sign_out, &mut output) => said.is_ok_and(|e| e.signed_out),
+                    _ = &mut feed => false,
+                },
+            };
+            end = "closed".into();
+        }
+        (end, signed_out)
     };
     control.outcome.asked = relay.asked.load(Ordering::Relaxed);
     if let Some(started) = relay.started.get() {
@@ -923,7 +976,7 @@ async fn run(
     }
     control.outcome.bytes_in = relay.bytes_in.load(Ordering::Relaxed);
     control.outcome.bytes_out = relay.sent.load(Ordering::Relaxed);
-    control.outcome.signed_out = relay.signed_out.load(Ordering::Relaxed);
+    control.outcome.signed_out = signed_out;
     end
 }
 
@@ -1009,12 +1062,23 @@ async fn output(
                 continue;
             }
             _ = relay.acknowledgement.notified() => continue,
+            _ = relay.end_asked.notified() => return ended(&mut inbound).await,
             _ = ping.tick() => Message::Ping(Default::default()),
         };
-        if to_browser.send(next).await.is_err() {
+        if to_browser.send(next).await.is_err() && !relay.ending.load(Ordering::Relaxed) {
             return "connection_lost".into();
         }
     }
+}
+
+/// The Agent's `Ended` after the page's `end`. Output is dropped, so that none hides it.
+async fn ended(inbound: &mut (impl StreamExt<Item = Result<FromAgent, Status>> + Unpin)) -> End {
+    while let Some(Ok(message)) = inbound.next().await {
+        if let FromAgent::Ended(end) = message {
+            return end;
+        }
+    }
+    "closed".into()
 }
 
 fn pings(limits: Limits) -> Interval {
@@ -1102,7 +1166,9 @@ async fn browser(
                 }
                 Some(Browser::End) => {
                     if relay.kind == Kind::Private && relay.started.get().is_some() {
-                        relay.signed_out.store(true, Ordering::Relaxed);
+                        relay.ending.store(true, Ordering::Relaxed);
+                        relay.queue(ToAgent::End);
+                        relay.end_asked.notify_one();
                     }
                     return "closed".into();
                 }
