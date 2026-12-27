@@ -152,6 +152,8 @@ ALTER TABLE environments
 ALTER TABLE endpoints ADD COLUMN always_prompt boolean NOT NULL DEFAULT false;
 ```
 
+`0054` was merged with the Remote Shell's Prompt and without `prompt_console_takeover`, which `0055` adds.
+
 **An Agent older than protocol 11 would ignore the request for a Prompt.** When one is required, refuse to start a Remote Shell on it.
 
 ## Agent port
@@ -261,7 +263,9 @@ The service runs in Session 0 and cannot see or touch a desktop. It starts a hid
 | The helper exits or stops answering for 5 seconds | End |
 | The RPC is lost, or the Agent stops or updates | End |
 
-The service learns of sign-outs and switches from `SERVICE_CONTROL_SESSIONCHANGE`; `service.rs` accepts only stop and shutdown today.
+The service asks Windows every second who is at the screen, so it notices a sign-out or a switch within about a second. `SERVICE_CONTROL_SESSIONCHANGE` would tell it at once but needs a path from the service's control handler to each takeover.
+
+The helper's exit code tells the service why it ended: 40 Stop, 41 idle, 42 no banner, 43 no capture.
 
 ### Notices
 

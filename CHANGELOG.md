@@ -8,6 +8,7 @@
   working with this Server.
 - The Prompt was checked by hand on Windows 11 only, with one person signed in. On macOS only
   automated tests ran: try it on one before you require it there.
+- Console Takeover needs the Agent at this version. It was checked by hand on Windows 11 only.
 
 ### Added
 
@@ -15,6 +16,10 @@
   default. Admins turn it on per Environment, and any Operator per Endpoint, which only an Admin
   can turn off again. Linux Endpoints cannot ask yet, so there a required Prompt refuses the shell
   while anyone is signed in. See [the guide](doc/guide/remote-shell.md#ask-the-person-first).
+- Console Takeover in the Server and the Windows Agent: an Operator sees and controls the screen of
+  the person signed in, who must agree first and sees a banner with a Stop button throughout. Admins
+  can turn the question off per Environment, not the banner. The web UI has no page for it yet, so
+  only the Operator API can start one.
 
 ## 0.6.0 - 2026-12-26
 

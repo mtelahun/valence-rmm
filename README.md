@@ -73,3 +73,5 @@ You need a stable Rust toolchain (with rustfmt and clippy), Node 24 and Docker. 
 ## License
 
 BSD 2-Clause. See [LICENSE](LICENSE).
+
+The Windows Agent is based in part on the work of the Independent JPEG Group.

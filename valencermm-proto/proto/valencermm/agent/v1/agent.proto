@@ -27,6 +27,10 @@ service AgentService {
   // RemoteShellRequest. The first message must be Attach. NOT_FOUND unless that shell is waiting
   // for the calling Endpoint. The shell ends when the call does, whichever side ends it.
   rpc RemoteShell(stream RemoteShellFromAgent) returns (stream RemoteShellToAgent);
+  // One remote desktop, which the Agent opens on a connection of its own after a
+  // RemoteDesktopRequest. The first message must be Attach. NOT_FOUND unless it is waiting for the
+  // calling Endpoint. The desktop ends when the call does, whichever side ends it.
+  rpc RemoteDesktop(stream RemoteDesktopFromAgent) returns (stream RemoteDesktopToAgent);
 }
 
 message PairRequest {
@@ -90,6 +94,8 @@ message Hello {
   // Whether this Endpoint can run a Remote Shell (protocol 10): Windows needs version 1809 or
   // Server 2019.
   bool remote_shell = 5;
+  // Whether this OS can do a Console Takeover (protocol 11): Windows only.
+  bool console_takeover = 6;
 }
 
 // The installs the Agent knows: running, accepted but not yet on disk, and finished with the
@@ -129,6 +135,7 @@ message ServerMessage {
     SoftwareInstallAck software_install_ack = 9;
     SoftwareInstallCancel software_install_cancel = 10;
     RemoteShellRequest remote_shell = 11;
+    RemoteDesktopRequest remote_desktop = 12;
   }
 }
 
@@ -190,6 +197,92 @@ message RemoteShellToAgent {
   oneof message {
     bytes input = 1;
     Resize resize = 2;
+  }
+}
+
+// Asks the Agent to open a RemoteDesktop call.
+message RemoteDesktopRequest {
+  enum Mode {
+    MODE_UNSPECIFIED = 0;
+    // The actual screen of the person signed in at it.
+    MODE_CONSOLE_TAKEOVER = 1;
+  }
+  string id = 1;
+  // For the Prompt, the banner and the notices.
+  string operator_username = 2;
+  // The person at the screen must agree first.
+  bool prompt = 3;
+  Mode mode = 4;
+}
+
+message RemoteDesktopFromAgent {
+  message Attach {
+    string id = 1;
+  }
+  // The Prompt is on screen. Started or Ended follows within 45 seconds.
+  message Asking {}
+  // Everyone signed in was told, and the person at the screen has the banner.
+  message Started {
+    uint32 people_notified = 1;
+    // Whose screen it is.
+    string user = 2;
+  }
+  message State {
+    enum Pause {
+      PAUSE_UNSPECIFIED = 0;
+      PAUSE_NONE = 1;
+      PAUSE_LOCKED = 2;
+      // A UAC prompt or Ctrl+Alt+Del.
+      PAUSE_SECURE_SCREEN = 3;
+      // One of our own messages is in front: only input is held back.
+      PAUSE_OUR_MESSAGE = 4;
+    }
+    uint32 monitors = 1;
+    // The one shown, from 0.
+    uint32 monitor = 2;
+    Pause pause = 3;
+    // The window in front runs as administrator and ignores the Operator's input.
+    bool admin_window = 4;
+  }
+  message Ended {
+    enum Reason {
+      REASON_UNSPECIFIED = 0;
+      // The person at the screen stopped it.
+      REASON_STOPPED = 1;
+      // They answered the Prompt with No.
+      REASON_REFUSED = 2;
+      REASON_NO_ANSWER = 3;
+      REASON_NOBODY_AT_SCREEN = 4;
+      // Someone signed in could not be told, or the banner could not be shown.
+      REASON_NOTICE_FAILED = 5;
+      REASON_START_FAILED = 6;
+      // They signed out, or someone else took over the screen.
+      REASON_PERSON_LEFT = 7;
+      REASON_IDLE = 8;
+    }
+    Reason reason = 1;
+  }
+  oneof message {
+    Attach attach = 1;
+    Asking asking = 2;
+    Started started = 3;
+    // After Started and on every change.
+    State state = 4;
+    // RFB, at most 64 KiB.
+    bytes output = 5;
+    // The last message.
+    Ended ended = 6;
+  }
+}
+
+message RemoteDesktopToAgent {
+  oneof message {
+    // RFB, at most 16 KiB.
+    bytes input = 1;
+    // Show this monitor.
+    uint32 monitor = 2;
+    // Read keys by the character they give, not by their position.
+    bool by_character = 3;
   }
 }
 

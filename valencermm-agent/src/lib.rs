@@ -1,8 +1,13 @@
 //! ValenceRMM Agent.
 
 pub mod commands;
+#[cfg(any(windows, test))]
+pub mod desktop_helper;
 pub mod notices;
 pub mod pairing;
+pub mod remote_desktop;
+#[cfg(windows)]
+pub mod remote_desktop_windows;
 pub mod remote_shell;
 pub mod required_applications;
 pub mod self_update;

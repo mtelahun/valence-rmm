@@ -48,6 +48,10 @@ _Avoid_: Job, task, action
 An interactive shell an Operator runs on one Online Endpoint from the web UI, as root or SYSTEM. It ends when the Operator closes it or loses the connection or access. Not a Command: nothing typed or shown is stored.
 _Avoid_: Terminal, console, SSH, session
 
+**Console Takeover**:
+An Operator seeing and controlling the screen of the person signed in at one Online Endpoint, who sees a banner with a Stop button throughout. Windows only. Only its start and end are stored.
+_Avoid_: Remote desktop (that covers Private Desktop too), screen sharing, session
+
 **Notice**:
 The message a person signed in to an Endpoint gets when remote control of it starts or ends. No setting turns it off.
 _Avoid_: Notification (that goes to an Operator), alert

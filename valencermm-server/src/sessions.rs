@@ -11,13 +11,13 @@ use tokio::sync::{mpsc, oneshot, Notify};
 use tonic::Status;
 use uuid::Uuid;
 
-use crate::remote_shells::RemoteShells;
+use crate::remote_control::RemoteControls;
 use valencermm_proto::agent::v1::{
     server_message, CheckUpdatesDone, CheckUpdatesRequest, ProcessList, ProcessListRequest,
     ServerMessage,
 };
 use valencermm_proto::common::v1::ProcessInfo;
-use valencermm_proto::operator::v1::RemoteShellState;
+use valencermm_proto::operator::v1::{ConsoleTakeoverState, RemoteShellState};
 
 pub type Outbound = mpsc::Sender<Result<ServerMessage, Status>>;
 type ProcessListReply = oneshot::Sender<Vec<ProcessInfo>>;
@@ -58,6 +58,8 @@ struct Handle {
     protocol_version: u32,
     /// Whether its Hello said it can run a Remote Shell.
     remote_shell: bool,
+    /// Whether it said it can do a Console Takeover.
+    console_takeover: bool,
     /// Unique to this Session, stored on the installs requested over it. A UUID v7 made under
     /// the `live` lock, so a later Session's token sorts after an earlier one's: a report ends
     /// only records with an older token.
@@ -76,7 +78,7 @@ pub struct Sessions {
     /// Process-list requests awaiting the Agent's reply, keyed by (Endpoint, request id).
     pending_process_lists: Mutex<HashMap<(Uuid, String), ProcessListReply>>,
     pending_update_checks: Mutex<HashMap<(Uuid, String), CheckUpdatesReply>>,
-    pub remote_shells: Arc<RemoteShells>,
+    pub remote_control: Arc<RemoteControls>,
 }
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -128,6 +130,7 @@ impl Sessions {
                 id,
                 protocol_version,
                 remote_shell: false,
+                console_takeover: false,
                 token,
                 outbound,
                 close: close.clone(),
@@ -156,11 +159,18 @@ impl Sessions {
             .map(|h| h.protocol_version)
     }
 
-    /// Notes what the Session's Hello said about Remote Shells.
-    pub fn set_remote_shell(&self, endpoint_id: Uuid, session_id: u64, supported: bool) {
+    /// Notes what kinds of remote control the Session's Hello said the Agent can do.
+    pub fn set_remote_control(
+        &self,
+        endpoint_id: Uuid,
+        session_id: u64,
+        remote_shell: bool,
+        console_takeover: bool,
+    ) {
         let mut live = self.live.lock().unwrap();
         if let Some(h) = live.get_mut(&endpoint_id).filter(|h| h.id == session_id) {
-            h.remote_shell = supported;
+            h.remote_shell = remote_shell;
+            h.console_takeover = console_takeover;
         }
     }
 
@@ -174,6 +184,16 @@ impl Sessions {
             // It would ignore the request for a Prompt.
             Some(h) if prompts && h.protocol_version < 11 => RemoteShellState::AgentCannotPrompt,
             Some(_) => RemoteShellState::Available,
+        }
+    }
+
+    /// Whether a Console Takeover can be started on the Endpoint now.
+    pub fn console_takeover_state(&self, endpoint_id: Uuid) -> ConsoleTakeoverState {
+        match self.live.lock().unwrap().get(&endpoint_id) {
+            None => ConsoleTakeoverState::Offline,
+            Some(h) if h.protocol_version < 11 => ConsoleTakeoverState::AgentTooOld,
+            Some(h) if !h.console_takeover => ConsoleTakeoverState::OsUnsupported,
+            Some(_) => ConsoleTakeoverState::Available,
         }
     }
 
@@ -323,7 +343,7 @@ impl Sessions {
 
     /// Closes the Endpoint's Session, e.g. when it is Revoked or deleted.
     pub fn disconnect(&self, endpoint_id: Uuid) {
-        self.remote_shells.end_all(endpoint_id);
+        self.remote_control.end_all(endpoint_id);
         self.not_taking.lock().unwrap().remove(&endpoint_id);
         if let Some(old) = self.live.lock().unwrap().remove(&endpoint_id) {
             old.close.notify_one();
