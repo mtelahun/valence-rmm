@@ -36,6 +36,10 @@ enum Command {
     #[cfg(windows)]
     #[command(hide = true)]
     Service,
+    /// What a Console Takeover runs on the desktop of the person at the screen.
+    #[cfg(windows)]
+    #[command(hide = true)]
+    DesktopHelper,
     /// Keep a Session open with the Server (what the service runs).
     Run,
     /// What the one-shot scheduled task of a Software install runs.
@@ -46,12 +50,16 @@ enum Command {
 fn main() -> anyhow::Result<()> {
     // Before anything else, the runtime's threads included, can load a DLL.
     remote_shell::restrict_dll_search()?;
-    run()
+    let cli = Cli::parse();
+    #[cfg(windows)]
+    if let Command::DesktopHelper = cli.command {
+        return valencermm_agent::desktop_helper::run();
+    }
+    run(cli)
 }
 
 #[tokio::main]
-async fn run() -> anyhow::Result<()> {
-    let cli = Cli::parse();
+async fn run(cli: Cli) -> anyhow::Result<()> {
     match cli.command {
         Command::Pair {
             pairing_token,
@@ -83,6 +91,8 @@ async fn run() -> anyhow::Result<()> {
         }
         #[cfg(windows)]
         Command::Service => return service::run_as_service(&cli.state_dir),
+        #[cfg(windows)]
+        Command::DesktopHelper => unreachable!("run by main"),
         Command::Run => session::run(&cli.state_dir).await?,
         Command::SoftwareInstallRun { id } => {
             software_install::run_task(&cli.state_dir, &id).await?

@@ -18,6 +18,7 @@ use valencermm_proto::agent::v1::{
 
 use crate::commands::{self, Outbox};
 use crate::pairing::host;
+use crate::remote_desktop;
 use crate::remote_shell;
 use crate::self_update::{self, Updater};
 use crate::software_install::SoftwareInstaller;
@@ -34,6 +35,7 @@ use crate::update_install::{self, Installer};
 /// 8: can install a pinned version of an application.
 /// 9: can install packages on Linux with apt or dnf.
 /// 10: can run a Remote Shell, if its Hello says so.
+/// 11: can ask before remote control, and do a Console Takeover, if its Hello says so.
 pub const PROTOCOL_VERSION: u32 = 11;
 /// Renew the certificate when it expires within this window.
 pub const RENEW_WITHIN: Duration = Duration::from_secs(30 * 86_400);
@@ -86,6 +88,18 @@ pub async fn connect(paired: &Paired) -> anyhow::Result<Channel> {
     Ok(endpoint(paired)?.connect().await?)
 }
 
+/// A connection for one Remote Shell or remote desktop. Not the Session's: one that is stalled
+/// there could hold up its heartbeats. Keep-alives, so that it also ends when the Server is gone
+/// without a word.
+pub(crate) async fn connect_apart(paired: &Paired) -> anyhow::Result<Channel> {
+    Ok(endpoint(paired)?
+        .connect_timeout(Duration::from_secs(15))
+        .http2_keep_alive_interval(Duration::from_secs(30))
+        .keep_alive_timeout(Duration::from_secs(20))
+        .connect()
+        .await?)
+}
+
 /// The Server's Agent port, with this Agent's certificate.
 pub(crate) fn endpoint(paired: &Paired) -> anyhow::Result<tonic::transport::Endpoint> {
     let tls = ClientTlsConfig::new()
@@ -111,6 +125,7 @@ pub async fn session_once(
         protocol_version: PROTOCOL_VERSION,
         target: self_update::TARGET.into(),
         remote_shell: remote_shell::supported(),
+        console_takeover: remote_desktop::supported(),
         // An error or 0 means the boot time is unreadable.
         boot_time: match sysinfo::System::boot_time().unwrap_or(0) {
             0 => None,
@@ -234,6 +249,14 @@ pub async fn session_once(
                     // On its own connection, apart from the Session.
                     Some(server_message::Message::RemoteShell(req)) => {
                         tokio::spawn(remote_shell::run(paired.dir.clone(), req, crate::notices::System));
+                    }
+                    Some(server_message::Message::RemoteDesktop(req)) => {
+                        tokio::spawn(remote_desktop::run(
+                            paired.dir.clone(),
+                            req,
+                            crate::notices::System,
+                            remote_desktop::System,
+                        ));
                     }
                     // Restarts the Agent on success; an error goes back on this Session.
                     Some(server_message::Message::AgentUpdate(req)) => {
