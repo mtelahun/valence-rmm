@@ -4945,10 +4945,10 @@ impl OperatorApi {
         }
         // It goes into the audit log.
         if account.is_some_and(|a| {
-            a.is_empty() || a.chars().count() > 256 || a.chars().any(char::is_control)
+            a.is_empty() || a.chars().count() > 256 || a.chars().any(holds::is_invisible)
         }) {
             return Err(Status::invalid_argument(
-                "account must be 1 to 256 characters with no control characters",
+                "account must be 1 to 256 characters with no control or invisible formatting characters",
             ));
         }
         let start = crate::remote_control::Start {

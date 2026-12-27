@@ -1617,7 +1617,7 @@ async fn a_private_desktop_is_offered_and_refused_by_the_rules(pool: PgPool) {
     let refused = rig.private_ticket(&member, agent.id, "carol").await;
     assert_eq!(refused.err(), Some(PERMISSION_DENIED));
     let long = "a".repeat(257);
-    for account in ["", &long, "car\nol"] {
+    for account in ["", &long, "car\nol", "car\u{202E}ol"] {
         let refused = rig.private_ticket(&admin, agent.id, account).await;
         assert_eq!(refused.err(), Some(INVALID_ARGUMENT), "{account:?}");
     }
@@ -1783,14 +1783,15 @@ async fn a_private_desktop_relays_both_ways_and_records_none_of_it(pool: PgPool)
     call.send(desktop::Message::State(desktop::State::default()))
         .await;
     let early = b"early \0\xff marker".to_vec();
-    call.send(desktop::Message::Output(early.clone())).await;
+    call.send(desktop::Message::Output(early)).await;
     let mut picture = rig.picture(ticket, &admin, ORIGIN).await.unwrap();
-    assert_eq!(picture_bytes(&mut picture).await, early);
+    // Time for the Server to read the early output before any input reaches it.
+    assert!(timeout(Duration::from_millis(500), picture.next())
+        .await
+        .is_err());
 
-    let output: Vec<u8> = (0..60_000u32).map(|i| (i % 251) as u8).collect();
-    call.send(desktop::Message::Output(output.clone())).await;
-    assert_eq!(picture_bytes(&mut picture).await, output);
-
+    let mut output = b"output-marker".to_vec();
+    output.extend((0..60_000u32).map(|i| (i % 251) as u8));
     let mut input = b"secret-marker".to_vec();
     input.extend(&output[..40_000]);
     picture
@@ -1808,6 +1809,8 @@ async fn a_private_desktop_relays_both_ways_and_records_none_of_it(pool: PgPool)
         }
     }
     assert_eq!(got, input);
+    call.send(desktop::Message::Output(output.clone())).await;
+    assert_eq!(picture_bytes(&mut picture).await, output);
     assert!(timeout(Duration::from_millis(500), browser.next())
         .await
         .is_err());
@@ -1827,13 +1830,7 @@ async fn a_private_desktop_relays_both_ways_and_records_none_of_it(pool: PgPool)
     let kept = ["reason", "session", "user", "bytes_in", "bytes_out"];
     assert_eq!(
         json!(kept.map(|k| end[k].clone())),
-        json!([
-            "closed",
-            "signed_out",
-            "bob",
-            input.len(),
-            early.len() + output.len()
-        ])
+        json!(["closed", "signed_out", "bob", input.len(), output.len()])
     );
     let all: String = sqlx::query_scalar("SELECT string_agg(a::text, ' ') FROM audit_log a")
         .fetch_one(&rig.pool)
@@ -2039,7 +2036,18 @@ async fn the_audit_says_signed_out_only_if_the_agent_does(pool: PgPool) {
     };
 
     // Output nobody reads does not hide the answer.
-    let (mut browser, mut call, _) = rig.private_started(&admin, &mut agent).await;
+    let (mut browser, mut call, ticket) = rig.private_started(&admin, &mut agent).await;
+    let mut picture = rig.picture(&ticket, &admin, ORIGIN).await.unwrap();
+    // Output is taken only once the picture socket has had input.
+    picture
+        .send(Message::Binary(b"hello".to_vec().into()))
+        .await
+        .unwrap();
+    let first = call.from_server.message().await.unwrap().unwrap().message;
+    assert!(matches!(
+        first,
+        Some(remote_desktop_to_agent::Message::Input(_))
+    ));
     for _ in 0..4 {
         call.send(desktop::Message::Output(vec![1; 1000])).await;
     }
@@ -2083,6 +2091,25 @@ async fn the_audit_says_signed_out_only_if_the_agent_does(pool: PgPool) {
     let expected =
         ["signed_out", "signed_out", "left", "left"].map(|session| (Some("closed"), Some(session)));
     assert_eq!(ends, expected);
+}
+
+#[sqlx::test(migrations = "../valencermm-server/migrations")]
+async fn output_ahead_of_any_input_does_not_hide_the_end(pool: PgPool) {
+    let rig = start(pool).await;
+    let admin = rig.login("admin").await;
+    let mut agent = rig.agent_that(12, true, false).await;
+    let (mut browser, call, _) = rig.private_started(&admin, &mut agent).await;
+    call.send(desktop::Message::Output(b"one".to_vec())).await;
+    call.send(desktop::Message::Output(b"two".to_vec())).await;
+    call.send(desktop::Message::Ended(desktop::Ended {
+        reason: desktop::ended::Reason::SignInFailed.into(),
+        signed_out: false,
+    }))
+    .await;
+    browser.ended("sign_in_failed").await;
+    let entries = rig.audit_of("end_private_desktop", 1).await;
+    assert_eq!(entries[0].1["reason"], "sign_in_failed");
+    assert_eq!(entries[0].1["bytes_out"], 0);
 }
 
 #[sqlx::test(migrations = "../valencermm-server/migrations")]
