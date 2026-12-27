@@ -16,6 +16,12 @@
   can turn off again. Linux Endpoints cannot ask yet, so there a required Prompt refuses the shell
   while anyone is signed in. See [the guide](doc/guide/remote-shell.md#ask-the-person-first).
 
+### Fixed
+
+- Windows restarts the Agent's service when its process dies unexpectedly, after 5 seconds, then
+  30, then 60 for each later crash within a day. Before, the Endpoint stayed Offline until a
+  reboot. Installed Endpoints get this once their Agent is updated.
+
 ## 0.6.0 - 2026-12-26
 
 ### Upgrading
