@@ -1657,6 +1657,8 @@ async fn a_real_agent_refuses_a_private_desktop(pool: PgPool) {
     // Its Hello claims it can.
     let agent = rig.agent_that(12, true, true).await;
     *agent.notices.1.lock().unwrap() = Some(Answer::Yes);
+    // So that only the Agent can be who says `start_failed`, not the Server giving up on it.
+    rig.limits(|l| l.start = Duration::from_secs(300));
     let mut browser = rig.private(&admin, agent.id).await;
     browser.ended("start_failed").await;
     assert_eq!(agent.notices.2.load(Ordering::Relaxed), 0);

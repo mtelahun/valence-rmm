@@ -977,6 +977,8 @@ async fn output(
 
     let mut ping = pings(limits);
     // A Private Desktop's output that waits for its picture socket.
+    // shortcut: an `Ended` behind two such messages is not seen until that socket opens. RDP
+    // clients speak first; watch the call separately if an Agent ever sends output unasked.
     let mut held = None;
     loop {
         let sent = relay.sent.load(Ordering::Relaxed);
