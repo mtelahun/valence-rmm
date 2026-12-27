@@ -26,10 +26,12 @@ jobs:
       # The machine is deleted after the job. Remote Desktop on, its firewall rules off.
       - shell: powershell
         run: |
+          $ErrorActionPreference = 'Stop'
           $p = 'Pd1!' + [guid]::NewGuid().ToString('N')
           Write-Host "::add-mask::$p"
-          net user pdtest $p /add | Out-Null
-          net localgroup Administrators pdtest /add | Out-Null
+          New-LocalUser pdtest -Password (ConvertTo-SecureString $p -AsPlainText -Force) | Out-Null
+          Add-LocalGroupMember Administrators -Member pdtest
+          Get-LocalGroupMember Administrators | Out-String
           "PD_USER=pdtest`nPD_PASS=$p" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
           $t = 'HKLM:\System\CurrentControlSet\Control\Terminal Server'
           Set-ItemProperty $t fDenyTSConnections 0
