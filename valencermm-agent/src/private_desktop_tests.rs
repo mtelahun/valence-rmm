@@ -647,6 +647,24 @@ async fn the_second_desktop_waits_for_the_first_session() {
 }
 
 #[tokio::test]
+async fn a_second_desktop_takes_over_the_operators_own_session() {
+    let rig = rig(|w, _| w.host = true).await;
+    let _first = rig.relaying(5).await;
+    let mut second = rig.open(request_for("carol"));
+    second.answered().await;
+    // Windows hands the session over.
+    rig.windows.sessions.lock().unwrap()[0].connected_at = 2000;
+    for _ in 0..100 {
+        if rig.desktops.load()[0].connected_at == 2000 {
+            break;
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(rig.desktops.load()[0].connected_at, 2000);
+    assert!(rig.windows.disconnected.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn a_session_that_was_not_approved_is_disconnected() {
     // A pre-existing session that reconnects, and a new one of someone else.
     for reconnects in [true, false] {

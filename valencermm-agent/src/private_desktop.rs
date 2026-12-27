@@ -62,6 +62,9 @@ const SIGN_OUT_WITHIN: Duration = Duration::from_secs(30);
 /// How long the last message to the Server may take.
 const END_GRACE: Duration = Duration::from_secs(2);
 
+/// A session id and when its person signed in: Windows uses an id again.
+type SignIn = (u32, i64);
+
 /// A Windows session with someone signed in.
 #[derive(Clone, Debug)]
 pub struct Session {
@@ -79,6 +82,12 @@ pub struct Session {
     pub disconnected_for: Option<Duration>,
     /// Since its last input.
     pub idle_for: Option<Duration>,
+}
+
+impl Session {
+    fn sign_in(&self) -> SignIn {
+        (self.id, self.signed_in)
+    }
 }
 
 /// What a name resolves to.
@@ -176,7 +185,7 @@ impl Entry {
 struct Claim {
     sid: String,
     operator: String,
-    session: Option<u32>,
+    session: Option<SignIn>,
 }
 
 /// Every Private Desktop of this Agent.
@@ -207,21 +216,22 @@ struct Others<W, N> {
     notices: N,
     desktops: Arc<Desktops<W>>,
     key: u64,
-    own: Vec<u32>,
+    own: Vec<SignIn>,
 }
 
 impl<W: Windows, N: Notices> Notices for Others<W, N> {
     async fn signed_in(&self) -> anyhow::Result<Vec<Person>> {
         let mut people = self.notices.signed_in().await?;
+        let sessions = self.desktops.windows.sessions()?;
         let live = self.desktops.live.lock().unwrap();
         let opened = live.1.get(&self.key).and_then(|c| c.session);
-        people.retain(|p| {
-            !self
-                .own
-                .iter()
-                .chain(&opened)
-                .any(|s| p.session == s.to_string())
-        });
+        let theirs: Vec<String> = sessions
+            .iter()
+            .map(Session::sign_in)
+            .filter(|s| self.own.contains(s) || opened == Some(*s))
+            .map(|(id, _)| id.to_string())
+            .collect();
+        people.retain(|p| !theirs.contains(&p.session));
         Ok(people)
     }
 
@@ -414,7 +424,7 @@ enum Found {
 struct Before {
     sessions: Vec<Session>,
     /// The Operator's own remembered ones.
-    own: Vec<u32>,
+    own: Vec<SignIn>,
     sid: String,
 }
 
@@ -620,10 +630,10 @@ impl<W: Windows> Desktops<W> {
         let claimed = |s: &Session| {
             live.1
                 .values()
-                .any(|c| c.session == Some(s.id) && c.operator == req.operator_id)
+                .any(|c| c.session == Some(s.sign_in()) && c.operator == req.operator_id)
         };
         // While this Agent is connected to one, the connection time is its own.
-        let own: Vec<u32> = sessions
+        let own: Vec<SignIn> = sessions
             .iter()
             .filter(|s| {
                 entries.iter().any(|e| {
@@ -632,10 +642,10 @@ impl<W: Windows> Desktops<W> {
                         && (e.connected_at == s.connected_at || claimed(s))
                 })
             })
-            .map(|s| s.id)
+            .map(Session::sign_in)
             .collect();
         let taken = |s: &Session| {
-            s.sid.is_none() || (s.sid.as_deref() == Some(&sid) && !own.contains(&s.id))
+            s.sid.is_none() || (s.sid.as_deref() == Some(&sid) && !own.contains(&s.sign_in()))
         };
         let others_desktop = live
             .1
@@ -651,7 +661,7 @@ impl<W: Windows> Desktops<W> {
             .map_err(refused(Reason::NoFreeSession))?;
         let mine = sessions
             .iter()
-            .any(|s| own.contains(&s.id) && s.sid.as_deref() == Some(&sid));
+            .any(|s| own.contains(&s.sign_in()) && s.sid.as_deref() == Some(&sid));
         if !host && !mine && sessions.iter().filter(|s| !s.console).count() >= 2 {
             return Err(Reason::NoFreeSession);
         }
@@ -820,7 +830,11 @@ impl<W: Windows> Desktops<W> {
         let mut signed_out = false;
         if end == End::SignOut {
             let session = self.live.lock().unwrap().1[&place.key].session;
-            if let Some(entry) = self.load().into_iter().find(|e| Some(e.session) == session) {
+            if let Some(entry) = self
+                .load()
+                .into_iter()
+                .find(|e| Some((e.session, e.signed_in)) == session)
+            {
                 signed_out = self.sign_out(&entry).await;
             }
         }
@@ -862,7 +876,7 @@ impl<W: Windows> Desktops<W> {
                     return End::Reason(Reason::PersonLeft);
                 }
             };
-            let Some(session) = sessions.iter().find(|s| Some(s.id) == id) else {
+            let Some(session) = sessions.iter().find(|s| Some(s.sign_in()) == id) else {
                 return End::Reason(Reason::PersonLeft);
             };
             let idle = session
@@ -917,24 +931,24 @@ impl<W: Windows> Desktops<W> {
             if s.console || !reached {
                 continue;
             }
-            let mut live = self.live.lock().unwrap();
-            if live
-                .1
-                .iter()
-                .any(|(k, c)| *k != place.key && c.session == Some(s.id))
-            {
-                continue;
-            }
+            // The Operator's own may be another of their desktops' too: Windows hands it over.
             let allowed = s.sid.as_deref() == Some(&before.sid)
-                && (was.is_none() || before.own.contains(&s.id));
+                && (was.is_none() || before.own.contains(&s.sign_in()));
+            let mut live = self.live.lock().unwrap();
             if !allowed {
+                let theirs = live
+                    .1
+                    .iter()
+                    .any(|(k, c)| *k != place.key && c.session == Some(s.sign_in()));
                 drop(live);
-                self.windows.disconnect(s.id)?;
-                found = Found::Another;
+                if !theirs {
+                    self.windows.disconnect(s.id)?;
+                    found = Found::Another;
+                }
                 continue;
             }
             let claim = live.1.get_mut(&place.key).context("no claim")?;
-            claim.session = Some(s.id);
+            claim.session = Some(s.sign_in());
             let entry = Entry {
                 session: s.id,
                 signed_in: s.signed_in,
@@ -1055,7 +1069,7 @@ impl<W: Windows> Desktops<W> {
             if s.sid.is_none() {
                 continue;
             }
-            let live = |c: &Claim| c.session == Some(s.id);
+            let live = |c: &Claim| c.session == Some(s.sign_in());
             if self.live.lock().unwrap().1.values().any(live) {
                 continue;
             }

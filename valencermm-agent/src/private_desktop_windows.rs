@@ -55,9 +55,10 @@ fn dword(key: &str, name: &str) -> anyhow::Result<Option<u32>> {
 
 fn text(key: &str, name: &str) -> anyhow::Result<String> {
     let bytes = value(key, name, RRF_RT_REG_SZ)?.with_context(|| format!("no {name}"))?;
-    let wide: Vec<u16> = bytes
-        .chunks_exact(2)
-        .map(|b| u16::from_le_bytes([b[0], b[1]]))
+    let (units, _) = bytes.as_chunks::<2>();
+    let wide: Vec<u16> = units
+        .iter()
+        .map(|&unit| u16::from_le_bytes(unit))
         .take_while(|&c| c != 0)
         .collect();
     Ok(String::from_utf16(&wide)?)
