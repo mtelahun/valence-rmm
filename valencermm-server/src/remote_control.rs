@@ -1,9 +1,10 @@
-//! Remote Shells: the tickets that open them, and the relay between the browser's WebSocket and
-//! the Agent's `RemoteShell` call. In memory only: a Server restart ends every shell.
+//! Remote control, which is a Remote Shell or a Console Takeover: the tickets that open them, and
+//! the relay between the browser's WebSocket and the Agent's call. In memory only: a Server
+//! restart ends them all. What passes is never read, logged or stored.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -15,14 +16,15 @@ use serde_json::json;
 use sqlx::PgPool;
 use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::time::{interval_at, sleep, timeout, MissedTickBehavior};
-use tonic::{Status, Streaming};
+use tonic::codegen::BoxStream;
+use tonic::Status;
 use uuid::Uuid;
-use valencermm_proto::agent::v1::remote_shell_from_agent::{
-    ended::Reason as AgentReason, Ended, Message as FromAgent,
-};
-use valencermm_proto::agent::v1::remote_shell_to_agent::{Message as ToAgent, Resize};
 use valencermm_proto::agent::v1::{
-    server_message, RemoteShellFromAgent, RemoteShellRequest, RemoteShellToAgent, ServerMessage,
+    remote_desktop_from_agent as desktop_from, remote_desktop_request::Mode,
+    remote_desktop_to_agent as desktop_to, remote_shell_from_agent as shell_from,
+    remote_shell_to_agent as shell_to, server_message, RemoteDesktopFromAgent,
+    RemoteDesktopRequest, RemoteDesktopToAgent, RemoteShellFromAgent, RemoteShellRequest,
+    RemoteShellToAgent, ServerMessage,
 };
 
 use crate::audit;
@@ -30,28 +32,174 @@ use crate::auth;
 use crate::pairing::hash_secret;
 use crate::sessions::Sessions;
 
-/// Most shells waiting or open on one Endpoint.
-const PER_ENDPOINT: usize = 5;
 /// Output the browser may have yet to acknowledge before the relay stops reading more.
 const WINDOW: u64 = 256 * 1024;
-/// Input the shell may have yet to take. Input must never hold up the browser's
-/// acknowledgements: output would stop, and with it the program that should read the input.
-const INPUT_LIMIT: usize = 1024 * 1024;
 const MESSAGE_LIMIT: usize = 64 * 1024;
 /// The most input in one message to the Agent.
 const CHUNK: usize = 16 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Shell,
+    Takeover,
+}
+
+impl Kind {
+    /// Most of this kind waiting or open on one Endpoint.
+    fn per_endpoint(self) -> usize {
+        match self {
+            Self::Shell => 5,
+            Self::Takeover => 1,
+        }
+    }
+
+    /// Input the Agent may have yet to take. Input must never hold up a shell's acknowledgements:
+    /// output would stop, and with it the program that should read the input.
+    fn input_limit(self) -> usize {
+        match self {
+            Self::Shell => 1024 * 1024,
+            Self::Takeover => 64 * 1024,
+        }
+    }
+
+    pub fn start_action(self) -> &'static str {
+        match self {
+            Self::Shell => audit::START_REMOTE_SHELL,
+            Self::Takeover => audit::START_CONSOLE_TAKEOVER,
+        }
+    }
+
+    fn end_action(self) -> &'static str {
+        match self {
+            Self::Shell => audit::END_REMOTE_SHELL,
+            Self::Takeover => audit::END_CONSOLE_TAKEOVER,
+        }
+    }
+
+    /// What the audit log calls its id.
+    pub fn id_key(self) -> &'static str {
+        match self {
+            Self::Shell => "shell_id",
+            Self::Takeover => "takeover_id",
+        }
+    }
+}
+
+/// What the Agent says over either kind of call.
+pub enum FromAgent {
+    Asking,
+    Started {
+        people_notified: u32,
+        user: Option<String>,
+    },
+    State(desktop_from::State),
+    Output(Vec<u8>),
+    Ended(End),
+    /// Attach again, or something newer than this Server.
+    Other,
+}
+
+impl From<RemoteShellFromAgent> for FromAgent {
+    fn from(m: RemoteShellFromAgent) -> Self {
+        use shell_from::{ended::Reason, Message};
+        match m.message {
+            Some(Message::Asking(_)) => Self::Asking,
+            Some(Message::Started(s)) => Self::Started {
+                people_notified: s.people_notified,
+                user: None,
+            },
+            Some(Message::Output(bytes)) => Self::Output(bytes),
+            Some(Message::Ended(ended)) => Self::Ended(match ended.reason() {
+                Reason::Exited => End {
+                    reason: "exited",
+                    exit_code: ended.exit_code,
+                },
+                Reason::NoticeFailed => "notice_failed".into(),
+                Reason::StartFailed => "start_failed".into(),
+                Reason::Refused => "refused".into(),
+                Reason::NoAnswer => "no_answer".into(),
+                Reason::CannotAsk => "cannot_ask".into(),
+                Reason::Unspecified => "endpoint_lost".into(),
+            }),
+            Some(Message::Attach(_)) | None => Self::Other,
+        }
+    }
+}
+
+impl From<RemoteDesktopFromAgent> for FromAgent {
+    fn from(m: RemoteDesktopFromAgent) -> Self {
+        use desktop_from::{ended::Reason, Message};
+        match m.message {
+            Some(Message::Asking(_)) => Self::Asking,
+            Some(Message::Started(s)) => Self::Started {
+                people_notified: s.people_notified,
+                // It goes into the audit log.
+                user: Some(s.user.chars().take(256).collect()),
+            },
+            Some(Message::State(state)) => Self::State(state),
+            Some(Message::Output(bytes)) => Self::Output(bytes),
+            Some(Message::Ended(ended)) => Self::Ended(
+                match ended.reason() {
+                    Reason::Stopped => "stopped",
+                    Reason::Refused => "refused",
+                    Reason::NoAnswer => "no_answer",
+                    Reason::NobodyAtScreen => "nobody_at_screen",
+                    Reason::NoticeFailed => "notice_failed",
+                    Reason::StartFailed => "start_failed",
+                    Reason::PersonLeft => "person_left",
+                    Reason::Idle => "idle",
+                    Reason::Unspecified => "endpoint_lost",
+                }
+                .into(),
+            ),
+            Some(Message::Attach(_)) | None => Self::Other,
+        }
+    }
+}
+
+/// What the Agent is sent over either kind of call.
+pub enum ToAgent {
+    Input(Vec<u8>),
+    Resize(shell_to::Resize),
+    Monitor(u32),
+    ByCharacter(bool),
+}
+
+/// One for the other kind of call becomes an empty message, which the Agent ignores.
+impl From<ToAgent> for RemoteShellToAgent {
+    fn from(m: ToAgent) -> Self {
+        let message = match m {
+            ToAgent::Input(bytes) => Some(shell_to::Message::Input(bytes)),
+            ToAgent::Resize(size) => Some(shell_to::Message::Resize(size)),
+            ToAgent::Monitor(_) | ToAgent::ByCharacter(_) => None,
+        };
+        Self { message }
+    }
+}
+
+impl From<ToAgent> for RemoteDesktopToAgent {
+    fn from(m: ToAgent) -> Self {
+        let message = match m {
+            ToAgent::Input(bytes) => Some(desktop_to::Message::Input(bytes)),
+            ToAgent::Monitor(index) => Some(desktop_to::Message::Monitor(index)),
+            ToAgent::ByCharacter(on) => Some(desktop_to::Message::ByCharacter(on)),
+            ToAgent::Resize(_) => None,
+        };
+        Self { message }
+    }
+}
 
 #[derive(Clone, Copy)]
 pub struct Limits {
     /// How long a ticket works.
     pub ticket: Duration,
-    /// How long the browser's first message, the Agent's call and the shell's start may each take.
+    /// How long the browser's first message, the Agent's call and the start may each take.
     pub start: Duration,
     /// How long a Prompt and what follows it may take: 30 seconds to answer, 15 to start.
     pub answer: Duration,
     /// How often to check that the Operator still has access.
     pub recheck: Duration,
-    /// How long a shell may go without input or output.
+    /// How long a Remote Shell may go without input or output.
     pub idle: Duration,
     /// How long the browser may be silent; it is pinged three times as often.
     pub silence: Duration,
@@ -70,35 +218,38 @@ impl Default for Limits {
     }
 }
 
-type Outbound = mpsc::Sender<Result<RemoteShellToAgent, Status>>;
+type Outbound = mpsc::Sender<ToAgent>;
 
-/// The Agent's side of a shell.
+/// The Agent's side.
 pub struct AgentCall {
-    pub inbound: Streaming<RemoteShellFromAgent>,
+    pub kind: Kind,
+    pub inbound: BoxStream<FromAgent>,
     pub outbound: Outbound,
 }
 
 #[derive(Default)]
-pub struct RemoteShells {
+pub struct RemoteControls {
     live: Mutex<HashMap<Uuid, Live>>,
     /// By the ticket's hash.
-    waiting: Mutex<HashMap<Vec<u8>, Shell>>,
+    waiting: Mutex<HashMap<Vec<u8>, Control>>,
     pub limits: Mutex<Limits>,
 }
 
-/// A shell that waits to be opened or is open.
+/// One that waits to be opened or is open.
 struct Live {
+    kind: Kind,
     endpoint_id: Uuid,
     end: Arc<Notify>,
     /// Present while the Agent has been asked for its call and hasn't made it.
     agent: Option<oneshot::Sender<AgentCall>>,
 }
 
-/// Who started a shell and where.
+/// What was started, by whom and where.
 #[derive(Clone)]
 pub struct Start {
+    pub kind: Kind,
     pub operator: String,
-    /// Of the login that started it: the shell ends with that login.
+    /// Of the login that started it, and with which it ends.
     pub token_hash: Vec<u8>,
     pub endpoint_id: Uuid,
     pub environment_id: Uuid,
@@ -107,12 +258,12 @@ pub struct Start {
     pub prompt: bool,
 }
 
-/// One shell's place in the registry. However it ends, dropping this frees the place and writes
+/// One Remote Shell's or takeover's place in the registry. However it ends, dropping this frees the place and writes
 /// the end audit entry.
-pub struct Shell {
+pub struct Control {
     id: Uuid,
     start: Start,
-    shells: Arc<RemoteShells>,
+    controls: Arc<RemoteControls>,
     pool: PgPool,
     end: Arc<Notify>,
     /// Set once the start is in the audit log.
@@ -127,35 +278,38 @@ struct Outcome {
     /// Whether the Agent showed the Prompt.
     asked: bool,
     people_notified: Option<u32>,
+    /// Whose screen was taken over.
+    user: Option<String>,
     bytes_in: u64,
     bytes_out: u64,
 }
 
-impl RemoteShells {
-    /// Takes a place for a new shell; `None` when the Endpoint has too many.
-    pub fn reserve(self: &Arc<Self>, pool: &PgPool, start: Start) -> Option<Shell> {
+impl RemoteControls {
+    /// Takes a place for a new one; `None` when the Endpoint has too many.
+    pub fn reserve(self: &Arc<Self>, pool: &PgPool, start: Start) -> Option<Control> {
         let id = Uuid::now_v7();
         let end = Arc::new(Notify::new());
         let mut live = self.live.lock().unwrap();
         let count = live
             .values()
-            .filter(|l| l.endpoint_id == start.endpoint_id)
+            .filter(|l| l.endpoint_id == start.endpoint_id && l.kind == start.kind)
             .count();
-        if count >= PER_ENDPOINT {
+        if count >= start.kind.per_endpoint() {
             return None;
         }
         live.insert(
             id,
             Live {
+                kind: start.kind,
                 endpoint_id: start.endpoint_id,
                 end: end.clone(),
                 agent: None,
             },
         );
-        Some(Shell {
+        Some(Control {
             id,
             start,
-            shells: self.clone(),
+            controls: self.clone(),
             pool: pool.clone(),
             end,
             started: false,
@@ -165,71 +319,77 @@ impl RemoteShells {
                 opened: None,
                 asked: false,
                 people_notified: None,
+                user: None,
                 bytes_in: 0,
                 bytes_out: 0,
             },
         })
     }
 
-    /// Keeps the shell until its ticket, returned, is used or too old.
-    pub fn issue(self: &Arc<Self>, shell: Shell) -> String {
+    /// Keeps `control` until its ticket, returned, is used or too old.
+    pub fn issue(self: &Arc<Self>, control: Control) -> String {
         let ticket = hex::encode(rand::random::<[u8; 32]>());
         let hash = hash_secret(&ticket);
-        self.waiting.lock().unwrap().insert(hash.clone(), shell);
-        let (shells, life) = (self.clone(), self.limits.lock().unwrap().ticket);
+        self.waiting.lock().unwrap().insert(hash.clone(), control);
+        let (controls, life) = (self.clone(), self.limits.lock().unwrap().ticket);
         tokio::spawn(async move {
             sleep(life).await;
-            let unused = shells.waiting.lock().unwrap().remove(&hash);
+            let unused = controls.waiting.lock().unwrap().remove(&hash);
             drop(unused);
         });
         ticket
     }
 
-    /// The shell of `ticket`, which then no longer works, also if it is another login's.
-    fn redeem(&self, ticket: &str, token_hash: &[u8]) -> Option<Shell> {
+    /// What `ticket` opens, which then no longer works, also if it is another login's or
+    /// the other kind's.
+    fn redeem(&self, kind: Kind, ticket: &str, token_hash: &[u8]) -> Option<Control> {
         let hash = hash_secret(ticket);
-        let shell = self.waiting.lock().unwrap().remove(&hash)?;
-        (shell.start.token_hash == token_hash).then_some(shell)
+        let control = self.waiting.lock().unwrap().remove(&hash)?;
+        (control.start.token_hash == token_hash && control.start.kind == kind).then_some(control)
     }
 
-    /// Hands the Agent's call to the shell waiting for it on that Endpoint.
+    /// Hands the Agent's call to what waits for it on that Endpoint.
     pub fn attach(&self, endpoint_id: Uuid, id: Uuid, call: AgentCall) -> Result<(), Status> {
         let waiting = self
             .live
             .lock()
             .unwrap()
             .get_mut(&id)
-            .filter(|l| l.endpoint_id == endpoint_id)
+            .filter(|l| l.endpoint_id == endpoint_id && l.kind == call.kind)
             .and_then(|l| l.agent.take());
         waiting
             .and_then(|w| w.send(call).ok())
-            .ok_or_else(|| Status::not_found("no such Remote Shell is waiting"))
+            .ok_or_else(not_waiting)
     }
 
-    /// Ends every open shell on an Endpoint. One still waiting for its browser fails the access
+    /// Ends all remote control of an Endpoint that is open. One still waiting for its browser fails the access
     /// check when that comes.
     pub fn end_all(&self, endpoint_id: Uuid) {
         let live = self.live.lock().unwrap();
-        for shell in live.values().filter(|l| l.endpoint_id == endpoint_id) {
-            shell.end.notify_one();
+        for control in live.values().filter(|l| l.endpoint_id == endpoint_id) {
+            control.end.notify_one();
         }
     }
 }
 
-impl Shell {
+pub fn not_waiting() -> Status {
+    Status::not_found("nothing with that id is waiting for this Endpoint")
+}
+
+impl Control {
     pub fn id(&self) -> Uuid {
         self.id
     }
 
     fn expect_agent(&self) -> oneshot::Receiver<AgentCall> {
         let (tx, rx) = oneshot::channel();
-        if let Some(live) = self.shells.live.lock().unwrap().get_mut(&self.id) {
+        if let Some(live) = self.controls.live.lock().unwrap().get_mut(&self.id) {
             live.agent = Some(tx);
         }
         rx
     }
 
-    /// Whether the login that started the shell still works and may use the Endpoint, and that
+    /// Whether the login that started it still works and may use the Endpoint, and that
     /// is not Revoked.
     async fn has_access(&self) -> sqlx::Result<bool> {
         sqlx::query_scalar(
@@ -250,9 +410,30 @@ impl Shell {
     }
 }
 
-impl Drop for Shell {
+impl Control {
+    fn shell_request(&self, size: shell_to::Resize) -> server_message::Message {
+        server_message::Message::RemoteShell(RemoteShellRequest {
+            id: self.id.to_string(),
+            operator_username: self.start.operator.clone(),
+            cols: size.cols,
+            rows: size.rows,
+            prompt: self.start.prompt,
+        })
+    }
+
+    fn takeover_request(&self) -> server_message::Message {
+        server_message::Message::RemoteDesktop(RemoteDesktopRequest {
+            id: self.id.to_string(),
+            operator_username: self.start.operator.clone(),
+            prompt: self.start.prompt,
+            mode: Mode::ConsoleTakeover.into(),
+        })
+    }
+}
+
+impl Drop for Control {
     fn drop(&mut self) {
-        self.shells.live.lock().unwrap().remove(&self.id);
+        self.controls.live.lock().unwrap().remove(&self.id);
         // No runtime: the Server is stopping.
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
@@ -262,13 +443,16 @@ impl Drop for Shell {
         }
         let (pool, start, o) = (self.pool.clone(), self.start.clone(), &self.outcome);
         let mut detail = json!({
-            "shell_id": self.id.to_string(),
             "reason": o.reason,
             "seconds": o.opened.map_or(0, |at| at.elapsed().as_secs()),
             "bytes_in": o.bytes_in,
             "bytes_out": o.bytes_out,
             "prompt": start.prompt,
         });
+        detail[start.kind.id_key()] = json!(self.id.to_string());
+        if let Some(user) = &o.user {
+            detail["user"] = json!(user);
+        }
         let answer = match o.reason {
             "refused" => Some("no"),
             "no_answer" => Some("none"),
@@ -287,14 +471,14 @@ impl Drop for Shell {
         runtime.spawn(async move {
             let entry = audit::Entry {
                 actor: &start.operator,
-                action: audit::END_REMOTE_SHELL,
+                action: start.kind.end_action(),
                 environment_id: Some(start.environment_id),
                 target_id: Some(start.endpoint_id),
                 target_name: &start.hostname,
                 detail,
             };
             if let Err(e) = audit::record(&pool, entry).await {
-                eprintln!("cannot record the end of a Remote Shell: {e}");
+                eprintln!("cannot record the end of remote control: {e}");
             }
         });
     }
@@ -302,13 +486,21 @@ impl Drop for Shell {
 
 /// The browser's side, on the Operator port.
 pub fn routes(pool: PgPool, sessions: Arc<Sessions>) -> axum::Router {
-    let open = move |Path(ticket): Path<String>, headers: HeaderMap, ws: WebSocketUpgrade| {
-        open(pool.clone(), sessions.clone(), ticket, headers, ws)
+    let route = move |kind| {
+        let (pool, sessions) = (pool.clone(), sessions.clone());
+        axum::routing::get(
+            move |Path(ticket): Path<String>, headers: HeaderMap, ws: WebSocketUpgrade| {
+                open(kind, pool, sessions, ticket, headers, ws)
+            },
+        )
     };
-    axum::Router::new().route("/remote-shell/ws/{ticket}", axum::routing::get(open))
+    axum::Router::new()
+        .route("/remote-shell/ws/{ticket}", route(Kind::Shell))
+        .route("/remote-desktop/ws/{ticket}", route(Kind::Takeover))
 }
 
 async fn open(
+    kind: Kind,
     pool: PgPool,
     sessions: Arc<Sessions>,
     ticket: String,
@@ -326,10 +518,13 @@ async fn open(
         }
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
-    let Some(shell) = sessions.remote_shells.redeem(&ticket, &operator.token_hash) else {
+    let Some(control) = sessions
+        .remote_control
+        .redeem(kind, &ticket, &operator.token_hash)
+    else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    match shell.has_access().await {
+    match control.has_access().await {
         Ok(true) => {}
         Ok(false) => return StatusCode::FORBIDDEN.into_response(),
         Err(e) => {
@@ -339,7 +534,7 @@ async fn open(
     }
     ws.max_message_size(MESSAGE_LIMIT)
         .max_frame_size(MESSAGE_LIMIT)
-        .on_upgrade(move |socket| relay(socket, shell, sessions))
+        .on_upgrade(move |socket| relay(socket, control, sessions))
 }
 
 /// Whether the page that opens the WebSocket is this Server's own, by scheme, host and port.
@@ -353,8 +548,8 @@ fn same_origin(headers: &HeaderMap) -> bool {
     }
 }
 
-/// Why a shell ended, for the browser and the audit log.
-struct End {
+/// Why it ended, for the browser and the audit log.
+pub struct End {
     reason: &'static str,
     exit_code: Option<i32>,
 }
@@ -368,8 +563,16 @@ impl From<&'static str> for End {
     }
 }
 
+struct Started {
+    at: Instant,
+    people_notified: u32,
+    user: Option<String>,
+}
+
 /// What the parts of one relay share.
 struct Relay {
+    kind: Kind,
+    started: OnceLock<Started>,
     input: mpsc::UnboundedSender<ToAgent>,
     /// Input bytes the Agent's call has yet to take; see `cost`.
     queued: AtomicUsize,
@@ -377,7 +580,6 @@ struct Relay {
     acknowledged: AtomicU64,
     acknowledgement: Notify,
     bytes_in: AtomicU64,
-    people_notified: AtomicU32,
     asked: AtomicBool,
     /// When input or output last passed.
     active: Mutex<Instant>,
@@ -387,29 +589,36 @@ impl Relay {
     /// Queues a message for the Agent; `false` when too much waits already.
     fn queue(&self, message: ToAgent) -> bool {
         let size = cost(&message);
-        let fits = self.queued.fetch_add(size, Ordering::Relaxed) + size <= INPUT_LIMIT;
+        let fits = self.queued.fetch_add(size, Ordering::Relaxed) + size <= self.kind.input_limit();
         let _ = self.input.send(message);
         fits
     }
 }
 
-/// What a queued message counts for: a resize too takes memory while the Agent is stalled.
+/// What a queued message counts for: a small one too takes memory while the Agent is stalled.
 fn cost(message: &ToAgent) -> usize {
     match message {
         ToAgent::Input(bytes) => bytes.len(),
-        ToAgent::Resize(_) => 64,
+        ToAgent::Resize(_) | ToAgent::Monitor(_) | ToAgent::ByCharacter(_) => 64,
     }
 }
 
-async fn relay(mut socket: WebSocket, mut shell: Shell, sessions: Arc<Sessions>) {
-    let limits = *sessions.remote_shells.limits.lock().unwrap();
-    let end = match timeout(limits.start, first_size(&mut socket)).await {
-        Ok(Some(size)) => run(&mut socket, &mut shell, &sessions, limits, size).await,
-        _ => "start_failed".into(),
+async fn relay(mut socket: WebSocket, mut control: Control, sessions: Arc<Sessions>) {
+    let limits = *sessions.remote_control.limits.lock().unwrap();
+    let request = match control.start.kind {
+        Kind::Shell => match timeout(limits.start, first_size(&mut socket)).await {
+            Ok(Some(size)) => Some(control.shell_request(size)),
+            _ => None,
+        },
+        Kind::Takeover => Some(control.takeover_request()),
     };
-    shell.outcome.reason = end.reason;
-    shell.outcome.exit_code = end.exit_code;
-    drop(shell); // The place is free before the browser can ask for another shell.
+    let end = match request {
+        Some(request) => run(&mut socket, &mut control, &sessions, limits, request).await,
+        None => "start_failed".into(),
+    };
+    control.outcome.reason = end.reason;
+    control.outcome.exit_code = end.exit_code;
+    drop(control); // The place is free before the browser can ask for another.
     let mut last = json!({"type": "ended", "reason": end.reason});
     if let Some(code) = end.exit_code {
         last["exit_code"] = json!(code);
@@ -424,10 +633,10 @@ async fn relay(mut socket: WebSocket, mut shell: Shell, sessions: Arc<Sessions>)
     let _ = timeout(Duration::from_secs(5), goodbye).await;
 }
 
-async fn first_size(socket: &mut WebSocket) -> Option<Resize> {
+async fn first_size(socket: &mut WebSocket) -> Option<shell_to::Resize> {
     match socket.recv().await?.ok()? {
-        Message::Text(text) => match browser_message(&text)? {
-            Browser::Resize(size) => Some(size),
+        Message::Text(text) => match browser_message(Kind::Shell, &text)? {
+            Browser::Pass(ToAgent::Resize(size)) => Some(size),
             _ => None,
         },
         _ => None,
@@ -435,44 +644,64 @@ async fn first_size(socket: &mut WebSocket) -> Option<Resize> {
 }
 
 enum Browser {
-    Resize(Resize),
+    Pass(ToAgent),
     Ack(u64),
     End,
 }
 
-fn browser_message(text: &str) -> Option<Browser> {
+fn browser_message(kind: Kind, text: &str) -> Option<Browser> {
     let v: serde_json::Value = serde_json::from_str(text).ok()?;
     let number = |key: &str| v[key].as_u64();
-    match v["type"].as_str()? {
-        "resize" => Some(Browser::Resize(Resize {
+    match (kind, v["type"].as_str()?) {
+        (Kind::Shell, "resize") => Some(Browser::Pass(ToAgent::Resize(shell_to::Resize {
             cols: number("cols")?.try_into().ok()?,
             rows: number("rows")?.try_into().ok()?,
-        })),
-        "ack" => Some(Browser::Ack(number("bytes")?)),
-        "end" => Some(Browser::End),
+        }))),
+        (Kind::Shell, "ack") => Some(Browser::Ack(number("bytes")?)),
+        (Kind::Takeover, "monitor") => Some(Browser::Pass(ToAgent::Monitor(
+            number("index")?.try_into().ok()?,
+        ))),
+        (Kind::Takeover, "keyboard") => match v["by"].as_str()? {
+            "character" => Some(Browser::Pass(ToAgent::ByCharacter(true))),
+            "position" => Some(Browser::Pass(ToAgent::ByCharacter(false))),
+            _ => None,
+        },
+        (_, "end") => Some(Browser::End),
         _ => None,
     }
 }
 
+fn state_message(state: &desktop_from::State) -> String {
+    use desktop_from::state::Pause;
+    let pause = match state.pause() {
+        Pause::Unspecified | Pause::None => "none",
+        Pause::Locked => "locked",
+        Pause::SecureScreen => "secure_screen",
+        Pause::OurMessage => "our_message",
+    };
+    json!({
+        "type": "state",
+        "monitors": state.monitors,
+        "monitor": state.monitor,
+        "pause": pause,
+        "admin_window": state.admin_window,
+    })
+    .to_string()
+}
+
 async fn run(
     socket: &mut WebSocket,
-    shell: &mut Shell,
+    control: &mut Control,
     sessions: &Sessions,
     limits: Limits,
-    size: Resize,
+    request: server_message::Message,
 ) -> End {
-    let agent = shell.expect_agent();
+    let agent = control.expect_agent();
     let request = ServerMessage {
-        message: Some(server_message::Message::RemoteShell(RemoteShellRequest {
-            id: shell.id.to_string(),
-            operator_username: shell.start.operator.clone(),
-            cols: size.cols,
-            rows: size.rows,
-            prompt: shell.start.prompt,
-        })),
+        message: Some(request),
     };
     let asked = sessions
-        .sender(shell.start.endpoint_id)
+        .sender(control.start.endpoint_id)
         .is_some_and(|s| s.try_send(Ok(request)).is_ok());
     if !asked {
         return "start_failed".into();
@@ -480,75 +709,79 @@ async fn run(
 
     let (input, input_rx) = mpsc::unbounded_channel();
     let relay = Relay {
+        kind: control.start.kind,
+        started: OnceLock::new(),
         input,
         queued: AtomicUsize::new(0),
         sent: AtomicU64::new(0),
         acknowledged: AtomicU64::new(0),
         acknowledgement: Notify::new(),
         bytes_in: AtomicU64::new(0),
-        people_notified: AtomicU32::new(0),
         asked: AtomicBool::new(false),
         active: Mutex::new(Instant::now()),
     };
     let (outbound_tx, outbound_rx) = oneshot::channel();
-    let started = Mutex::new(None);
     let (mut to_browser, mut from_browser) = socket.split();
 
     // Each part waits for one thing only, so none can hold up another.
     let end = tokio::select! {
-        end = output(&relay, agent, outbound_tx, &mut to_browser, limits, &started) => end,
+        end = output(&relay, agent, outbound_tx, &mut to_browser, limits) => end,
         end = browser(&relay, &mut from_browser, limits) => end,
         end = feed(&relay, outbound_rx, input_rx) => end,
-        end = watch(&relay, shell, sessions, limits) => end,
-        _ = shell.end.notified() => "access_lost".into(),
+        end = watch(&relay, control, sessions, limits) => end,
+        _ = control.end.notified() => "access_lost".into(),
     };
-    let started = *started.lock().unwrap();
-    shell.outcome.opened = started;
-    shell.outcome.asked = relay.asked.load(Ordering::Relaxed);
-    shell.outcome.people_notified = started.map(|_| relay.people_notified.load(Ordering::Relaxed));
-    shell.outcome.bytes_in = relay.bytes_in.load(Ordering::Relaxed);
-    shell.outcome.bytes_out = relay.sent.load(Ordering::Relaxed);
+    control.outcome.asked = relay.asked.load(Ordering::Relaxed);
+    if let Some(started) = relay.started.get() {
+        control.outcome.opened = Some(started.at);
+        control.outcome.people_notified = Some(started.people_notified);
+        control.outcome.user = started.user.clone();
+    }
+    control.outcome.bytes_in = relay.bytes_in.load(Ordering::Relaxed);
+    control.outcome.bytes_out = relay.sent.load(Ordering::Relaxed);
     end
 }
 
-/// Waits for the Agent's call and the shell's start, then passes output to the browser.
+/// Waits for the Agent's call and its start, then passes output to the browser.
 async fn output(
     relay: &Relay,
     agent: oneshot::Receiver<AgentCall>,
     outbound: oneshot::Sender<Outbound>,
     to_browser: &mut (impl SinkExt<Message> + Unpin),
     limits: Limits,
-    started: &Mutex<Option<Instant>>,
 ) -> End {
     let Ok(Ok(call)) = timeout(limits.start, agent).await else {
         return "start_failed".into();
     };
     let mut inbound = call.inbound;
     let _ = outbound.send(call.outbound);
-    let mut first = timeout(limits.start, inbound.message()).await;
-    if let Ok(Ok(Some(RemoteShellFromAgent {
-        message: Some(FromAgent::Asking(_)),
-    }))) = first
-    {
+    let mut first = timeout(limits.start, inbound.next()).await;
+    if let Ok(Some(Ok(FromAgent::Asking))) = first {
         relay.asked.store(true, Ordering::Relaxed);
         let text = json!({"type": "asking"}).to_string();
         if to_browser.send(Message::Text(text.into())).await.is_err() {
             return "connection_lost".into();
         }
-        first = timeout(limits.answer, inbound.message()).await;
+        first = timeout(limits.answer, inbound.next()).await;
     }
-    match first {
-        Ok(Ok(Some(RemoteShellFromAgent { message: Some(m) }))) => match m {
-            FromAgent::Started(s) => relay
-                .people_notified
-                .store(s.people_notified, Ordering::Relaxed),
-            FromAgent::Ended(ended) => return agent_end(ended),
-            _ => return "start_failed".into(),
-        },
+    let (people_notified, user) = match first {
+        Ok(Some(Ok(FromAgent::Started {
+            people_notified,
+            user,
+        }))) => (people_notified, user),
+        Ok(Some(Ok(FromAgent::Ended(end)))) => return end,
         _ => return "start_failed".into(),
+    };
+    let mut text = json!({"type": "started"});
+    if let Some(user) = &user {
+        text["user"] = json!(user);
     }
-    *started.lock().unwrap() = Some(Instant::now());
-    let text = json!({"type": "started"}).to_string();
+    let _ = relay.started.set(Started {
+        at: Instant::now(),
+        people_notified,
+        user,
+    });
+    let text = text.to_string();
     if to_browser.send(Message::Text(text.into())).await.is_err() {
         return "connection_lost".into();
     }
@@ -558,17 +791,20 @@ async fn output(
     ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         let sent = relay.sent.load(Ordering::Relaxed);
-        let open = sent.saturating_sub(relay.acknowledged.load(Ordering::Relaxed)) < WINDOW;
+        // A takeover's pictures are held back by the socket alone, one message at a time.
+        let open = relay.kind == Kind::Takeover
+            || sent.saturating_sub(relay.acknowledged.load(Ordering::Relaxed)) < WINDOW;
         let next = tokio::select! {
-            msg = inbound.message(), if open => match msg.map(|m| m.and_then(|m| m.message)) {
-                Ok(Some(FromAgent::Output(bytes))) => {
+            msg = inbound.next(), if open => match msg {
+                Some(Ok(FromAgent::Output(bytes))) => {
                     relay.sent.fetch_add(bytes.len() as u64, Ordering::Relaxed);
                     *relay.active.lock().unwrap() = Instant::now();
                     Message::Binary(bytes.into())
                 }
-                Ok(Some(FromAgent::Ended(ended))) => return agent_end(ended),
-                Ok(Some(_)) => continue,
-                Ok(None) | Err(_) => return "endpoint_lost".into(),
+                Some(Ok(FromAgent::State(state))) => Message::Text(state_message(&state).into()),
+                Some(Ok(FromAgent::Ended(end))) => return end,
+                Some(Ok(_)) => continue,
+                None | Some(Err(_)) => return "endpoint_lost".into(),
             },
             _ = relay.acknowledgement.notified() => continue,
             _ = ping.tick() => Message::Ping(Default::default()),
@@ -576,21 +812,6 @@ async fn output(
         if to_browser.send(next).await.is_err() {
             return "connection_lost".into();
         }
-    }
-}
-
-fn agent_end(ended: Ended) -> End {
-    match ended.reason() {
-        AgentReason::Exited => End {
-            reason: "exited",
-            exit_code: ended.exit_code,
-        },
-        AgentReason::NoticeFailed => "notice_failed".into(),
-        AgentReason::StartFailed => "start_failed".into(),
-        AgentReason::Refused => "refused".into(),
-        AgentReason::NoAnswer => "no_answer".into(),
-        AgentReason::CannotAsk => "cannot_ask".into(),
-        AgentReason::Unspecified => "endpoint_lost".into(),
     }
 }
 
@@ -608,6 +829,10 @@ async fn browser(
             Ok(Some(Ok(msg))) => msg,
         };
         match msg {
+            // Nobody has seen the banner yet.
+            Message::Binary(_) if relay.kind == Kind::Takeover && relay.started.get().is_none() => {
+                return "bad_message".into()
+            }
             Message::Binary(bytes) => {
                 *relay.active.lock().unwrap() = Instant::now();
                 relay
@@ -619,9 +844,9 @@ async fn browser(
                     }
                 }
             }
-            Message::Text(text) => match browser_message(&text) {
-                Some(Browser::Resize(size)) => {
-                    if !relay.queue(ToAgent::Resize(size)) {
+            Message::Text(text) => match browser_message(relay.kind, &text) {
+                Some(Browser::Pass(message)) => {
+                    if !relay.queue(message) {
                         return "input_overflow".into();
                     }
                 }
@@ -659,10 +884,7 @@ async fn feed(
     if let Ok(outbound) = outbound.await {
         while let Some(message) = input.recv().await {
             let size = cost(&message);
-            let message = RemoteShellToAgent {
-                message: Some(message),
-            };
-            if outbound.send(Ok(message)).await.is_err() {
+            if outbound.send(message).await.is_err() {
                 break;
             }
             relay.queued.fetch_sub(size, Ordering::Relaxed);
@@ -672,13 +894,13 @@ async fn feed(
     std::future::pending().await
 }
 
-/// Ends the shell once the Operator loses access, the Endpoint stays Offline or nothing happens.
-async fn watch(relay: &Relay, shell: &Shell, sessions: &Sessions, limits: Limits) -> End {
+/// Ends it once the Operator loses access, the Endpoint stays Offline or nothing happens.
+async fn watch(relay: &Relay, control: &Control, sessions: &Sessions, limits: Limits) -> End {
     let (mut failures, mut offline) = (0, 0);
     loop {
         sleep(limits.recheck).await;
-        // In a row: an Agent that reconnects its Session keeps its shells.
-        offline = if sessions.is_online(shell.start.endpoint_id) {
+        // In a row: an Agent that reconnects its Session keeps them.
+        offline = if sessions.is_online(control.start.endpoint_id) {
             0
         } else {
             offline + 1
@@ -686,7 +908,7 @@ async fn watch(relay: &Relay, shell: &Shell, sessions: &Sessions, limits: Limits
         if offline == 3 {
             return "endpoint_lost".into();
         }
-        match timeout(limits.recheck, shell.has_access()).await {
+        match timeout(limits.recheck, control.has_access()).await {
             Ok(Ok(true)) => failures = 0,
             Ok(Ok(false)) => return "access_lost".into(),
             Ok(Err(_)) | Err(_) => failures += 1,
@@ -694,7 +916,8 @@ async fn watch(relay: &Relay, shell: &Shell, sessions: &Sessions, limits: Limits
         if failures == 3 {
             return "access_lost".into();
         }
-        if relay.active.lock().unwrap().elapsed() >= limits.idle {
+        // The Agent watches a takeover: its page keeps asking for pictures.
+        if relay.kind == Kind::Shell && relay.active.lock().unwrap().elapsed() >= limits.idle {
             return "idle".into();
         }
     }

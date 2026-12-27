@@ -30,6 +30,7 @@ use crate::operators::{
     SetAdminError, SetEmailError,
 };
 use crate::pairing;
+use crate::remote_control::Kind;
 use crate::sessions::{LiveError, Sessions};
 use crate::software_installs::{self, HoldAfter, NewSoftwareInstall};
 use crate::update_installs::{self, NewUpdateInstall, RequestError};
@@ -204,6 +205,7 @@ impl OperatorService for OperatorApi {
             watched_services: Vec::new(),
             required_winget_applications: Vec::new(),
             prompt_remote_shell: false,
+            prompt_console_takeover: true,
         }))
     }
 
@@ -316,20 +318,27 @@ impl OperatorService for OperatorApi {
         let req = req.into_inner();
         let id = parse_id(&req.environment_id, "environment_id")?;
         let mut tx = self.pool.begin().await.map_err(internal)?;
-        let (name, old): (String, bool) = sqlx::query_as(
-            "SELECT name, prompt_remote_shell FROM environments WHERE id = $1 FOR UPDATE",
+        let (name, old_shell, old_takeover): (String, bool, bool) = sqlx::query_as(
+            "SELECT name, prompt_remote_shell, prompt_console_takeover
+             FROM environments WHERE id = $1 FOR UPDATE",
         )
         .bind(id)
         .fetch_optional(&mut *tx)
         .await
         .map_err(internal)?
         .ok_or_else(|| Status::not_found("no such Environment"))?;
-        sqlx::query("UPDATE environments SET prompt_remote_shell = $2 WHERE id = $1")
-            .bind(id)
-            .bind(req.remote_shell)
-            .execute(&mut *tx)
-            .await
-            .map_err(internal)?;
+        let shell = req.remote_shell.unwrap_or(old_shell);
+        let takeover = req.console_takeover.unwrap_or(old_takeover);
+        sqlx::query(
+            "UPDATE environments SET prompt_remote_shell = $2, prompt_console_takeover = $3
+             WHERE id = $1",
+        )
+        .bind(id)
+        .bind(shell)
+        .bind(takeover)
+        .execute(&mut *tx)
+        .await
+        .map_err(internal)?;
         audit::record(
             &mut *tx,
             audit::Entry {
@@ -339,8 +348,10 @@ impl OperatorService for OperatorApi {
                 target_id: Some(id),
                 target_name: &name,
                 detail: json!({
-                    "old_remote_shell": old,
-                    "new_remote_shell": req.remote_shell,
+                    "old_remote_shell": old_shell,
+                    "new_remote_shell": shell,
+                    "old_console_takeover": old_takeover,
+                    "new_console_takeover": takeover,
                 }),
             },
         )
@@ -910,7 +921,7 @@ impl OperatorService for OperatorApi {
         let mut endpoint = [self.endpoint(row)];
         self.fill_compliance(&mut endpoint).await?;
         let [mut endpoint] = endpoint;
-        self.fill_remote_shell(&mut endpoint).await?;
+        self.fill_remote_control(&mut endpoint).await?;
         endpoint.latest_agent_update = self
             .agent_updates(Some(id), &operator, 1)
             .await?
@@ -988,69 +999,18 @@ impl OperatorService for OperatorApi {
         &self,
         req: Request<StartRemoteShellRequest>,
     ) -> Result<Response<StartRemoteShellResponse>, Status> {
-        let operator = authenticate(&self.pool, &req).await?;
-        if !auth::is_grpc_web(&req) {
-            return Err(Status::failed_precondition(
-                "a Remote Shell can only be opened from the web UI",
-            ));
-        }
-        let ip = req.remote_addr().map(|a| a.ip());
-        let endpoint_id = parse_id(&req.into_inner().endpoint_id, "endpoint_id")?;
-        self.require_endpoint(&operator, endpoint_id).await?;
-        let too_old = |what: &str| Err(Status::failed_precondition(what));
-        let (environment_id, hostname, prompt): (Uuid, String, bool) = sqlx::query_as(
-            "SELECT e.environment_id, e.hostname, e.always_prompt OR v.prompt_remote_shell
-             FROM endpoints e JOIN environments v ON v.id = e.environment_id WHERE e.id = $1",
-        )
-        .bind(endpoint_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(internal)?
-        .ok_or_else(no_endpoint)?;
-        match self.sessions.remote_shell_state(endpoint_id, prompt) {
-            RemoteShellState::Available => {}
-            RemoteShellState::AgentTooOld => {
-                return too_old("update the Agent to use Remote Shell")
-            }
-            RemoteShellState::OsTooOld => {
-                return too_old("Remote Shell needs Windows 10 1809 or Server 2019")
-            }
-            RemoteShellState::AgentCannotPrompt => {
-                return too_old("the person must be asked first: update the Agent, which cannot")
-            }
-            _ => return Err(self.live_error(endpoint_id, LiveError::Offline).await),
-        }
-        let shells = &self.sessions.remote_shells;
-        let start = crate::remote_shells::Start {
-            operator: operator.username,
-            token_hash: operator.token_hash,
-            endpoint_id,
-            environment_id,
-            hostname,
-            prompt,
-        };
-        let mut shell = shells.reserve(&self.pool, start.clone()).ok_or_else(|| {
-            Status::resource_exhausted("this Endpoint already has 5 Remote Shells")
-        })?;
-        let id = shell.id();
-        audit::record(
-            &self.pool,
-            audit::Entry {
-                actor: &start.operator,
-                action: audit::START_REMOTE_SHELL,
-                environment_id: Some(environment_id),
-                target_id: Some(endpoint_id),
-                target_name: &start.hostname,
-                detail: json!({ "shell_id": id.to_string(), "client_ip": ip, "prompt": prompt }),
-            },
-        )
-        .await
-        .map_err(internal)?;
-        shell.started = true;
-        Ok(Response::new(StartRemoteShellResponse {
-            id: id.to_string(),
-            ticket: shells.issue(shell),
-        }))
+        let id = req.get_ref().endpoint_id.clone();
+        let (id, ticket) = self.start_remote_control(Kind::Shell, &req, &id).await?;
+        Ok(Response::new(StartRemoteShellResponse { id, ticket }))
+    }
+
+    async fn start_console_takeover(
+        &self,
+        req: Request<StartConsoleTakeoverRequest>,
+    ) -> Result<Response<StartConsoleTakeoverResponse>, Status> {
+        let id = req.get_ref().endpoint_id.clone();
+        let (id, ticket) = self.start_remote_control(Kind::Takeover, &req, &id).await?;
+        Ok(Response::new(StartConsoleTakeoverResponse { id, ticket }))
     }
 
     async fn set_endpoint_alert_settings(
@@ -3656,7 +3616,7 @@ const ENVIRONMENT_SELECT: &str =
         e.watched_services,
         coalesce((SELECT r.ids FROM environment_required_applications r
                   WHERE r.environment_id = e.id AND r.package_manager = 'winget'), '{}'),
-        e.prompt_remote_shell
+        e.prompt_remote_shell, e.prompt_console_takeover
      FROM environments e";
 type EnvironmentRow = (
     Uuid,
@@ -3670,6 +3630,7 @@ type EnvironmentRow = (
     Vec<i32>,
     Vec<String>,
     Vec<String>,
+    bool,
     bool,
 );
 
@@ -3687,6 +3648,7 @@ fn environment(
         watched_services,
         required_winget_applications,
         prompt_remote_shell,
+        prompt_console_takeover,
     ): EnvironmentRow,
 ) -> Environment {
     let percent = |i: usize| percents.get(i).copied().unwrap_or(0) as u32;
@@ -3702,6 +3664,7 @@ fn environment(
         watched_services,
         required_winget_applications,
         prompt_remote_shell,
+        prompt_console_takeover,
         alert_recipients: usernames
             .into_iter()
             .zip(dashboards)
@@ -4519,7 +4482,7 @@ impl OperatorApi {
         let mut endpoint = [self.endpoint(row)];
         self.fill_compliance(&mut endpoint).await?;
         let [mut endpoint] = endpoint;
-        self.fill_remote_shell(&mut endpoint).await?;
+        self.fill_remote_control(&mut endpoint).await?;
         Ok(Response::new(endpoint))
     }
 
@@ -4831,6 +4794,8 @@ impl OperatorApi {
             remote_shell: RemoteShellState::Unspecified.into(),
             always_prompt: false,
             remote_shell_prompts: false,
+            console_takeover: ConsoleTakeoverState::Unspecified.into(),
+            console_takeover_prompts: false,
             tags: Vec::new(),
             services: Vec::new(),
             watched_services_add: Vec::new(),
@@ -4841,23 +4806,129 @@ impl OperatorApi {
         }
     }
 
-    /// Fills whether the Endpoint always prompts, and whether a Remote Shell can start and asks.
-    async fn fill_remote_shell(&self, endpoint: &mut Endpoint) -> Result<(), Status> {
-        let id = parse_id(&endpoint.id, "id")?;
-        (endpoint.always_prompt, endpoint.remote_shell_prompts) = sqlx::query_as(
-            "SELECT e.always_prompt, e.always_prompt OR v.prompt_remote_shell
+    /// Whether the Endpoint always prompts, and whether a Remote Shell and a Console Takeover
+    /// would ask first.
+    async fn prompts(&self, endpoint_id: Uuid) -> Result<(bool, bool, bool), Status> {
+        sqlx::query_as(
+            "SELECT e.always_prompt, e.always_prompt OR v.prompt_remote_shell,
+                    e.always_prompt OR v.prompt_console_takeover
              FROM endpoints e JOIN environments v ON v.id = e.environment_id WHERE e.id = $1",
         )
-        .bind(id)
+        .bind(endpoint_id)
         .fetch_optional(&self.pool)
         .await
         .map_err(internal)?
-        .ok_or_else(no_endpoint)?;
-        endpoint.remote_shell = self
-            .sessions
-            .remote_shell_state(id, endpoint.remote_shell_prompts)
-            .into();
+        .ok_or_else(no_endpoint)
+    }
+
+    /// Fills which kinds of remote control can start, and whether they ask.
+    async fn fill_remote_control(&self, endpoint: &mut Endpoint) -> Result<(), Status> {
+        let id = parse_id(&endpoint.id, "id")?;
+        let (always, shell, takeover) = self.prompts(id).await?;
+        endpoint.always_prompt = always;
+        endpoint.remote_shell_prompts = shell;
+        endpoint.console_takeover_prompts = takeover;
+        endpoint.remote_shell = self.sessions.remote_shell_state(id, shell).into();
+        endpoint.console_takeover = self.sessions.console_takeover_state(id).into();
         Ok(())
+    }
+
+    /// Checks that the caller may start this now, writes the audit entry and returns its id and
+    /// ticket.
+    async fn start_remote_control<T>(
+        &self,
+        kind: Kind,
+        req: &Request<T>,
+        endpoint_id: &str,
+    ) -> Result<(String, String), Status> {
+        let operator = authenticate(&self.pool, req).await?;
+        if !auth::is_grpc_web(req) {
+            return Err(Status::failed_precondition(match kind {
+                Kind::Shell => "a Remote Shell can only be opened from the web UI",
+                Kind::Takeover => "a Console Takeover can only be opened from the web UI",
+            }));
+        }
+        let ip = req.remote_addr().map(|a| a.ip());
+        let endpoint_id = parse_id(endpoint_id, "endpoint_id")?;
+        self.require_endpoint(&operator, endpoint_id).await?;
+        let (environment_id, hostname): (Uuid, String) =
+            sqlx::query_as("SELECT environment_id, hostname FROM endpoints WHERE id = $1")
+                .bind(endpoint_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(internal)?
+                .ok_or_else(no_endpoint)?;
+        let (_, shell_prompts, takeover_prompts) = self.prompts(endpoint_id).await?;
+        let (prompt, refusal) = match kind {
+            Kind::Shell => (
+                shell_prompts,
+                match self.sessions.remote_shell_state(endpoint_id, shell_prompts) {
+                    RemoteShellState::Available => None,
+                    RemoteShellState::AgentTooOld => Some("update the Agent to use Remote Shell"),
+                    RemoteShellState::OsTooOld => {
+                        Some("Remote Shell needs Windows 10 1809 or Server 2019")
+                    }
+                    RemoteShellState::AgentCannotPrompt => {
+                        Some("the person must be asked first: update the Agent, which cannot")
+                    }
+                    RemoteShellState::Offline | RemoteShellState::Unspecified => {
+                        return Err(self.live_error(endpoint_id, LiveError::Offline).await)
+                    }
+                },
+            ),
+            Kind::Takeover => (
+                takeover_prompts,
+                match self.sessions.console_takeover_state(endpoint_id) {
+                    ConsoleTakeoverState::Available => None,
+                    ConsoleTakeoverState::AgentTooOld => {
+                        Some("update the Agent to use Console Takeover")
+                    }
+                    ConsoleTakeoverState::OsUnsupported => {
+                        Some("Console Takeover works on Windows only")
+                    }
+                    ConsoleTakeoverState::Offline | ConsoleTakeoverState::Unspecified => {
+                        return Err(self.live_error(endpoint_id, LiveError::Offline).await)
+                    }
+                },
+            ),
+        };
+        if let Some(refusal) = refusal {
+            return Err(Status::failed_precondition(refusal));
+        }
+        let start = crate::remote_control::Start {
+            kind,
+            operator: operator.username,
+            token_hash: operator.token_hash,
+            endpoint_id,
+            environment_id,
+            hostname,
+            prompt,
+        };
+        let controls = &self.sessions.remote_control;
+        let mut control = controls.reserve(&self.pool, start.clone()).ok_or_else(|| {
+            Status::resource_exhausted(match kind {
+                Kind::Shell => "this Endpoint already has 5 Remote Shells",
+                Kind::Takeover => "this Endpoint already has a Console Takeover",
+            })
+        })?;
+        let id = control.id().to_string();
+        let mut detail = json!({ "client_ip": ip, "prompt": prompt });
+        detail[kind.id_key()] = json!(id);
+        audit::record(
+            &self.pool,
+            audit::Entry {
+                actor: &start.operator,
+                action: kind.start_action(),
+                environment_id: Some(environment_id),
+                target_id: Some(endpoint_id),
+                target_name: &start.hostname,
+                detail,
+            },
+        )
+        .await
+        .map_err(internal)?;
+        control.started = true;
+        Ok((id, controls.issue(control)))
     }
 
     /// Fills the Endpoint's watched-service overrides and effective list.
@@ -5132,14 +5203,14 @@ pub fn tls_config(cert_pem: &str, key_pem: &str) -> anyhow::Result<rustls::Serve
 /// the web UI: tonic-web refuses every HTTP/1.1 request that is not grpc-web.
 fn web_routes(api: OperatorApi) -> axum::Router {
     use valencermm_proto::operator::v1::operator_service_server::OperatorServiceServer;
-    let shells = crate::remote_shells::routes(api.pool.clone(), api.sessions.clone());
+    let remote_control = crate::remote_control::routes(api.pool.clone(), api.sessions.clone());
     tonic::service::Routes::new(OperatorServiceServer::new(api))
         .into_axum_router()
         .layer(tonic_web::GrpcWebLayer::new())
         .layer(tower::util::MapRequestLayer::new(|req| {
             auth::mark_grpc_web(req)
         }))
-        .merge(shells)
+        .merge(remote_control)
         .fallback(crate::web_ui::serve)
 }
 

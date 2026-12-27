@@ -1,4 +1,5 @@
-//! A Remote Shell from the browser's WebSocket through the real Server to the real Agent.
+//! A Remote Shell or Console Takeover from the browser's WebSocket through the real Server to the
+//! real Agent.
 #![cfg(unix)]
 
 use std::net::SocketAddr;
@@ -22,6 +23,7 @@ use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest, Message};
 use tokio_tungstenite::WebSocketStream;
 use uuid::Uuid;
 use valencermm_agent::notices::{Answer, Notices, Person};
+use valencermm_agent::remote_desktop::{self, Desktop, FromHelper, Helper, ToHelper};
 use valencermm_agent::{pairing, remote_shell, session, state::Paired};
 use valencermm_proto::agent::v1::agent_service_client::AgentServiceClient;
 use valencermm_proto::agent::v1::agent_service_server::AgentServiceServer;
@@ -29,13 +31,15 @@ use valencermm_proto::agent::v1::remote_shell_from_agent::{
     Asking, Attach, Message as FromAgent, Started,
 };
 use valencermm_proto::agent::v1::{
-    agent_message, remote_shell_from_agent, server_message, AgentMessage, Hello,
-    RemoteShellFromAgent, RemoteShellRequest,
+    agent_message, remote_desktop_from_agent as desktop, remote_desktop_to_agent,
+    remote_shell_from_agent, server_message, AgentMessage, Hello, RemoteDesktopFromAgent,
+    RemoteDesktopRequest, RemoteDesktopToAgent, RemoteShellFromAgent, RemoteShellRequest,
 };
 use valencermm_proto::operator::v1::{
-    Endpoint, Environment, GetEndpointRequest, LoginRequest, LoginResponse, LogoutRequest,
-    RemoteShellState, RevokeEndpointRequest, SetEndpointAlwaysPromptRequest,
-    SetEnvironmentPromptsRequest, StartRemoteShellRequest, StartRemoteShellResponse,
+    ConsoleTakeoverState, Endpoint, Environment, GetEndpointRequest, LoginRequest, LoginResponse,
+    LogoutRequest, RemoteShellState, RevokeEndpointRequest, SetEndpointAlwaysPromptRequest,
+    SetEnvironmentPromptsRequest, StartConsoleTakeoverRequest, StartConsoleTakeoverResponse,
+    StartRemoteShellRequest, StartRemoteShellResponse,
 };
 use valencermm_server::agent_updates::Releases;
 use valencermm_server::ca::Ca;
@@ -66,6 +70,41 @@ impl Notices for Fake {
     }
 }
 
+/// The helper's ends of its pipes, once it was started.
+type HelperEnds = (std::io::PipeReader, std::io::PipeWriter);
+
+#[derive(Clone, Default)]
+struct FakeDesktop(Arc<Mutex<Option<HelperEnds>>>);
+
+/// The helper's next message, without holding up the runtime that has to send it.
+async fn helper_reads(input: &std::io::PipeReader) -> ToHelper {
+    let mut input = input.try_clone().unwrap();
+    let read = tokio::task::spawn_blocking(move || ToHelper::read(&mut input));
+    let read = timeout(Duration::from_secs(20), read).await;
+    read.expect("in time").unwrap().unwrap()
+}
+
+struct NoProcess;
+
+impl remote_desktop::Process for NoProcess {
+    fn end(self) -> Option<u32> {
+        Some(remote_desktop::exit::STOPPED)
+    }
+}
+
+impl Desktop for FakeDesktop {
+    type Process = NoProcess;
+    async fn at_screen(&self, people: Vec<Person>) -> anyhow::Result<Option<Person>> {
+        Ok(people.into_iter().next())
+    }
+    async fn start(&self, _: &Person) -> anyhow::Result<Helper<NoProcess>> {
+        let (from, helper_out) = std::io::pipe()?;
+        let (helper_in, to) = std::io::pipe()?;
+        *self.0.lock().unwrap() = Some((helper_in, helper_out));
+        Ok(Helper::new(from, to, NoProcess))
+    }
+}
+
 struct Rig {
     pool: PgPool,
     sessions: Arc<Sessions>,
@@ -77,12 +116,14 @@ struct Rig {
     _dir: tempfile::TempDir,
 }
 
-/// An Endpoint whose Agent only runs Remote Shells.
+/// An Endpoint whose Agent only does remote control.
 struct Agent {
     id: Uuid,
     dir: Arc<tempfile::TempDir>,
     /// Shell requests that nothing answers, when `answer` is off.
     requests: mpsc::Receiver<RemoteShellRequest>,
+    takeovers: mpsc::Receiver<RemoteDesktopRequest>,
+    desktop: FakeDesktop,
     session: JoinHandle<()>,
     notices: Fake,
 }
@@ -184,6 +225,7 @@ impl Rig {
         let hello = agent_message::Message::Hello(Hello {
             protocol_version,
             remote_shell: supported,
+            console_takeover: supported,
             ..Default::default()
         });
         tx.send(AgentMessage {
@@ -199,7 +241,9 @@ impl Rig {
         inbound.message().await.unwrap().unwrap(); // HelloAck
         let notices = Fake::default();
         let (requests_tx, requests) = mpsc::channel(8);
-        let (home, fake) = (dir.clone(), notices.clone());
+        let (takeovers_tx, takeovers) = mpsc::channel(8);
+        let desktop = FakeDesktop::default();
+        let (home, fake, screen) = (dir.clone(), notices.clone(), desktop.clone());
         let session = tokio::spawn(async move {
             let _session = tx;
             while let Ok(Some(msg)) = inbound.message().await {
@@ -210,6 +254,14 @@ impl Rig {
                     } else {
                         requests_tx.send(req).await.unwrap();
                     }
+                } else if let Some(server_message::Message::RemoteDesktop(req)) = msg.message {
+                    if answer {
+                        let dir = home.path().to_owned();
+                        let run = remote_desktop::run(dir, req, fake.clone(), screen.clone());
+                        tokio::spawn(run);
+                    } else {
+                        takeovers_tx.send(req).await.unwrap();
+                    }
                 }
             }
         });
@@ -217,6 +269,8 @@ impl Rig {
             id,
             dir,
             requests,
+            takeovers,
+            desktop,
             session,
             notices,
         }
@@ -313,7 +367,17 @@ impl Rig {
 
     /// Opens the WebSocket; `Err` is the HTTP status of a refusal.
     async fn open(&self, ticket: &str, cookie: &str, origin: Option<&str>) -> Result<Socket, u16> {
-        let mut req = format!("wss://localhost:8443/remote-shell/ws/{ticket}")
+        self.open_at("remote-shell", ticket, cookie, origin).await
+    }
+
+    async fn open_at(
+        &self,
+        kind: &str,
+        ticket: &str,
+        cookie: &str,
+        origin: Option<&str>,
+    ) -> Result<Socket, u16> {
+        let mut req = format!("wss://localhost:8443/{kind}/ws/{ticket}")
             .into_client_request()
             .unwrap();
         if !cookie.is_empty() {
@@ -350,13 +414,40 @@ impl Rig {
         browser
     }
 
+    async fn takeover_ticket(&self, cookie: &str, endpoint_id: Uuid) -> Result<String, i32> {
+        let msg = StartConsoleTakeoverRequest {
+            endpoint_id: endpoint_id.to_string(),
+        };
+        self.call::<StartConsoleTakeoverResponse>("StartConsoleTakeover", cookie, msg)
+            .await
+            .map(|(_, r)| r.ticket)
+    }
+
+    async fn takeover(&self, cookie: &str, endpoint_id: Uuid) -> Browser {
+        let ticket = self.takeover_ticket(cookie, endpoint_id).await.unwrap();
+        let socket = self
+            .open_at("remote-desktop", &ticket, cookie, ORIGIN)
+            .await
+            .unwrap();
+        Browser {
+            socket,
+            seen: String::new(),
+            bytes: 0,
+        }
+    }
+
     /// (action, detail) of the audit entries about Remote Shells, once there are `count`.
     async fn audit(&self, count: usize) -> Vec<(String, Value)> {
+        self.audit_of("%remote_shell", count).await
+    }
+
+    async fn audit_of(&self, actions: &str, count: usize) -> Vec<(String, Value)> {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let rows: Vec<(String, Value)> = sqlx::query_as(
-                "SELECT action, detail FROM audit_log WHERE action LIKE '%remote_shell' ORDER BY id",
+                "SELECT action, detail FROM audit_log WHERE action LIKE $1 ORDER BY id",
             )
+            .bind(actions)
             .fetch_all(&self.pool)
             .await
             .unwrap();
@@ -368,12 +459,55 @@ impl Rig {
         }
     }
 
-    fn limits(&self, change: impl Fn(&mut valencermm_server::remote_shells::Limits)) {
-        change(&mut self.sessions.remote_shells.limits.lock().unwrap());
+    fn limits(&self, change: impl Fn(&mut valencermm_server::remote_control::Limits)) {
+        change(&mut self.sessions.remote_control.limits.lock().unwrap());
     }
 }
 
 const ORIGIN: Option<&str> = Some("https://localhost:8443");
+
+/// The Agent's end of a takeover's call, played by hand.
+struct Call {
+    tx: mpsc::Sender<RemoteDesktopFromAgent>,
+    from_server: tonic::Streaming<RemoteDesktopToAgent>,
+}
+
+impl Agent {
+    async fn attach(&self, id: String) -> Result<Call, tonic::Code> {
+        let paired = Paired::load(self.dir.path()).unwrap();
+        let mut client = AgentServiceClient::new(session::connect(&paired).await.unwrap());
+        let (tx, rx) = mpsc::channel(1);
+        let attach = desktop::Message::Attach(desktop::Attach { id });
+        tx.send(from_agent(attach)).await.unwrap();
+        let from_server = client.remote_desktop(ReceiverStream::new(rx)).await;
+        let from_server = from_server.map_err(|e| e.code())?.into_inner();
+        Ok(Call { tx, from_server })
+    }
+
+    /// Answers the takeover that a browser has just opened.
+    async fn started(&mut self) -> Call {
+        let id = self.takeovers.recv().await.unwrap().id;
+        let call = self.attach(id).await.unwrap();
+        call.send(desktop::Message::Started(desktop::Started {
+            people_notified: 1,
+            user: "bob".into(),
+        }))
+        .await;
+        call
+    }
+}
+
+fn from_agent(message: desktop::Message) -> RemoteDesktopFromAgent {
+    RemoteDesktopFromAgent {
+        message: Some(message),
+    }
+}
+
+impl Call {
+    async fn send(&self, message: desktop::Message) {
+        self.tx.send(from_agent(message)).await.unwrap();
+    }
+}
 
 struct Browser {
     socket: Socket,
@@ -832,7 +966,8 @@ async fn a_shell_asks_first_when_a_setting_says_so(pool: PgPool) {
     let agent = rig.agent().await;
     let environment = |remote_shell| SetEnvironmentPromptsRequest {
         environment_id: rig.environment_id.to_string(),
-        remote_shell,
+        remote_shell: Some(remote_shell),
+        console_takeover: None,
     };
     let always = |always_prompt| SetEndpointAlwaysPromptRequest {
         endpoint_id: agent.id.to_string(),
@@ -909,7 +1044,12 @@ async fn a_shell_asks_first_when_a_setting_says_so(pool: PgPool) {
         .iter()
         .map(|(a, d)| (a.as_str(), d.clone()))
         .collect();
-    let environment = |old, new| json!({"old_remote_shell": old, "new_remote_shell": new});
+    let environment = |old, new| {
+        json!({
+            "old_remote_shell": old, "new_remote_shell": new,
+            "old_console_takeover": true, "new_console_takeover": true,
+        })
+    };
     assert_eq!(
         changes,
         [
@@ -958,5 +1098,336 @@ async fn an_agent_that_asks_gets_longer_to_start(pool: PgPool) {
         } else {
             browser.ended("start_failed").await;
         }
+    }
+}
+
+#[sqlx::test(migrations = "../valencermm-server/migrations")]
+async fn a_takeover_asks_relays_and_is_audited(pool: PgPool) {
+    let rig = start(pool).await;
+    let admin = rig.login("admin").await;
+    let agent = rig.agent().await;
+    let get = GetEndpointRequest {
+        id: agent.id.to_string(),
+    };
+    let (_, endpoint) = rig
+        .call::<Endpoint>("GetEndpoint", &admin, get)
+        .await
+        .unwrap();
+    assert_eq!(endpoint.console_takeover(), ConsoleTakeoverState::Available);
+    // Without anyone having set it.
+    assert!(endpoint.console_takeover_prompts && !endpoint.remote_shell_prompts);
+
+    *agent.notices.1.lock().unwrap() = Some(Answer::No);
+    let mut browser = rig.takeover(&admin, agent.id).await;
+    assert_eq!(browser.next().await, json!({"type": "asking"}));
+    browser.ended("refused").await;
+    assert!(agent.desktop.0.lock().unwrap().is_none());
+
+    *agent.notices.1.lock().unwrap() = Some(Answer::Yes);
+    let mut browser = rig.takeover(&admin, agent.id).await;
+    assert_eq!(browser.next().await, json!({"type": "asking"}));
+    let (input, mut output) = loop {
+        if let Some(ends) = agent.desktop.0.lock().unwrap().take() {
+            break ends;
+        }
+        sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(helper_reads(&input).await, ToHelper::Name("admin".into()));
+    FromHelper::Shown.write(&mut output).unwrap();
+    assert_eq!(
+        browser.next().await,
+        json!({"type": "started", "user": "bob"})
+    );
+    let state = desktop::State {
+        monitors: 2,
+        monitor: 0,
+        pause: desktop::state::Pause::SecureScreen.into(),
+        admin_window: false,
+    };
+    FromHelper::State(state).write(&mut output).unwrap();
+    assert_eq!(
+        browser.next().await,
+        json!({
+            "type": "state", "monitors": 2, "monitor": 0, "pause": "secure_screen",
+            "admin_window": false,
+        })
+    );
+    FromHelper::Output(b"RFB".to_vec())
+        .write(&mut output)
+        .unwrap();
+    let picture = browser.socket.next().await.unwrap().unwrap();
+    assert_eq!(picture, Message::Binary(b"RFB".to_vec().into()));
+
+    browser.type_line("key").await;
+    browser.send(json!({"type": "monitor", "index": 1})).await;
+    for by in ["character", "position"] {
+        browser.send(json!({"type": "keyboard", "by": by})).await;
+    }
+    for arrives in [
+        ToHelper::Input(b"key\r".to_vec()),
+        ToHelper::Monitor(1),
+        ToHelper::ByCharacter(true),
+        ToHelper::ByCharacter(false),
+    ] {
+        assert_eq!(helper_reads(&input).await, arrives);
+    }
+    // The person presses Stop.
+    drop((input, output));
+    browser.ended("stopped").await;
+
+    let entries = rig.audit_of("%console_takeover", 4).await;
+    let (action, detail) = &entries[2];
+    assert_eq!(action, "start_console_takeover");
+    assert_eq!(detail["client_ip"], "127.0.0.1");
+    assert_eq!(detail["prompt"], true);
+    let (action, end) = &entries[3];
+    assert_eq!(action, "end_console_takeover");
+    assert_eq!(end["takeover_id"], detail["takeover_id"]);
+    let kept = [
+        "reason",
+        "user",
+        "prompt_answer",
+        "people_notified",
+        "bytes_in",
+        "bytes_out",
+    ];
+    assert_eq!(
+        json!(kept.map(|k| end[k].clone())),
+        json!(["stopped", "bob", "yes", 1, 4, 3])
+    );
+    assert_eq!(entries[1].1["prompt_answer"], "no");
+}
+
+#[sqlx::test(migrations = "../valencermm-server/migrations")]
+async fn a_refused_takeover_leaves_no_trace(pool: PgPool) {
+    let rig = start(pool).await;
+    let admin = rig.login("admin").await;
+    let agent = rig.agent_that(11, true, false).await;
+    let old = rig.agent_that(10, true, false).await;
+    let other_os = rig.agent_that(11, false, false).await;
+    let offline = rig.agent().await;
+    offline.session.abort();
+    while rig.sessions.is_online(offline.id) {
+        sleep(Duration::from_millis(20)).await;
+    }
+    let (ann, member) = rig.member("ann").await;
+    rig.sql(
+        "DELETE FROM environment_members WHERE operator_id = $1",
+        ann,
+    )
+    .await;
+    for (cookie, id, code) in [
+        (&admin, old.id, 9),
+        (&admin, other_os.id, 9),
+        (&admin, offline.id, 14),
+        (&member, agent.id, 7),
+    ] {
+        let refused = rig.takeover_ticket(cookie, id).await;
+        assert_eq!(refused.err(), Some(code));
+    }
+    assert!(rig.audit_of("%console_takeover", 0).await.is_empty());
+
+    // One at a time, apart from the Remote Shells.
+    let ticket = rig.takeover_ticket(&admin, agent.id).await.unwrap();
+    let second = rig.takeover_ticket(&admin, agent.id).await;
+    assert_eq!(second.err(), Some(8));
+    let shell = rig.ticket(&admin, agent.id).await.unwrap();
+    // A ticket opens its own kind only, and is used up by the attempt.
+    let wrong = rig.open(&ticket, &admin, ORIGIN).await;
+    assert_eq!(wrong.err(), Some(404));
+    let at = "remote-desktop";
+    for (ticket, origin, status) in [
+        (&shell, ORIGIN, 404),
+        (&ticket, ORIGIN, 404),
+        (&ticket, Some("https://evil.example"), 403),
+    ] {
+        let refused = rig.open_at(at, ticket, &admin, origin).await;
+        assert_eq!(refused.err(), Some(status));
+    }
+    let ticket = rig.takeover_ticket(&admin, agent.id).await.unwrap();
+    assert_eq!(rig.open_at(at, &ticket, "", ORIGIN).await.err(), Some(401));
+}
+
+#[sqlx::test(migrations = "../valencermm-server/migrations")]
+async fn every_end_of_a_takeover_has_its_reason(pool: PgPool) {
+    let rig = start(pool).await;
+    let admin = rig.login("admin").await;
+    let mut agent = rig.agent_that(11, true, false).await;
+    let mut ends = vec![];
+    let state = |browser: Value| assert_eq!(browser["type"], "started");
+
+    use desktop::ended::Reason;
+    for (reason, word) in [
+        (Reason::Stopped, "stopped"),
+        (Reason::NoAnswer, "no_answer"),
+        (Reason::NobodyAtScreen, "nobody_at_screen"),
+        (Reason::NoticeFailed, "notice_failed"),
+        (Reason::StartFailed, "start_failed"),
+        (Reason::PersonLeft, "person_left"),
+        (Reason::Idle, "idle"),
+        (Reason::Unspecified, "endpoint_lost"),
+    ] {
+        let mut browser = rig.takeover(&admin, agent.id).await;
+        let id = agent.takeovers.recv().await.unwrap().id;
+        let call = agent.attach(id).await.unwrap();
+        let ended = desktop::Ended {
+            reason: reason.into(),
+        };
+        call.send(desktop::Message::Ended(ended)).await;
+        browser.ended(word).await;
+        ends.push(word);
+    }
+
+    // RFB before the person has the banner.
+    let mut browser = rig.takeover(&admin, agent.id).await;
+    browser.type_line("early").await;
+    browser.ended("bad_message").await;
+    ends.push("bad_message");
+    agent.takeovers.recv().await.unwrap();
+
+    // A shell's messages mean nothing here.
+    let mut browser = rig.takeover(&admin, agent.id).await;
+    let _call = agent.started().await;
+    state(browser.next().await);
+    browser.send(json!({"type": "ack", "bytes": 1})).await;
+    browser.ended("bad_message").await;
+    ends.push("bad_message");
+
+    // An Agent that takes no input.
+    let mut browser = rig.takeover(&admin, agent.id).await;
+    let _call = agent.started().await;
+    state(browser.next().await);
+    let flood = Message::Binary(vec![0; 60 * 1024].into());
+    // The call's own buffers take some first.
+    for _ in 0..40 {
+        if browser.socket.send(flood.clone()).await.is_err() {
+            break;
+        }
+    }
+    browser.ended("input_overflow").await;
+    ends.push("input_overflow");
+
+    let mut browser = rig.takeover(&admin, agent.id).await;
+    let mut call = agent.started().await;
+    state(browser.next().await);
+    browser.send(json!({"type": "end"})).await;
+    browser.ended("closed").await;
+    assert!(call.from_server.message().await.unwrap().is_none());
+    ends.push("closed");
+
+    // It stays open without traffic for longer than a shell may, but not without access.
+    rig.limits(|l| {
+        l.idle = Duration::from_millis(100);
+        l.recheck = Duration::from_millis(200);
+    });
+    let (ann, member) = rig.member("ann").await;
+    let mut browser = rig.takeover(&member, agent.id).await;
+    let _call = agent.started().await;
+    state(browser.next().await);
+    assert!(timeout(Duration::from_secs(1), browser.next())
+        .await
+        .is_err());
+    rig.sql(
+        "DELETE FROM environment_members WHERE operator_id = $1",
+        ann,
+    )
+    .await;
+    browser.ended("access_lost").await;
+    ends.push("access_lost");
+
+    rig.limits(|l| l.recheck = Duration::from_secs(60));
+    let mut browser = rig.takeover(&admin, agent.id).await;
+    let _call = agent.started().await;
+    state(browser.next().await);
+    let revoke = RevokeEndpointRequest {
+        id: agent.id.to_string(),
+    };
+    rig.call::<valencermm_proto::operator::v1::RevokeEndpointResponse>(
+        "RevokeEndpoint",
+        &admin,
+        revoke,
+    )
+    .await
+    .unwrap();
+    browser.ended("access_lost").await;
+    ends.push("access_lost");
+
+    let entries = rig.audit_of("end_console_takeover", ends.len()).await;
+    let reasons: Vec<_> = entries.iter().map(|(_, d)| d["reason"].clone()).collect();
+    assert_eq!(json!(reasons), json!(ends));
+}
+
+#[sqlx::test(migrations = "../valencermm-server/migrations")]
+async fn a_browser_that_stops_reading_holds_the_pictures_back(pool: PgPool) {
+    let rig = start(pool).await;
+    let admin = rig.login("admin").await;
+    let mut agent = rig.agent_that(11, true, false).await;
+    let mut browser = rig.takeover(&admin, agent.id).await;
+    let mut call = agent.started().await;
+    assert_eq!(browser.next().await["type"], "started");
+    let mut sent = 0;
+    loop {
+        let picture = desktop::Message::Output(vec![0; 64 * 1024]);
+        match timeout(Duration::from_secs(1), call.tx.send(from_agent(picture))).await {
+            Ok(result) => result.unwrap(),
+            Err(_) => break,
+        }
+        sent += 1;
+        assert!(sent < 512, "32 MiB are waiting somewhere");
+    }
+    // Input still gets through.
+    browser.type_line("x").await;
+    let input = timeout(Duration::from_secs(5), call.from_server.message()).await;
+    assert_eq!(
+        input.unwrap().unwrap().unwrap().message,
+        Some(remote_desktop_to_agent::Message::Input(b"x\r".to_vec()))
+    );
+    // Nothing was lost.
+    for _ in 0..sent {
+        loop {
+            if let Message::Binary(b) = browser.socket.next().await.unwrap().unwrap() {
+                assert_eq!(b.len(), 64 * 1024);
+                break;
+            }
+        }
+    }
+}
+
+#[sqlx::test(migrations = "../valencermm-server/migrations")]
+async fn only_what_is_named_changes_in_the_prompt_settings(pool: PgPool) {
+    let rig = start(pool).await;
+    let admin = rig.login("admin").await;
+    let mut agent = rig.agent_that(11, true, false).await;
+    for (shell, takeover, expected) in [
+        (Some(true), None, (true, true)),
+        (None, Some(false), (true, false)),
+        (Some(false), None, (false, false)),
+    ] {
+        let msg = SetEnvironmentPromptsRequest {
+            environment_id: rig.environment_id.to_string(),
+            remote_shell: shell,
+            console_takeover: takeover,
+        };
+        let (_, e) = rig
+            .call::<Environment>("SetEnvironmentPrompts", &admin, msg)
+            .await
+            .unwrap();
+        assert_eq!((e.prompt_remote_shell, e.prompt_console_takeover), expected);
+    }
+    // The Endpoint's own setting is enough.
+    for always in [false, true] {
+        let msg = SetEndpointAlwaysPromptRequest {
+            endpoint_id: agent.id.to_string(),
+            always_prompt: always,
+        };
+        let (_, e) = rig
+            .call::<Endpoint>("SetEndpointAlwaysPrompt", &admin, msg)
+            .await
+            .unwrap();
+        assert_eq!(e.console_takeover_prompts, always);
+        let mut browser = rig.takeover(&admin, agent.id).await;
+        assert_eq!(agent.takeovers.recv().await.unwrap().prompt, always);
+        browser.send(json!({"type": "end"})).await;
+        browser.ended("closed").await;
     }
 }

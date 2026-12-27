@@ -26,7 +26,7 @@ use crate::system_tool::system_tool;
 /// The most output in one message.
 const CHUNK: usize = 16 * 1024;
 /// How often to look for people who signed in since the start.
-const NEW_PEOPLE_EVERY: Duration = Duration::from_secs(10);
+pub(crate) const NEW_PEOPLE_EVERY: Duration = Duration::from_secs(10);
 /// How long a shell that must end gets before it is killed.
 const END_GRACE: Duration = Duration::from_secs(2);
 /// How long what the shell wrote last may take to send after it exited.
@@ -74,14 +74,7 @@ async fn attach_and_serve(
     notices: impl Notices,
 ) -> anyhow::Result<()> {
     let paired = Paired::load(&state_dir)?;
-    // Not the Session's connection: a stalled shell there could hold up its heartbeats.
-    // Keep-alives, so that a shell also ends when the Server is gone without a word.
-    let channel = session::endpoint(&paired)?
-        .connect_timeout(Duration::from_secs(15))
-        .http2_keep_alive_interval(Duration::from_secs(30))
-        .keep_alive_timeout(Duration::from_secs(20))
-        .connect()
-        .await?;
+    let channel = session::connect_apart(&paired).await?;
     let (tx, rx) = mpsc::channel(4);
     let attach = Attach { id: req.id.clone() };
     tx.send(message(FromAgent::Attach(attach))).await?;
@@ -137,7 +130,8 @@ pub async fn serve(
         let _ = timeout(END_GRACE, tx.send(message(FromAgent::Ended(ended)))).await;
     }
     drop(tx);
-    if let Err(e) = notify_end(notices, &told, &user).await {
+    let text = format!("The remote shell opened by {user} ended at {}.", now());
+    if let Err(e) = notify_end(notices, &told, &text).await {
         eprintln!("cannot tell that a Remote Shell ended: {e:#}");
     }
 }
@@ -267,7 +261,7 @@ async fn relay(
 }
 
 /// Tells those of the people signed in who are not in `told`, which becomes everyone signed in.
-async fn notify_new(
+pub(crate) async fn notify_new(
     notices: &impl Notices,
     told: &mut Vec<Person>,
     text: &str,
@@ -285,26 +279,30 @@ async fn notify_new(
     Ok(())
 }
 
-async fn notify_end(notices: &impl Notices, told: &[Person], user: &str) -> anyhow::Result<()> {
+/// Tells those in `told` who are still signed in.
+pub(crate) async fn notify_end(
+    notices: &impl Notices,
+    told: &[Person],
+    text: &str,
+) -> anyhow::Result<()> {
     if told.is_empty() {
         return Ok(());
     }
     let mut people = notices.signed_in().await?;
     people.retain(|p| told.contains(p));
     if !people.is_empty() {
-        let text = format!("The remote shell opened by {user} ended at {}.", now());
-        notices.notify(&people, &text).await?;
+        notices.notify(&people, text).await?;
     }
     Ok(())
 }
 
-fn now() -> impl std::fmt::Display {
+pub(crate) fn now() -> impl std::fmt::Display {
     chrono::Local::now().format("%Y-%m-%d %H:%M")
 }
 
 /// The Operator's name as a notice shows it. Someone chose it freely, so nothing that could
 /// rearrange or hide the rest of the text stays.
-fn shown_name(username: &str) -> String {
+pub(crate) fn shown_name(username: &str) -> String {
     let hidden = |c: &char| {
         c.is_control()
             || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')

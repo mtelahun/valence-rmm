@@ -91,6 +91,9 @@ service OperatorService {
   // a WebSocket to /remote-shell/ws/<ticket>. UNAVAILABLE when Offline, FAILED_PRECONDITION when
   // the Endpoint can't run one, RESOURCE_EXHAUSTED when it has too many already.
   rpc StartRemoteShell(StartRemoteShellRequest) returns (StartRemoteShellResponse);
+  // Prepares a Console Takeover of an Online Windows Endpoint, as StartRemoteShell does a shell;
+  // the WebSocket is /remote-desktop/ws/<ticket>. One at a time on each Endpoint.
+  rpc StartConsoleTakeover(StartConsoleTakeoverRequest) returns (StartConsoleTakeoverResponse);
   rpc SetEndpointAlertSettings(SetEndpointAlertSettingsRequest) returns (Endpoint);
   // Replaces the Endpoint's watched-service additions and exclusions; takes effect when the
   // Agent reconnects.
@@ -337,11 +340,15 @@ message Environment {
   repeated string required_winget_applications = 11;
   // Whether someone signed in must agree before a Remote Shell starts.
   bool prompt_remote_shell = 12;
+  // Whether the person at the screen must agree before a Console Takeover starts.
+  bool prompt_console_takeover = 13;
 }
 
+// A setting that is absent stays as it is.
 message SetEnvironmentPromptsRequest {
   string environment_id = 1;
-  bool remote_shell = 2;
+  optional bool remote_shell = 2;
+  optional bool console_takeover = 3;
 }
 
 message AlertRecipient {
@@ -579,6 +586,9 @@ message Endpoint {
   bool always_prompt = 31;
   // Whether a Remote Shell started now would ask first; as above.
   bool remote_shell_prompts = 32;
+  // Whether a Console Takeover can be started now, and would ask first; as above.
+  ConsoleTakeoverState console_takeover = 33;
+  bool console_takeover_prompts = 34;
 }
 
 message SetEndpointAlwaysPromptRequest {
@@ -602,6 +612,25 @@ message StartRemoteShellRequest {
 }
 
 message StartRemoteShellResponse {
+  string id = 1;
+  // Works once, within 30 seconds, for this login only.
+  string ticket = 2;
+}
+
+enum ConsoleTakeoverState {
+  CONSOLE_TAKEOVER_STATE_UNSPECIFIED = 0;
+  CONSOLE_TAKEOVER_STATE_AVAILABLE = 1;
+  CONSOLE_TAKEOVER_STATE_OFFLINE = 2;
+  CONSOLE_TAKEOVER_STATE_AGENT_TOO_OLD = 3;
+  // Windows only.
+  CONSOLE_TAKEOVER_STATE_OS_UNSUPPORTED = 4;
+}
+
+message StartConsoleTakeoverRequest {
+  string endpoint_id = 1;
+}
+
+message StartConsoleTakeoverResponse {
   string id = 1;
   // Works once, within 30 seconds, for this login only.
   string ticket = 2;
