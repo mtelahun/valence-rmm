@@ -21,7 +21,7 @@ use rustls::{DigitallySignedStruct, SignatureScheme};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, OwnedMutexGuard};
+use tokio::sync::{mpsc, oneshot, OwnedMutexGuard};
 use tokio::time::{sleep, sleep_until, timeout, Instant};
 use tokio_rustls::client::TlsStream;
 use tokio_stream::wrappers::ReceiverStream;
@@ -852,11 +852,13 @@ impl<W: Windows> Desktops<W> {
         // Closed before the last look, so that Windows signs nothing more in.
         drop((from_windows, to_windows));
 
+        let mut late = false;
         if let Some(gate) = gate {
-            end = self.last_look(before, place.key, end, gate).await;
+            (end, late) = self.last_look(before, place.key, end, gate).await;
         }
         let mut signed_out = false;
-        if end == End::SignOut {
+        // A late last look signs out itself.
+        if end == End::SignOut && !late {
             let session = self.live.lock().unwrap().1[&place.key].session;
             if let Some(entry) = self
                 .load()
@@ -881,8 +883,9 @@ impl<W: Windows> Desktops<W> {
         loop {
             sleep(LOOK_EVERY).await;
             if gate.is_some() {
+                let mut own = None;
                 let found = tokio::select! {
-                    found = self.look(before, place.key) => found,
+                    found = self.look(before, place.key, &mut own) => found,
                     // Also when Windows does not answer.
                     _ = sleep_until(by) => return End::Reason(Reason::SignInFailed),
                 };
@@ -922,41 +925,69 @@ impl<W: Windows> Desktops<W> {
     }
 
     /// The desktop ends before its session was identified: whatever it opened is still checked
-    /// and remembered, after the end if Windows takes longer to answer.
+    /// and remembered, after the end if Windows takes longer to answer. Then it is also signed
+    /// out here if the end was **End**, and the second value returned is true.
     async fn last_look(
         self: &Arc<Self>,
         before: Before,
         key: u64,
         end: End,
         gate: OwnedMutexGuard<()>,
-    ) -> End {
+    ) -> (End, bool) {
         // Found already, and it was not to be.
         if end == End::Reason(Reason::AccountInUse) {
-            return end;
+            return (end, false);
         }
         let desktops = self.clone();
-        let looking = tokio::spawn(async move {
+        let (looked, mut looking) = oneshot::channel();
+        tokio::spawn(async move {
+            // Held through a late sign-out, so that no later desktop takes the session first.
             let _gate = gate;
             sleep(SETTLE).await;
-            desktops.look(&before, key).await.inspect_err(|e| {
-                eprintln!("cannot check the session of a Private Desktop: {e:#}");
-                desktops.record(&format!("session check failed: {e:#}"));
-            })
+            let mut own = None;
+            let found = desktops
+                .look(&before, key, &mut own)
+                .await
+                .inspect_err(|e| {
+                    eprintln!("cannot check the session of a Private Desktop: {e:#}");
+                    desktops.record(&format!("session check failed: {e:#}"));
+                });
+            // Refused once the wait is over: exactly then the sign-out is this task's.
+            if looked.send(found).is_err() && end == End::SignOut {
+                if let Some(entry) = own {
+                    desktops.sign_out(&entry).await;
+                }
+            }
         });
-        match timeout(SETTLE + LAST_LOOK_WITHIN, looking).await {
+        let found = match timeout(SETTLE + LAST_LOOK_WITHIN, &mut looking).await {
+            Ok(found) => found.ok(),
+            // An answer sent as the wait ran out is still taken.
+            Err(_) => {
+                looking.close();
+                looking.try_recv().ok()
+            }
+        };
+        let late = found.is_none();
+        let end = match found {
             // **End** still signs out what is the Operator's.
-            Ok(Ok(Ok(Found::Another))) if end != End::SignOut => End::Reason(Reason::AccountInUse),
+            Some(Ok(Found::Another)) if end != End::SignOut => End::Reason(Reason::AccountInUse),
             // Windows closed the connection before any session appeared.
-            Ok(Ok(Ok(Found::Nothing))) if end == End::Reason(Reason::PersonLeft) => {
+            Some(Ok(Found::Nothing)) if end == End::Reason(Reason::PersonLeft) => {
                 End::Reason(Reason::SignInFailed)
             }
             _ => end,
-        }
+        };
+        (end, late)
     }
 
     /// Judges every session connected to since `before`: the desktop's own is remembered, any
     /// other disconnected. Only the list is waited for, so the judgement is never cut short.
-    async fn look(&self, before: &Before, key: u64) -> anyhow::Result<Found> {
+    async fn look(
+        &self,
+        before: &Before,
+        key: u64,
+        own: &mut Option<Entry>,
+    ) -> anyhow::Result<Found> {
         let mut found = Found::Nothing;
         for s in self.sessions().await? {
             let was = before
@@ -991,6 +1022,7 @@ impl<W: Windows> Desktops<W> {
                 sid: before.sid.clone(),
                 operator: before.operator.clone(),
             };
+            *own = Some(entry.clone());
             self.update(|entries| {
                 entries.retain(|e| e.session != entry.session);
                 entries.push(entry);
