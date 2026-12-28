@@ -486,7 +486,7 @@ Encrypting from the page to the Agent was considered. It would hide the whole se
 5. It reports `Started`. The Server's `started` message carries a second ticket for the picture, valid once and for 30 seconds.
 6. The page hands account and password to IronRDP, which opens its own WebSocket with that ticket and sends an RDCleanPath request. The page [blanks the password](#the-password-and-the-server) in what IronRDP sends.
 7. The Agent connects to the Remote Desktop service, does the TLS handshake, answers, and from then on copies bytes.
-8. It finds the session that appears and checks that it is new, or the Operator's own from before, and belongs to that SID. If not, it disconnects it at once (`account_in_use`). Some pictures can get out before that, so step 3 has to be the real guard and this one the backstop.
+8. It finds the session that appears and checks that it is new, or the Operator's own from before, and belongs to that SID. If not, it disconnects it as soon as Windows lists it (`account_in_use`). Windows may not list its sessions until the client has answered it, so the relay goes on meanwhile, and that session can be seen and used until the list comes, at most until the limit in step 9. So step 3 has to be the real guard and this one the backstop.
 9. No request within 30 seconds of `Started`, or no session within 60, ends it (`sign_in_failed`).
 
 A wrong password ends it with `sign_in_failed`, and the Operator starts again. Signed-in people then get Notices for each try. Windows' own lockout rules apply.
