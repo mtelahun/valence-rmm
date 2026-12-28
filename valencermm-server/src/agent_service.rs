@@ -1957,8 +1957,8 @@ mod tests {
         let first = Instant::now();
         stably_full(&h, ep, &tx).await;
         // Full for more than a check tick (`offline_after / 2`) so a tick sees it, and for
-        // less than `offline_after` so the Session must survive it. 5/8 is the middle of that:
-        // as far past a tick as it is short of `offline_after`.
+        // less than `offline_after` so the Session must survive it. A busy machine only makes
+        // the hold longer, so 5/8 leaves 1/8 past the tick and 3/8 short of `offline_after`.
         heartbeats(&tx, Duration::from_millis(offline_after * 5 / 8)).await;
         read_until_room(&h, ep, &mut stream).await;
         // Room is seen at a check, then the Session keeps going well past the first full period.
