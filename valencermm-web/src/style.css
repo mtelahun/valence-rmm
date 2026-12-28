@@ -489,7 +489,13 @@ header button {
   display: none;
 }
 
+.private-desktop .screen:fullscreen {
+  border: 0;
+}
+
+/* A flex box, so that its flexcenter can centre the picture. */
 .private-desktop iron-remote-desktop {
-  display: block;
+  display: flex;
+  flex-direction: column;
   height: 100%;
 }

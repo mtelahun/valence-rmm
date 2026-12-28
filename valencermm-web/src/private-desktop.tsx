@@ -252,6 +252,7 @@ function PrivateDesktop({ endpointId }: { endpointId: string }) {
       const url = `wss://${location.host}/remote-desktop/rdp/${ticket}`;
       const element = Object.assign(document.createElement("iron-remote-desktop"), { module: Backend });
       element.setAttribute("scale", "fit");
+      element.setAttribute("flexcenter", "true");
       const ready = new Promise<UserInteraction>((resolve) => {
         element.addEventListener("ready", (e) => resolve((e as CustomEvent<{ irgUserInteraction: UserInteraction }>).detail.irgUserInteraction));
       });
