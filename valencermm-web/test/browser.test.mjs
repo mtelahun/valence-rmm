@@ -39,6 +39,18 @@ async function open(t, password, script) {
     window.violations = [];
     addEventListener("securitypolicyviolation", (e) => window.violations.push(`${e.violatedDirective} ${e.blockedURI}`));
   });
+  // Allowed, so that an IronRDP that reads the clipboard gets to.
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  await page.addInitScript(() => {
+    window.clipboardCalls = [];
+    for (const name of ["read", "readText", "write", "writeText"]) {
+      const native = Clipboard.prototype[name];
+      Clipboard.prototype[name] = function (...args) {
+        window.clipboardCalls.push(name);
+        return native.apply(this, args);
+      };
+    }
+  });
   if (script) await page.addInitScript(script);
   const response = await page.goto(`${address}/private-desktop.html#endpoint`);
   assert.match(response.headers()["content-security-policy"], /script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self' data:;/);
@@ -156,6 +168,7 @@ for (const [name, password] of Object.entries(PASSWORDS)) {
     }
     assert.deepEqual(lines.filter((line) => /page error|clipboard/i.test(line)), []);
     assert.deepEqual(await page.evaluate(() => window.violations), []);
+    assert.deepEqual(await page.evaluate(() => window.clipboardCalls), []);
   });
 }
 
