@@ -33,6 +33,9 @@
 - Windows restarts the Agent's service when its process dies unexpectedly, after 5 seconds, then
   30, then 60 for each later crash within a day. Before, the Endpoint stayed Offline until a
   reboot. Installed Endpoints get this once their Agent is updated.
+- Hold matches, notes, tags and the Private Desktop account now refuse more characters that show
+  as nothing or as a blank, such as the blank Braille pattern, and the desktop user name an Agent
+  reports has them removed. Text already stored is not changed.
 
 ## 0.6.0 - 2026-12-26
 
