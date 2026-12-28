@@ -14,7 +14,8 @@ let binary;
 let browser;
 
 before(async () => {
-  const built = execFileSync("cargo", ["build", "--locked", "--message-format=json", "--manifest-path", manifest], { encoding: "utf8", stdio: ["ignore", "pipe", "inherit"], maxBuffer: 1 << 28 });
+  // Not --locked: the stand-in's lockfile also covers the Server's dependencies, which change without it.
+  const built = execFileSync("cargo", ["build", "--message-format=json", "--manifest-path", manifest], { encoding: "utf8", stdio: ["ignore", "pipe", "inherit"], maxBuffer: 1 << 28 });
   binary = built.trim().split("\n").map((line) => JSON.parse(line)).find((m) => m.executable && m.target.name === "private-desktop-stand-in").executable;
   browser = await chromium.launch({ channel: "chrome" });
 });

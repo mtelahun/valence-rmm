@@ -16,6 +16,7 @@ const LOGON_FAILURE = 2;
 
 const NOT_BLANKED = "The page could not remove the password from what it was about to send, so it sent nothing and closed the connection.";
 const NOT_ACCEPTED = "Windows did not accept the account or password.";
+const CANCELLED = "You cancelled it.";
 const LOST = "The desktop was closed, or the connection to it was lost or could not be made.";
 
 const ENDED: Record<string, string> = {
@@ -214,7 +215,7 @@ function PrivateDesktop({ endpointId }: { endpointId: string }) {
     };
     const settle = () => {
       if (done) return;
-      const why = reason === "closed" || !reason ? failure || (endAsked ? ENDED.closed : "") : (ENDED[reason] ?? "The desktop ended.");
+      const why = reason === "closed" || !reason ? failure || (endAsked ? (started ? ENDED.closed : CANCELLED) : "") : (ENDED[reason] ?? "The desktop ended.");
       const end = () => {
         finish("ended", why || LOST);
         // Access may be what was lost.
@@ -297,6 +298,7 @@ function PrivateDesktop({ endpointId }: { endpointId: string }) {
     try {
       // First, because the tickets last 30 seconds.
       await loadIronRdp();
+      if (endAsked) return finish("refused", CANCELLED);
       ({ ticket } = await api.startPrivateDesktop({ endpointId, account }));
     } catch (e) {
       if (needsLogin(e)) setSignedOut(true);
