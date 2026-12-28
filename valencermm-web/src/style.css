@@ -50,6 +50,11 @@ main {
   justify-content: space-between;
 }
 
+.toolbar .actions {
+  flex-wrap: wrap;
+  align-items: center;
+}
+
 table {
   width: 100%;
   border-collapse: collapse;
@@ -472,4 +477,25 @@ header button {
 
 .remote-shell .screen:focus-within {
   border-color: var(--accent);
+}
+
+.private-desktop .screen {
+  position: relative;
+  padding: 0;
+  overflow: hidden;
+}
+
+.private-desktop .screen[hidden] {
+  display: none;
+}
+
+.private-desktop .screen:fullscreen {
+  border: 0;
+}
+
+/* A flex box, so that its flexcenter can centre the picture. */
+.private-desktop iron-remote-desktop {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
 }

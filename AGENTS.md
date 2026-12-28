@@ -56,6 +56,16 @@ cargo test --workspace --locked
 (cd valencermm-web && npm ci && npm run build)
 ```
 
+The Private Desktop page has a browser test, which `factory/checks.sh` does not
+run; CI does. It needs Google Chrome installed and builds the rest itself,
+including a stand-in for Windows (`valencermm-web/test/stand-in`, a Cargo
+workspace of its own that the commands above do not cover). Run it after a
+change to that page, its content policy or the IronRDP packages:
+
+```bash
+cd valencermm-web && npm run test:browser
+```
+
 ## Software factory
 
 `/factory run` builds every open GitHub issue labeled `factory` through
