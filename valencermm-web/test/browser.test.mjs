@@ -108,10 +108,12 @@ for (const [name, password] of Object.entries(PASSWORDS)) {
     const picture = () =>
       page.evaluate(() => {
         const element = document.querySelector("iron-remote-desktop");
-        return { width: element.shadowRoot.querySelector("canvas").getBoundingClientRect().width, room: element.clientWidth };
+        const { width, height } = element.shadowRoot.querySelector("canvas").getBoundingClientRect();
+        return { width, height, across: element.clientWidth, down: element.clientHeight };
       });
-    const { width, room } = await picture();
-    assert.ok(room - width < 2, `${width} of ${room}`);
+    const { width, height, across, down } = await picture();
+    // The desktop's size is rounded to even numbers, and the picture keeps its shape.
+    assert.ok(across - width < 8 && down - height < 8, `${width}x${height} of ${across}x${down}`);
     await page.getByRole("button", { name: "Full screen" }).click();
     await page.waitForFunction(() => document.fullscreenElement);
     await page.waitForTimeout(300);
