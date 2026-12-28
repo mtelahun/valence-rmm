@@ -94,6 +94,9 @@ export function EndpointDetail({ isAdmin, id, tab = "overview", onSessionEnded }
     );
   }
 
+  const pages = endpoint.revoked ? [] : remotePages(endpoint);
+  const reasons = [...new Set(pages.map((p) => p.reason).filter(Boolean))];
+
   return (
     <main>
       <a href="#">← Endpoints</a>
@@ -105,14 +108,27 @@ export function EndpointDetail({ isAdmin, id, tab = "overview", onSessionEnded }
           </span>
         </h2>
         <div class="actions">
-          {!endpoint.revoked && <RemoteShellButton endpoint={endpoint} />}
-          {!endpoint.revoked && <PrivateDesktopButton endpoint={endpoint} />}
+          {pages.map(({ name, page, reason }) => (
+            <button
+              key={page}
+              disabled={!!reason}
+              aria-describedby={reason ? `unavailable-${reasons.indexOf(reason)}` : undefined}
+              onClick={() => window.open(`/${page}#${endpoint.id}`, "_blank", "noopener")}
+            >
+              {name}
+            </button>
+          ))}
           {!endpoint.revoked && <button onClick={revoke}>Revoke</button>}
           <button class="danger" onClick={remove}>
             Delete
           </button>
         </div>
       </div>
+      {reasons.map((reason, i) => (
+        <p key={reason} class="muted">
+          {pages.filter((p) => p.reason === reason).map((p) => p.name).join(" and ")}: <span id={`unavailable-${i}`}>{reason}</span>
+        </p>
+      ))}
       {error && <p class="error" role="alert">{error}</p>}
       <nav class="tabs" aria-label="Endpoint sections">
         {TABS.map(([key, label]) => (
@@ -156,8 +172,9 @@ function ago(ts: Timestamp): string {
   return `${n} ${unit}${n === 1 ? "" : "s"} ago`;
 }
 
-function RemoteShellButton({ endpoint }: { endpoint: Endpoint }) {
-  const unavailable = {
+/** The pages that work on the Endpoint, and why each cannot be opened now ("" when it can). */
+function remotePages(endpoint: Endpoint) {
+  const shell = {
     [RemoteShellState.AVAILABLE]: "",
     [RemoteShellState.UNSPECIFIED]: "Offline",
     [RemoteShellState.OFFLINE]: "Offline",
@@ -165,40 +182,17 @@ function RemoteShellButton({ endpoint }: { endpoint: Endpoint }) {
     [RemoteShellState.AGENT_CANNOT_PROMPT]: "The person must be asked first: update the Agent, which cannot",
     [RemoteShellState.OS_TOO_OLD]: "Needs Windows 10 1809 or Server 2019",
   }[endpoint.remoteShell];
-  return (
-    <div class="actions">
-      {unavailable && <span id="no-remote-shell" class="muted">{unavailable}</span>}
-      <button
-        disabled={!!unavailable}
-        aria-describedby={unavailable ? "no-remote-shell" : undefined}
-        onClick={() => window.open(`/remote-shell.html#${endpoint.id}`, "_blank", "noopener")}
-      >
-        Remote shell
-      </button>
-    </div>
-  );
-}
-
-function PrivateDesktopButton({ endpoint }: { endpoint: Endpoint }) {
-  const unavailable = {
+  const desktop = {
     [PrivateDesktopState.AVAILABLE]: "",
     [PrivateDesktopState.UNSPECIFIED]: "Offline",
     [PrivateDesktopState.OFFLINE]: "Offline",
     [PrivateDesktopState.AGENT_TOO_OLD]: "Update the Agent to use Private Desktop",
     [PrivateDesktopState.OS_UNSUPPORTED]: "Needs Windows Server 2022 or 2025",
   }[endpoint.privateDesktop];
-  return (
-    <div class="actions">
-      {unavailable && <span id="no-private-desktop" class="muted">{unavailable}</span>}
-      <button
-        disabled={!!unavailable}
-        aria-describedby={unavailable ? "no-private-desktop" : undefined}
-        onClick={() => window.open(`/private-desktop.html#${endpoint.id}`, "_blank", "noopener")}
-      >
-        Private desktop
-      </button>
-    </div>
-  );
+  return [
+    { name: "Remote shell", page: "remote-shell.html", reason: shell },
+    { name: "Private desktop", page: "private-desktop.html", reason: desktop },
+  ];
 }
 
 function RemoteControl({ endpoint, isAdmin, saved, failed }: { endpoint: Endpoint; isAdmin: boolean; saved: () => void; failed: (e: unknown) => void }) {

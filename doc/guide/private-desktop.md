@@ -17,7 +17,7 @@ On the Endpoint, once:
 1. Open the Endpoint's page and choose **Private desktop**. A new tab opens. Nothing has started yet.
 2. Enter the Windows account and its password, and choose **Start**. The first sign-in with an account can take about 30 seconds, and the desktop can stay black for a while after that.
 
-When the button is disabled, the reason is beside it:
+When the button is disabled, the reason is on the line under the Endpoint's name:
 
 | Reason | What to do |
 |---|---|
