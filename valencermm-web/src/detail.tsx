@@ -2,7 +2,7 @@ import { Fragment } from "preact";
 import { useEffect, useState } from "preact/hooks";
 import { timestampDate, timestampFromDate, type Timestamp } from "@bufbuild/protobuf/wkt";
 import { Interpreter, RebootPolicy, RebootRequired, RequiredApplicationState, ServiceStatus, SoftwareInstallAction, SoftwareInstallResultKind, SoftwareUpdatesState, UpdateResultStatus, UpdateSelection, type ProcessInfo, type Sample, type SoftwareInstallResult, type SoftwareItem } from "./gen/valencermm/common/v1/common_pb";
-import { AgentUpdateStatus, BehindReason, CommandStatus, ComplianceState, HoldOs, RemoteShellState, ScheduledRunState, SoftwareInstallStatus, UpdateInstallRebootState, UpdateInstallStatus, type AgentRelease, type CommandRecord, type Endpoint, type Environment, type Hold, type ScheduledWindow, type ListPendingUpdatesResponse, type ListSoftwareUpdatesResponse, type SoftwareInstallRecord, type UpdateInstallRecord } from "./gen/valencermm/operator/v1/operator_pb";
+import { AgentUpdateStatus, BehindReason, CommandStatus, ComplianceState, HoldOs, PrivateDesktopState, RemoteShellState, ScheduledRunState, SoftwareInstallStatus, UpdateInstallRebootState, UpdateInstallStatus, type AgentRelease, type CommandRecord, type Endpoint, type Environment, type Hold, type ScheduledWindow, type ListPendingUpdatesResponse, type ListSoftwareUpdatesResponse, type SoftwareInstallRecord, type UpdateInstallRecord } from "./gen/valencermm/operator/v1/operator_pb";
 import { all, api, COMPLIANCE_LABELS, message, needsLogin, PERCENT_ERROR, SCHEDULED_RUN_LABELS, THRESHOLD_ERROR, thresholdMinutes, thresholdPercent, when } from "./api";
 
 const RANGES: [number, string][] = [
@@ -106,6 +106,7 @@ export function EndpointDetail({ isAdmin, id, tab = "overview", onSessionEnded }
         </h2>
         <div class="actions">
           {!endpoint.revoked && <RemoteShellButton endpoint={endpoint} />}
+          {!endpoint.revoked && <PrivateDesktopButton endpoint={endpoint} />}
           {!endpoint.revoked && <button onClick={revoke}>Revoke</button>}
           <button class="danger" onClick={remove}>
             Delete
@@ -173,6 +174,28 @@ function RemoteShellButton({ endpoint }: { endpoint: Endpoint }) {
         onClick={() => window.open(`/remote-shell.html#${endpoint.id}`, "_blank", "noopener")}
       >
         Remote shell
+      </button>
+    </>
+  );
+}
+
+function PrivateDesktopButton({ endpoint }: { endpoint: Endpoint }) {
+  const unavailable = {
+    [PrivateDesktopState.AVAILABLE]: "",
+    [PrivateDesktopState.UNSPECIFIED]: "Offline",
+    [PrivateDesktopState.OFFLINE]: "Offline",
+    [PrivateDesktopState.AGENT_TOO_OLD]: "Update the Agent to use Private Desktop",
+    [PrivateDesktopState.OS_UNSUPPORTED]: "Needs Windows Server 2022 or 2025",
+  }[endpoint.privateDesktop];
+  return (
+    <>
+      {unavailable && <span id="no-private-desktop" class="muted">{unavailable}</span>}
+      <button
+        disabled={!!unavailable}
+        aria-describedby={unavailable ? "no-private-desktop" : undefined}
+        onClick={() => window.open(`/private-desktop.html#${endpoint.id}`, "_blank", "noopener")}
+      >
+        Private desktop
       </button>
     </>
   );

@@ -473,3 +473,18 @@ header button {
 .remote-shell .screen:focus-within {
   border-color: var(--accent);
 }
+
+.private-desktop .screen {
+  position: relative;
+  padding: 0;
+  overflow: hidden;
+}
+
+.private-desktop .screen[hidden] {
+  display: none;
+}
+
+.private-desktop iron-remote-desktop {
+  display: block;
+  height: 100%;
+}
