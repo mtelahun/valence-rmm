@@ -101,7 +101,7 @@ function Elapsed() {
     const timer = setInterval(() => setSeconds((s) => s + 1), 1000);
     return () => clearInterval(timer);
   }, []);
-  return <span class="muted" aria-hidden="true">{seconds} s</span>;
+  return <span class="muted" aria-hidden="true">{seconds}{"\u00a0"}s</span>;
 }
 
 function PrivateDesktop({ endpointId }: { endpointId: string }) {
@@ -178,6 +178,8 @@ function PrivateDesktop({ endpointId }: { endpointId: string }) {
   async function start() {
     let password = passwordField.current!.value;
     passwordField.current!.value = "";
+    // The form goes away, and the focus with it.
+    status.current?.focus();
     setState("connecting");
     setEnding("");
     setError("");
