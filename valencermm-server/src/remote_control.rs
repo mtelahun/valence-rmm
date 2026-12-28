@@ -29,6 +29,7 @@ use valencermm_proto::agent::v1::{
 
 use crate::audit;
 use crate::auth;
+use crate::holds::is_invisible;
 use crate::pairing::hash_secret;
 use crate::sessions::Sessions;
 
@@ -150,7 +151,14 @@ impl From<RemoteDesktopFromAgent> for FromAgent {
             Some(Message::Started(s)) => Self::Started {
                 people_notified: s.people_notified,
                 // It goes into the audit log.
-                user: Some(s.user.chars().take(256).collect()),
+                user: Some(
+                    s.user
+                        .chars()
+                        .filter(|&c| !is_invisible(c))
+                        .take(256)
+                        .collect::<String>(),
+                )
+                .filter(|user| !user.is_empty()),
             },
             Some(Message::State(state)) => Self::State(state),
             Some(Message::Output(bytes)) => Self::Output(bytes),
@@ -1270,5 +1278,53 @@ mod tests {
         ] {
             assert!(!check(origin, "rmm.example"), "{origin:?}");
         }
+    }
+
+    fn desktop_user(name: &str) -> Option<String> {
+        let started = desktop_from::Started {
+            people_notified: 1,
+            user: name.into(),
+        };
+        let message = RemoteDesktopFromAgent {
+            message: Some(desktop_from::Message::Started(started)),
+        };
+        match FromAgent::from(message) {
+            FromAgent::Started { user, .. } => user,
+            _ => panic!("not Started"),
+        }
+    }
+
+    #[test]
+    fn console_takeover_user_name_has_no_hidden_characters() {
+        assert_eq!(
+            desktop_user("CORP\\al\u{200B}i\u{200F}ce\n").as_deref(),
+            Some("CORP\\alice")
+        );
+        assert_eq!(
+            desktop_user("José Müller 2").as_deref(),
+            Some("José Müller 2")
+        );
+        assert_eq!(desktop_user(&"é".repeat(300)), Some("é".repeat(256)));
+        let padded = "\u{200B}".repeat(300) + &"ö".repeat(300);
+        assert_eq!(desktop_user(&padded), Some("ö".repeat(256)));
+        assert_eq!(desktop_user("\u{200B}\u{200F}\n"), None);
+        assert_eq!(desktop_user(""), None);
+    }
+
+    #[test]
+    fn private_desktop_user_name_has_no_hidden_characters() {
+        assert_eq!(
+            desktop_user("ad\u{200B}mi\u{200F}n\n").as_deref(),
+            Some("admin")
+        );
+        assert_eq!(
+            desktop_user("Дмитрий 山田太郎").as_deref(),
+            Some("Дмитрий 山田太郎")
+        );
+        assert_eq!(desktop_user(&"д".repeat(300)), Some("д".repeat(256)));
+        let padded = "\u{200B}".repeat(300) + &"山".repeat(300);
+        assert_eq!(desktop_user(&padded), Some("山".repeat(256)));
+        assert_eq!(desktop_user("\u{200B}\u{200F}\n"), None);
+        assert_eq!(desktop_user(""), None);
     }
 }
