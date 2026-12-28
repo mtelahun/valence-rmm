@@ -393,7 +393,7 @@ Windows sets these. Do not work around them.
 
 The Operator signs in to the computer with a Windows account, through Windows' own Remote Desktop service. The Agent connects to that service on loopback, and IronRDP's web client shows it. Our helper, banner and RFB code are not involved.
 
-**Built so far:** the contract and the Server. No Agent offers a Private Desktop yet. Nothing tells the Agent that the page sent `end`; the Agent half must add that, so it can sign the session out.
+**Built so far:** the contract, the Server and the Agent on Windows Server 2022 and 2025. There is no web page yet, and no Agent on Windows 10, 11 or Server 2016 offers it. The Server was built ahead of the checks on Windows 10 and 11. The Server tells the Agent of the page's `end` (`end`), and the Agent answers whether Windows signed the session out (`Ended.signed_out`). Nothing of the Agent half has been checked by hand on Windows.
 
 ## Why not the sign-in screen
 
@@ -414,7 +414,7 @@ Remote Desktop is such an interface, and has three more advantages: the computer
 | Windows | Offered |
 |---|---|
 | 10 and 11 Pro, Enterprise, Education | While **nobody is using it**: no signed-in person has an unlocked desktop. Otherwise: "Someone is using this computer. Use Take over screen", or, when they are connected by Remote Desktop, "Someone is using this computer through Remote Desktop": neither mode reaches them yet |
-| Server | Always, within the two sessions Windows allows without the Remote Desktop Session Host role |
+| Server | While Windows has a place. Without the Remote Desktop Session Host role it lets two signed-in sessions be connected at once, the one at the screen included; disconnected ones do not count. An Operator may still return to their own session while it is connected |
 | Home | Never: "Windows Home does not allow this" |
 
 - Remote Desktop must be on. The Agent never turns it on, or changes its firewall rules or user list. If it is off: "Remote Desktop is off on this computer".
@@ -486,7 +486,7 @@ Encrypting from the page to the Agent was considered. It would hide the whole se
 5. It reports `Started`. The Server's `started` message carries a second ticket for the picture, valid once and for 30 seconds.
 6. The page hands account and password to IronRDP, which opens its own WebSocket with that ticket and sends an RDCleanPath request. The page [blanks the password](#the-password-and-the-server) in what IronRDP sends.
 7. The Agent connects to the Remote Desktop service, does the TLS handshake, answers, and from then on copies bytes.
-8. It finds the session that appears and checks that it is new, or the Operator's own from before, and belongs to that SID. If not, it disconnects it at once (`account_in_use`). Some pictures can get out before that, so step 3 has to be the real guard and this one the backstop.
+8. It finds the session that appears and checks that it is new, or the Operator's own from before, and belongs to that SID. If not, it disconnects it as soon as Windows lists it (`account_in_use`). Windows may not list its sessions until the client has answered it, so the relay goes on meanwhile, and that session can be seen and used until the list comes, at most until the limit in step 9. So step 3 has to be the real guard and this one the backstop.
 9. No request within 30 seconds of `Started`, or no session within 60, ends it (`sign_in_failed`).
 
 A wrong password ends it with `sign_in_failed`, and the Operator starts again. Signed-in people then get Notices for each try. Windows' own lockout rules apply.

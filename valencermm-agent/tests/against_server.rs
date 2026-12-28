@@ -173,6 +173,10 @@ async fn heartbeats_keep_the_session_alive(pool: PgPool) {
             &installer,
             &software_installer,
             &Default::default(),
+            &valencermm_agent::private_desktop::Desktops::new(
+                &paired.dir,
+                valencermm_agent::private_desktop::System,
+            ),
         )
         .await
     });

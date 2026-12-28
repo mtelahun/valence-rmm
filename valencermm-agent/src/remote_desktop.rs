@@ -544,10 +544,12 @@ impl<N: Notices, D: Desktop> Takeover<'_, N, D> {
                     Err(_) => return End::CallOver,
                 },
                 msg = inbound.next(), if input.is_none() => match msg.and_then(Result::ok) {
-                    Some(msg) => input = msg.message.map(|m| match m {
-                        ToAgent::Input(bytes) => ToHelper::Input(bytes),
-                        ToAgent::Monitor(index) => ToHelper::Monitor(index),
-                        ToAgent::ByCharacter(on) => ToHelper::ByCharacter(on),
+                    Some(msg) => input = msg.message.and_then(|m| match m {
+                        ToAgent::Input(bytes) => Some(ToHelper::Input(bytes)),
+                        ToAgent::Monitor(index) => Some(ToHelper::Monitor(index)),
+                        ToAgent::ByCharacter(on) => Some(ToHelper::ByCharacter(on)),
+                        // A Private Desktop's.
+                        ToAgent::End(_) => None,
                     }),
                     None => return End::CallOver,
                 },
@@ -572,6 +574,7 @@ impl<N: Notices, D: Desktop> Takeover<'_, N, D> {
 async fn send_end(tx: &mpsc::Sender<RemoteDesktopFromAgent>, reason: Reason) {
     let ended = Ended {
         reason: reason.into(),
+        signed_out: false,
     };
     let _ = timeout(END_GRACE, tx.send(message(FromAgent::Ended(ended)))).await;
 }

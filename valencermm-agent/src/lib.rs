@@ -5,6 +5,9 @@ pub mod commands;
 pub mod desktop_helper;
 pub mod notices;
 pub mod pairing;
+pub mod private_desktop;
+#[cfg(windows)]
+mod private_desktop_windows;
 pub mod remote_desktop;
 #[cfg(windows)]
 pub mod remote_desktop_windows;

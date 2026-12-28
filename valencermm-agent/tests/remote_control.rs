@@ -1298,6 +1298,7 @@ async fn every_end_of_a_takeover_has_its_reason(pool: PgPool) {
         let call = agent.attach(id).await.unwrap();
         let ended = desktop::Ended {
             reason: reason.into(),
+            signed_out: false,
         };
         call.send(desktop::Message::Ended(ended)).await;
         browser.ended(word).await;
@@ -1538,6 +1539,27 @@ async fn picture_closed(socket: &mut Socket) {
         match timeout(Duration::from_secs(20), socket.next()).await {
             Ok(Some(Ok(Message::Close(_))) | None) => return,
             Ok(Some(Ok(Message::Ping(_)))) => {}
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// The Agent's part of the page's `end`: it is told, and answers whether Windows signed out.
+async fn sign_out(call: &mut Call, signed_out: bool) {
+    told_to_sign_out(call).await;
+    call.send(desktop::Message::Ended(desktop::Ended {
+        reason: desktop::ended::Reason::Unspecified.into(),
+        signed_out,
+    }))
+    .await;
+}
+
+async fn told_to_sign_out(call: &mut Call) {
+    loop {
+        let next = timeout(Duration::from_secs(20), call.from_server.message()).await;
+        match next.unwrap().unwrap().expect("open").message {
+            Some(remote_desktop_to_agent::Message::Input(_)) => {}
+            Some(remote_desktop_to_agent::Message::End(true)) => return,
             other => panic!("{other:?}"),
         }
     }
@@ -1793,6 +1815,7 @@ async fn a_private_desktop_relays_both_ways_and_records_none_of_it(pool: PgPool)
         .await
         .is_err());
     browser.send(json!({"type": "end"})).await;
+    sign_out(&mut call, true).await;
     browser.ended("closed").await;
     picture_closed(&mut picture).await;
 
@@ -1927,6 +1950,7 @@ async fn closing_either_socket_ends_a_private_desktop(pool: PgPool) {
     let (mut browser, mut call, ticket) = rig.private_started(&admin, &mut agent).await;
     let mut picture = rig.picture(&ticket, &admin, ORIGIN).await.unwrap();
     browser.send(json!({"type": "end"})).await;
+    sign_out(&mut call, true).await;
     browser.ended("closed").await;
     picture_closed(&mut picture).await;
     call_over(&mut call).await;
@@ -1955,6 +1979,7 @@ async fn closing_either_socket_ends_a_private_desktop(pool: PgPool) {
     let (mut browser, call, _) = rig.private_started(&admin, &mut agent).await;
     call.send(desktop::Message::Ended(desktop::Ended {
         reason: desktop::ended::Reason::Idle.into(),
+        signed_out: true,
     }))
     .await;
     browser.ended("idle").await;
@@ -2001,6 +2026,74 @@ async fn closing_either_socket_ends_a_private_desktop(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "../valencermm-server/migrations")]
+async fn the_audit_says_signed_out_only_if_the_agent_does(pool: PgPool) {
+    let rig = start(pool).await;
+    let admin = rig.login("admin").await;
+    let mut agent = rig.agent_that(12, true, false).await;
+    let waiting = async |browser: &mut Browser| {
+        let next = timeout(Duration::from_millis(500), browser.next()).await;
+        assert!(next.is_err(), "ended before the Agent answered");
+    };
+
+    // Output nobody reads does not hide the answer.
+    let (mut browser, mut call, ticket) = rig.private_started(&admin, &mut agent).await;
+    let mut picture = rig.picture(&ticket, &admin, ORIGIN).await.unwrap();
+    // Output is taken only once the picture socket has had input.
+    picture
+        .send(Message::Binary(b"hello".to_vec().into()))
+        .await
+        .unwrap();
+    let first = call.from_server.message().await.unwrap().unwrap().message;
+    assert!(matches!(
+        first,
+        Some(remote_desktop_to_agent::Message::Input(_))
+    ));
+    for _ in 0..4 {
+        call.send(desktop::Message::Output(vec![1; 1000])).await;
+    }
+    browser.send(json!({"type": "end"})).await;
+    told_to_sign_out(&mut call).await;
+    call.send(desktop::Message::Output(vec![2; 1000])).await;
+    waiting(&mut browser).await;
+    call.send(desktop::Message::Ended(desktop::Ended {
+        reason: desktop::ended::Reason::Unspecified.into(),
+        signed_out: true,
+    }))
+    .await;
+    browser.ended("closed").await;
+
+    // The picture socket closes right behind `end`, and so does the other.
+    let (mut browser, mut call, ticket) = rig.private_started(&admin, &mut agent).await;
+    let mut picture = rig.picture(&ticket, &admin, ORIGIN).await.unwrap();
+    browser.send(json!({"type": "end"})).await;
+    picture.close(None).await.unwrap();
+    browser.socket.close(None).await.unwrap();
+    sign_out(&mut call, true).await;
+    rig.audit_of("end_private_desktop", 2).await;
+
+    let (mut browser, mut call, _) = rig.private_started(&admin, &mut agent).await;
+    browser.send(json!({"type": "end"})).await;
+    sign_out(&mut call, false).await;
+    browser.ended("closed").await;
+
+    // No answer at all.
+    rig.limits(|l| l.sign_out = Duration::from_secs(1));
+    let (mut browser, mut call, _) = rig.private_started(&admin, &mut agent).await;
+    browser.send(json!({"type": "end"})).await;
+    told_to_sign_out(&mut call).await;
+    browser.ended("closed").await;
+
+    let entries = rig.audit_of("end_private_desktop", 4).await;
+    let ends: Vec<_> = entries
+        .iter()
+        .map(|(_, d)| (d["reason"].as_str(), d["session"].as_str()))
+        .collect();
+    let expected =
+        ["signed_out", "signed_out", "left", "left"].map(|session| (Some("closed"), Some(session)));
+    assert_eq!(ends, expected);
+}
+
+#[sqlx::test(migrations = "../valencermm-server/migrations")]
 async fn output_ahead_of_any_input_does_not_hide_the_end(pool: PgPool) {
     let rig = start(pool).await;
     let admin = rig.login("admin").await;
@@ -2010,6 +2103,7 @@ async fn output_ahead_of_any_input_does_not_hide_the_end(pool: PgPool) {
     call.send(desktop::Message::Output(b"two".to_vec())).await;
     call.send(desktop::Message::Ended(desktop::Ended {
         reason: desktop::ended::Reason::SignInFailed.into(),
+        signed_out: false,
     }))
     .await;
     browser.ended("sign_in_failed").await;
@@ -2040,6 +2134,7 @@ async fn every_private_desktop_reason_reaches_the_page_and_the_audit_log(pool: P
         let call = agent.attach(id).await.unwrap();
         call.send(desktop::Message::Ended(desktop::Ended {
             reason: reason.into(),
+            signed_out: false,
         }))
         .await;
         browser.ended(word).await;
