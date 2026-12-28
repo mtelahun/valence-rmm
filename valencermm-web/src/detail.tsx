@@ -166,7 +166,7 @@ function RemoteShellButton({ endpoint }: { endpoint: Endpoint }) {
     [RemoteShellState.OS_TOO_OLD]: "Needs Windows 10 1809 or Server 2019",
   }[endpoint.remoteShell];
   return (
-    <>
+    <div class="actions">
       {unavailable && <span id="no-remote-shell" class="muted">{unavailable}</span>}
       <button
         disabled={!!unavailable}
@@ -175,7 +175,7 @@ function RemoteShellButton({ endpoint }: { endpoint: Endpoint }) {
       >
         Remote shell
       </button>
-    </>
+    </div>
   );
 }
 
@@ -188,7 +188,7 @@ function PrivateDesktopButton({ endpoint }: { endpoint: Endpoint }) {
     [PrivateDesktopState.OS_UNSUPPORTED]: "Needs Windows Server 2022 or 2025",
   }[endpoint.privateDesktop];
   return (
-    <>
+    <div class="actions">
       {unavailable && <span id="no-private-desktop" class="muted">{unavailable}</span>}
       <button
         disabled={!!unavailable}
@@ -197,7 +197,7 @@ function PrivateDesktopButton({ endpoint }: { endpoint: Endpoint }) {
       >
         Private desktop
       </button>
-    </>
+    </div>
   );
 }
 

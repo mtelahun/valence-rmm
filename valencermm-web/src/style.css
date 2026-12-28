@@ -50,6 +50,11 @@ main {
   justify-content: space-between;
 }
 
+.toolbar .actions {
+  flex-wrap: wrap;
+  align-items: center;
+}
+
 table {
   width: 100%;
   border-collapse: collapse;
