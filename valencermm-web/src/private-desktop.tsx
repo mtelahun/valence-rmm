@@ -105,8 +105,10 @@ function blankSends(url: string, blanker: Blanker, opened: (socket: WebSocket) =
         });
     }
   };
-  // Reflect, because a plain assignment that does not take would throw.
-  Reflect.set(window, "WebSocket", Blanking);
+  // An assignment that does not take may throw: `inPlace` says whether it took.
+  try {
+    window.WebSocket = Blanking;
+  } catch {}
   return {
     seen,
     inPlace: window.WebSocket === Blanking,

@@ -209,20 +209,35 @@ test("Client Info that cannot be blanked is not sent", async (t) => {
   assert.equal(r.connected, false);
 });
 
-test("nothing is sent when WebSocket cannot be replaced", async (t) => {
-  const password = "secret password";
-  const { page, received, says } = await open(t, password, () => {
+const UNREPLACEABLE = {
+  "ignores the assignment": () => {
     const Native = WebSocket;
     Object.defineProperty(window, "WebSocket", { get: () => Native, set() {} });
+  },
+  "throws on it": () => {
+    const Native = WebSocket;
+    Object.defineProperty(window, "WebSocket", {
+      get: () => Native,
+      set() {
+        throw new Error("not replaceable");
+      },
+    });
+  },
+};
+
+for (const [how, script] of Object.entries(UNREPLACEABLE)) {
+  test(`nothing is sent when WebSocket cannot be replaced: it ${how}`, async (t) => {
+    const password = "secret password";
+    const { page, received, says } = await open(t, password, script);
+    await signIn(page, password);
+    await says(NOT_SENT);
+    const r = await received();
+    assert.equal(r.picture.length, 0);
+    assert.equal(r.connected, false);
+    const everything = Buffer.concat([r.rpc, r.control, r.picture]);
+    for (const encoding of ["utf8", "utf16le"]) assert.ok(!everything.includes(Buffer.from(password, encoding)), encoding);
   });
-  await signIn(page, password);
-  await says(NOT_SENT);
-  const r = await received();
-  assert.equal(r.picture.length, 0);
-  assert.equal(r.connected, false);
-  const everything = Buffer.concat([r.rpc, r.control, r.picture]);
-  for (const encoding of ["utf8", "utf16le"]) assert.ok(!everything.includes(Buffer.from(password, encoding)), encoding);
-});
+}
 
 test("nothing is sent to an address the page did not expect", async (t) => {
   const { page, received, says } = await open(t, "secret password", () => {
