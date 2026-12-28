@@ -280,6 +280,30 @@ for (const [outcome, password] of [["succeeds", "secret password"], ["fails", "w
   });
 }
 
+test("a Cancel during sign-in does not hide that the connection went around the blanking", async (t) => {
+  const { page, says } = await open(t, "secret password", () => {
+    const Native = WebSocket;
+    // Cancels as soon as IronRDP has its socket, which is not the page's replacement.
+    const Cancels = class extends Native {
+      constructor(address, protocols) {
+        super(address, protocols);
+        if (this.url.includes("/rdp/")) document.querySelector("button.danger").click();
+      }
+    };
+    let current = Native;
+    Object.defineProperty(window, "WebSocket", {
+      get: () => current,
+      set(value) {
+        current = value;
+        // In place while the page checks, and gone before IronRDP looks.
+        if (value !== Native) queueMicrotask(() => (current = Cancels));
+      },
+    });
+  });
+  await signIn(page, "wrong password");
+  await says(MAY_HAVE_SENT);
+});
+
 test("a picture connection that cannot be made is not blamed on the blanking", async (t) => {
   const { page, says } = await open(t, "secret password", () => {
     const parse = JSON.parse;
@@ -298,11 +322,11 @@ test("Cancel while the desktop is being asked for opens no connection", async (t
   const sockets = [];
   page.on("websocket", (socket) => sockets.push(socket.url()));
   let release;
-  const asked = new Promise((arrived) => {
-    void page.route(/\/StartPrivateDesktop$/, (route) => {
-      release = () => route.continue();
-      arrived();
-    });
+  let arrived;
+  const asked = new Promise((resolve) => (arrived = resolve));
+  await page.route(/\/StartPrivateDesktop$/, (route) => {
+    release = () => route.continue();
+    arrived();
   });
   await signIn(page, "secret password");
   await asked;

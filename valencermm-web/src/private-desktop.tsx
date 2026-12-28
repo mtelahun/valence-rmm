@@ -308,6 +308,9 @@ function PrivateDesktop({ endpointId }: { endpointId: string }) {
         .build();
       const blanking = blankSends(url, blanker, (socket) => (picture = socket), () => stop(NOT_BLANKED), () => stop(NOT_SENT));
       if (!blanking.inPlace) return stop(NOT_SENT);
+      // IronRDP makes its socket before anything else can happen, so only a Cancel from before this
+      // call can have stopped the attempt before there was one.
+      const stopped = endAsked;
       try {
         const session = await ui.connect(config).finally(blanking.restore);
         if (!blanker.blanked) return stop(MAY_HAVE_SENT);
@@ -324,7 +327,7 @@ function PrivateDesktop({ endpointId }: { endpointId: string }) {
         const { open, sent, refused } = blanking.seen;
         // A socket that never opened is a network failure. With none at all, IronRDP went another
         // way, unless the page stopped the attempt first.
-        const around = picture ? open && !sent : !endAsked && !done;
+        const around = picture ? open && !sent : !stopped;
         if (!blanker.blanked && !refused && around) return stop(MAY_HAVE_SENT);
         const kind = (e as Partial<IronError>).kind?.();
         fail(kind === WRONG_PASSWORD || kind === LOGON_FAILURE ? NOT_ACCEPTED : LOST);
