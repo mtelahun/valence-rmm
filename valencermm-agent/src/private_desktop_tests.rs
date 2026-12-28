@@ -137,6 +137,27 @@ struct People {
     notice_fails: bool,
     shown: Mutex<Vec<(Vec<String>, String)>>,
     asked: Mutex<Vec<Vec<String>>>,
+    /// While set, listing the people or telling them does not return, and `waiting` counts it.
+    hold_list: AtomicBool,
+    hold_notify: AtomicBool,
+    waiting: AtomicUsize,
+}
+
+impl People {
+    async fn pause(&self, held: &AtomicBool) {
+        if held.load(Ordering::SeqCst) {
+            self.waiting.fetch_add(1, Ordering::SeqCst);
+            while held.load(Ordering::SeqCst) {
+                sleep(Duration::from_millis(5)).await;
+            }
+        }
+    }
+
+    async fn waits(&self) {
+        while self.waiting.load(Ordering::SeqCst) == 0 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    }
 }
 
 fn ids(people: &[Person]) -> Vec<String> {
@@ -145,9 +166,11 @@ fn ids(people: &[Person]) -> Vec<String> {
 
 impl Notices for Arc<People> {
     async fn signed_in(&self) -> anyhow::Result<Vec<Person>> {
+        self.pause(&self.hold_list).await;
         Ok(self.signed_in.lock().unwrap().clone())
     }
     async fn notify(&self, people: &[Person], text: &str) -> anyhow::Result<()> {
+        self.pause(&self.hold_notify).await;
         anyhow::ensure!(!self.notice_fails, "broken");
         self.shown.lock().unwrap().push((ids(people), text.into()));
         Ok(())
@@ -1229,4 +1252,41 @@ async fn a_session_found_late_by_a_dropped_call_is_not_signed_out() {
     late_look(&rig).await;
     assert_eq!(rig.desktops.load()[0].session, 5);
     assert!(rig.windows.signed_out.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_call_over_before_the_people_are_told_tells_nobody() {
+    let rig = rig(|_, p| {
+        p.signed_in = Mutex::new(vec![person(3)]);
+        p.hold_list = AtomicBool::new(true);
+    })
+    .await;
+    let call = rig.open(request_for("carol"));
+    rig.people.waits().await;
+    drop(call.from);
+    rig.people.hold_list.store(false, Ordering::SeqCst);
+    call.serving.await.unwrap();
+    assert!(rig.people.shown.lock().unwrap().is_empty());
+    assert_eq!(rig.connections.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_call_over_while_the_people_are_told_says_nothing_was_opened() {
+    let rig = rig(|_, p| {
+        p.signed_in = Mutex::new(vec![person(3)]);
+        p.hold_notify = AtomicBool::new(true);
+    })
+    .await;
+    let call = rig.open(request_for("carol"));
+    rig.people.waits().await;
+    drop(call.from);
+    rig.people.hold_notify.store(false, Ordering::SeqCst);
+    call.serving.await.unwrap();
+    let shown = rig.people.shown.lock().unwrap().clone();
+    assert_eq!(shown.len(), 2, "{shown:?}");
+    assert!(shown[0].1.starts_with("ann opened a separate desktop "));
+    let not_opened = "The separate desktop that ann was about to open was not opened. \
+                      Nobody connected.";
+    assert_eq!(shown[1], (vec!["3".to_string()], not_opened.to_string()));
+    assert_eq!(rig.connections.load(Ordering::SeqCst), 0);
 }

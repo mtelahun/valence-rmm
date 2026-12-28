@@ -520,7 +520,7 @@ rpc StartPrivateDesktop(StartPrivateDesktopRequest) returns (StartPrivateDesktop
 - **Idle:** 30 minutes without input once signed in, from the session's `LastInputTime`.
 - Someone signs in or unlocks at the screen of a Windows 10 or 11 computer: end with `person_returned`.
 
-**Notices.** Start: `<username> opened a separate desktop on this computer through ValenceRMM at <time>. They cannot see your screen.` End: `The separate desktop opened by <username> ended at <time>.` Nobody sees a banner, because nobody's own screen is shown.
+**Notices.** Start: `<username> opened a separate desktop on this computer through ValenceRMM at <time>. They cannot see your screen.` End: `The separate desktop opened by <username> ended at <time>.` A call already over when the people signed in have been listed gets no Notice and connects nowhere. A call that ends while they are being told sends them `The separate desktop that <username> was about to open was not opened. Nobody connected.` in place of the end Notice. Nobody sees a banner, because nobody's own screen is shown.
 
 ## Part B: audit
 

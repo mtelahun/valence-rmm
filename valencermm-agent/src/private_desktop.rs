@@ -529,11 +529,25 @@ impl<W: Windows> Desktops<W> {
              They cannot see your screen.",
             now()
         );
-        let mut told = vec![];
-        if let Err(e) = notify_new(&others, &mut told, &opened).await {
-            eprintln!("Private Desktop refused: {e:#}");
-            return send_end(&tx, Reason::NoticeFailed, false).await;
-        }
+        // Not `notify_new`: nobody is told of a call that was over while they were being listed.
+        let telling = async {
+            let people = others.signed_in().await?;
+            if tx.is_closed() {
+                return Ok(None);
+            }
+            if !people.is_empty() {
+                others.notify(&people, &opened).await?;
+            }
+            anyhow::Ok(Some(people))
+        };
+        let mut told = match telling.await {
+            Ok(Some(told)) => told,
+            Ok(None) => return,
+            Err(e) => {
+                eprintln!("Private Desktop refused: {e:#}");
+                return send_end(&tx, Reason::NoticeFailed, false).await;
+            }
+        };
         let mut users: Vec<_> = told.iter().map(|p| &p.user).collect();
         users.sort_unstable();
         users.dedup();
@@ -541,7 +555,8 @@ impl<W: Windows> Desktops<W> {
             people_notified: users.len() as u32,
             user: req.account.clone(),
         };
-        if tx.send(message(FromAgent::Started(start))).await.is_ok() {
+        let started = tx.send(message(FromAgent::Started(start))).await.is_ok();
+        if started {
             let new_people = async {
                 loop {
                     sleep(NEW_PEOPLE_EVERY).await;
@@ -563,10 +578,17 @@ impl<W: Windows> Desktops<W> {
             }
         }
         drop(tx);
-        let text = format!(
-            "The separate desktop opened by {operator} ended at {}.",
-            now()
-        );
+        let text = if started {
+            format!(
+                "The separate desktop opened by {operator} ended at {}.",
+                now()
+            )
+        } else {
+            format!(
+                "The separate desktop that {operator} was about to open was not opened. \
+                 Nobody connected."
+            )
+        };
         if let Err(e) = notify_end(&others, &told, &text).await {
             eprintln!("cannot tell that a Private Desktop ended: {e:#}");
         }
