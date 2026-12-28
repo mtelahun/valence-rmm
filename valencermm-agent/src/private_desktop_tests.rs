@@ -328,6 +328,11 @@ impl Rig {
         self.windows.sessions.lock().unwrap().push(session);
     }
 
+    fn change(&self, id: u32, change: impl FnOnce(&mut Session)) {
+        let mut sessions = self.windows.sessions.lock().unwrap();
+        change(sessions.iter_mut().find(|s| s.id == id).unwrap());
+    }
+
     /// Carol's desktop, up to a relay whose session has been identified as `id`.
     async fn relaying(&self, id: u32) -> Call {
         let mut call = self.open(request_for("carol"));
@@ -1033,7 +1038,7 @@ async fn end_signs_out_and_says_whether_windows_confirmed() {
     rig.desktops.update(|e| e.push(entry.clone()));
     tokio::time::pause();
     let desktops = rig.desktops.clone();
-    let signing = tokio::spawn(async move { desktops.sign_out(&entry).await });
+    let signing = tokio::spawn(async move { desktops.sign_out(&entry, false).await });
     tokio::task::yield_now().await;
     tokio::time::advance(SIGN_OUT_WITHIN + Duration::from_secs(1)).await;
     assert!(!signing.await.unwrap());
@@ -1125,7 +1130,7 @@ async fn a_session_that_is_no_longer_the_remembered_one_is_left_alone() {
         let rig = rig(|_, _| {}).await;
         rig.add(changed);
         rig.desktops.update(|e| e.push(remembered()));
-        assert!(!rig.desktops.sign_out(&remembered()).await);
+        assert!(!rig.desktops.sign_out(&remembered(), false).await);
         rig.desktops.update(|e| e.push(remembered()));
         rig.desktops.sweep().await;
         assert!(rig.windows.signed_out.lock().unwrap().is_empty());
@@ -1166,6 +1171,8 @@ async fn ended_before_identified(rig: &Rig) {
     // The abandoned watch's list and the late look's.
     rig.windows.waiting(2).await;
     assert!(rig.windows.signed_out.lock().unwrap().is_empty());
+    // Windows shows the Agent's own disconnect.
+    rig.change(5, |s| s.connected = false);
 }
 
 /// Releases the held list and waits for the late look and what follows it.
@@ -1198,6 +1205,7 @@ async fn a_late_look_that_then_fails_still_signs_out() {
     assert!(!call.ends_unanswered().await.0.signed_out);
     tokio::time::resume();
     rig.windows.waiting(2).await;
+    rig.change(5, |s| s.connected = false);
     late_look(&rig).await;
     assert_eq!(*rig.windows.signed_out.lock().unwrap(), [5]);
 }
@@ -1206,7 +1214,9 @@ async fn a_late_look_that_then_fails_still_signs_out() {
 async fn a_session_connected_to_since_the_late_look_is_left_alone() {
     let rig = rig(|_, _| {}).await;
     ended_before_identified(&rig).await;
+    // Somebody connected and left again.
     let since = Session {
+        connected: false,
         connected_at: windows_session(5, "S-carol").connected_at + 1,
         ..windows_session(5, "S-carol")
     };
@@ -1215,6 +1225,17 @@ async fn a_session_connected_to_since_the_late_look_is_left_alone() {
     late_look(&rig).await;
     assert!(rig.windows.signed_out.lock().unwrap().is_empty());
     assert!(rig.desktops.load().is_empty());
+}
+
+#[tokio::test]
+async fn a_session_connected_to_before_the_late_look_is_left_alone() {
+    let rig = rig(|_, _| {}).await;
+    ended_before_identified(&rig).await;
+    let since = windows_session(5, "S-carol").connected_at + 1;
+    rig.change(5, |s| (s.connected, s.connected_at) = (true, since));
+    late_look(&rig).await;
+    assert!(rig.windows.signed_out.lock().unwrap().is_empty());
+    assert_eq!(rig.desktops.load()[0].connected_at, since);
 }
 
 #[tokio::test]
@@ -1249,6 +1270,7 @@ async fn a_session_found_late_by_a_dropped_call_is_not_signed_out() {
     tokio::time::resume();
     assert!(rig.desktops.load().is_empty());
     rig.windows.waiting(2).await;
+    rig.change(5, |s| s.connected = false);
     late_look(&rig).await;
     assert_eq!(rig.desktops.load()[0].session, 5);
     assert!(rig.windows.signed_out.lock().unwrap().is_empty());

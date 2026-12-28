@@ -887,7 +887,7 @@ impl<W: Windows> Desktops<W> {
                 .into_iter()
                 .find(|e| Some((e.session, e.signed_in)) == session)
             {
-                signed_out = self.sign_out(&entry).await;
+                signed_out = self.sign_out(&entry, false).await;
             }
         }
         (end, signed_out)
@@ -947,8 +947,8 @@ impl<W: Windows> Desktops<W> {
     }
 
     /// The desktop ends before its session was identified: whatever it opened is still checked
-    /// and remembered, after the end if Windows takes longer to answer. Then it is also signed
-    /// out here if the end was **End**, and the second value returned is true.
+    /// and remembered, after the end if Windows takes longer to answer. The second value returned
+    /// is true then, and an **End** is carried out here.
     async fn last_look(
         self: &Arc<Self>,
         before: Before,
@@ -977,7 +977,7 @@ impl<W: Windows> Desktops<W> {
             // Refused once the wait is over: exactly then the sign-out is this task's.
             if looked.send(found).is_err() && end == End::SignOut {
                 if let Some(entry) = own {
-                    desktops.sign_out(&entry).await;
+                    desktops.sign_out(&entry, true).await;
                 }
             }
         });
@@ -1110,15 +1110,19 @@ impl<W: Windows> Desktops<W> {
     }
 
     /// Signs the remembered session out, if it is still the one remembered and nobody else has
-    /// connected to it. Whether Windows confirmed it.
-    async fn sign_out(&self, entry: &Entry) -> bool {
+    /// connected to it. Whether Windows confirmed it. `late`: the Agent closed its own connection
+    /// some time ago, so a session still connected may be somebody's and stays remembered.
+    async fn sign_out(&self, entry: &Entry, late: bool) -> bool {
         let signing = async {
             let sessions = self.sessions().await?;
-            if !sessions
+            let Some(session) = sessions
                 .iter()
-                .any(|s| entry.same(s) && s.connected_at == entry.connected_at)
-            {
+                .find(|s| entry.same(s) && s.connected_at == entry.connected_at)
+            else {
                 self.forget(entry);
+                return Ok(false);
+            };
+            if late && session.connected {
                 return Ok(false);
             }
             let id = entry.session;
@@ -1176,7 +1180,7 @@ impl<W: Windows> Desktops<W> {
             if !entry.same(s) || s.connected_at != entry.connected_at {
                 self.forget(&entry);
             } else if s.disconnected_for.is_some_and(|d| d >= DISCONNECTED) {
-                self.sign_out(&entry).await;
+                self.sign_out(&entry, false).await;
             }
         }
     }
