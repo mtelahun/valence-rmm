@@ -21,7 +21,7 @@ use rustls::{DigitallySignedStruct, SignatureScheme};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, MutexGuard};
+use tokio::sync::{mpsc, OwnedMutexGuard};
 use tokio::time::{sleep, sleep_until, timeout, Instant};
 use tokio_rustls::client::TlsStream;
 use tokio_stream::wrappers::ReceiverStream;
@@ -53,6 +53,11 @@ const SESSION_WITHIN: Duration = Duration::from_secs(60);
 const LOOK_EVERY: Duration = Duration::from_millis(500);
 /// Before the last look for the session: Windows may still be signing in.
 const SETTLE: Duration = Duration::from_secs(2);
+/// How long the end waits for that last look. With `SETTLE` and `SIGN_OUT_WITHIN` it stays below
+/// the 40 seconds the Server waits.
+const LAST_LOOK_WITHIN: Duration = Duration::from_secs(5);
+/// How long Windows may take to list its sessions. It gives up on a sign-in after 60 seconds.
+const LIST_WITHIN: Duration = Duration::from_secs(90);
 const IDLE: Duration = Duration::from_secs(30 * 60);
 /// A disconnected session is signed out after this.
 const DISCONNECTED: Duration = Duration::from_secs(60 * 60);
@@ -196,7 +201,7 @@ pub struct Desktops<W> {
     memory: Mutex<()>,
     live: Mutex<(u64, HashMap<u64, Claim>)>,
     /// Held from connecting until the session is identified, one desktop at a time.
-    connecting: tokio::sync::Mutex<()>,
+    connecting: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// One desktop's place in `Desktops::live`.
@@ -221,8 +226,8 @@ struct Others<W, N> {
 
 impl<W: Windows, N: Notices> Notices for Others<W, N> {
     async fn signed_in(&self) -> anyhow::Result<Vec<Person>> {
-        let mut people = self.notices.signed_in().await?;
-        let sessions = self.desktops.windows.sessions()?;
+        let mut people = timeout(LIST_WITHIN, self.notices.signed_in()).await??;
+        let sessions = self.desktops.sessions().await?;
         let live = self.desktops.live.lock().unwrap();
         let opened = live.1.get(&self.key).and_then(|c| c.session);
         let theirs: Vec<String> = sessions
@@ -426,6 +431,7 @@ struct Before {
     /// The Operator's own remembered ones.
     own: Vec<SignIn>,
     sid: String,
+    operator: String,
 }
 
 impl<W: Windows> Desktops<W> {
@@ -435,8 +441,25 @@ impl<W: Windows> Desktops<W> {
             file: state_dir.join(FILE),
             memory: Mutex::default(),
             live: Mutex::default(),
-            connecting: tokio::sync::Mutex::default(),
+            connecting: Arc::default(),
         })
+    }
+
+    /// Asks Windows outside the relay's task: it may not answer before the client has, and only
+    /// the relay brings the client's answer. The call goes on when nobody waits for it any more,
+    /// so it must change nothing of the Agent's.
+    async fn aside<T: Send + 'static>(
+        &self,
+        call: impl FnOnce(&W) -> anyhow::Result<T> + Send + 'static,
+    ) -> anyhow::Result<T> {
+        let windows = self.windows.clone();
+        tokio::task::spawn_blocking(move || call(&windows)).await?
+    }
+
+    async fn sessions(&self) -> anyhow::Result<Vec<Session>> {
+        timeout(LIST_WITHIN, self.aside(|w| w.sessions()))
+            .await
+            .context("Windows did not list its sessions")?
     }
 
     /// Opens the call for the desktop the Server asked for and runs it to its end.
@@ -558,7 +581,7 @@ impl<W: Windows> Desktops<W> {
         notices: N,
         key: u64,
     ) -> Result<Others<W, N>, Reason> {
-        let before = self.check(req, key)?;
+        let before = self.check(req, key).await?;
         let others = Others {
             notices,
             desktops: self.clone(),
@@ -596,7 +619,7 @@ impl<W: Windows> Desktops<W> {
 
     /// The start checks, in their order. What cannot be told never passes. Takes the account for
     /// this desktop, and returns what is there now.
-    fn check(&self, req: &RemoteDesktopRequest, key: u64) -> Result<Before, Reason> {
+    async fn check(&self, req: &RemoteDesktopRequest, key: u64) -> Result<Before, Reason> {
         let refused = |reason: Reason| {
             move |e: anyhow::Error| {
                 eprintln!("Private Desktop refused: {e:#}");
@@ -615,15 +638,16 @@ impl<W: Windows> Desktops<W> {
         if name.is_empty() || name.chars().count() > 256 || name.chars().any(hidden) {
             return Err(Reason::UnknownAccount);
         }
-        let sid = match self.windows.lookup(name) {
+        let account = name.clone();
+        let sid = match self.aside(move |w| w.lookup(&account)).await {
             Ok(Some(Account { sid, user: true })) => sid,
             Ok(_) => return Err(Reason::UnknownAccount),
             Err(e) => return Err(refused(Reason::UnknownAccount)(e)),
         };
 
         let sessions = self
-            .windows
             .sessions()
+            .await
             .map_err(refused(Reason::AccountInUse))?;
         let entries = self.load();
         let mut live = self.live.lock().unwrap();
@@ -676,12 +700,17 @@ impl<W: Windows> Desktops<W> {
                 session: None,
             },
         );
-        Ok(Before { sessions, own, sid })
+        Ok(Before {
+            sessions,
+            own,
+            sid,
+            operator: req.operator_id.clone(),
+        })
     }
 
     /// Everything after `Started`. Also whether the session was signed out.
     async fn relay(
-        &self,
+        self: &Arc<Self>,
         req: &RemoteDesktopRequest,
         inbound: &mut (impl Stream<Item = Result<RemoteDesktopToAgent, Status>> + Unpin),
         tx: &mpsc::Sender<RemoteDesktopFromAgent>,
@@ -722,11 +751,11 @@ impl<W: Windows> Desktops<W> {
         };
 
         // One at a time from here until the session is identified.
-        let (mut gate, waited) = match self.connecting.try_lock() {
+        let (mut gate, waited) = match self.connecting.clone().try_lock_owned() {
             Ok(gate) => (Some(gate), false),
             Err(_) => loop {
                 tokio::select! {
-                    gate = self.connecting.lock() => break (Some(gate), true),
+                    gate = self.connecting.clone().lock_owned() => break (Some(gate), true),
                     said = inbound.next() => {
                         if let Some(end) = not_input(said) {
                             return (end, false);
@@ -739,19 +768,19 @@ impl<W: Windows> Desktops<W> {
         };
         let by = if waited { Instant::now() } else { started } + SESSION_WITHIN;
 
-        let before = match self.check(req, place.key) {
-            Ok(before) => before,
-            Err(reason) => return (End::Reason(reason), false),
-        };
-        let port = match self.windows.rdp_port() {
-            Ok(port) => port,
-            Err(e) => {
-                eprintln!("Private Desktop failed: {e:#}");
-                return (failed, false);
-            }
-        };
         let connected = {
-            let connecting = connect(port, &x224);
+            let connecting = async {
+                let before = self.check(req, place.key).await.map_err(End::Reason)?;
+                let connected = match self.windows.rdp_port() {
+                    Ok(port) => connect(port, &x224).await,
+                    Err(e) => Err(e),
+                };
+                let (tls, response) = connected.map_err(|e| {
+                    eprintln!("Private Desktop could not connect: {e:#}");
+                    failed
+                })?;
+                Ok((before, tls, response))
+            };
             tokio::pin!(connecting);
             loop {
                 tokio::select! {
@@ -767,12 +796,9 @@ impl<W: Windows> Desktops<W> {
                 }
             }
         };
-        let (tls, response) = match connected {
+        let (before, tls, response) = match connected {
             Ok(connected) => connected,
-            Err(e) => {
-                eprintln!("Private Desktop could not connect: {e:#}");
-                return (failed, false);
-            }
+            Err(end) => return (end, false),
         };
 
         let (mut from_windows, mut to_windows) = tokio::io::split(tls);
@@ -827,7 +853,7 @@ impl<W: Windows> Desktops<W> {
         drop((from_windows, to_windows));
 
         if let Some(gate) = gate {
-            end = self.last_look(&before, place, end, gate).await;
+            end = self.last_look(before, place.key, end, gate).await;
         }
         let mut signed_out = false;
         if end == End::SignOut {
@@ -848,16 +874,20 @@ impl<W: Windows> Desktops<W> {
         &self,
         before: &Before,
         place: &Place<'_, W>,
-        gate: &mut Option<MutexGuard<'_, ()>>,
+        gate: &mut Option<OwnedMutexGuard<()>>,
         by: Instant,
     ) -> End {
         let mut since = Instant::now();
         loop {
             sleep(LOOK_EVERY).await;
             if gate.is_some() {
-                match self.look(before, place) {
-                    Ok(Found::Nothing) if Instant::now() < by => {}
-                    Ok(Found::Nothing) => return End::Reason(Reason::SignInFailed),
+                let found = tokio::select! {
+                    found = self.look(before, place.key) => found,
+                    // Also when Windows does not answer.
+                    _ = sleep_until(by) => return End::Reason(Reason::SignInFailed),
+                };
+                match found {
+                    Ok(Found::Nothing) => {}
                     Ok(Found::Ours) => {
                         *gate = None;
                         since = Instant::now();
@@ -872,7 +902,7 @@ impl<W: Windows> Desktops<W> {
                 continue;
             }
             let id = self.live.lock().unwrap().1[&place.key].session;
-            let sessions = match self.windows.sessions() {
+            let sessions = match self.sessions().await {
                 Ok(sessions) => sessions,
                 Err(e) => {
                     eprintln!("ending a Private Desktop: {e:#}");
@@ -892,39 +922,42 @@ impl<W: Windows> Desktops<W> {
     }
 
     /// The desktop ends before its session was identified: whatever it opened is still checked
-    /// and remembered.
+    /// and remembered, after the end if Windows takes longer to answer.
     async fn last_look(
-        &self,
-        before: &Before,
-        place: &Place<'_, W>,
+        self: &Arc<Self>,
+        before: Before,
+        key: u64,
         end: End,
-        _gate: MutexGuard<'_, ()>,
+        gate: OwnedMutexGuard<()>,
     ) -> End {
         // Found already, and it was not to be.
         if end == End::Reason(Reason::AccountInUse) {
             return end;
         }
-        sleep(SETTLE).await;
-        match self.look(before, place) {
+        let desktops = self.clone();
+        let looking = tokio::spawn(async move {
+            let _gate = gate;
+            sleep(SETTLE).await;
+            desktops.look(&before, key).await.inspect_err(|e| {
+                eprintln!("cannot check the session of a Private Desktop: {e:#}");
+            })
+        });
+        match timeout(SETTLE + LAST_LOOK_WITHIN, looking).await {
             // **End** still signs out what is the Operator's.
-            Ok(Found::Another) if end != End::SignOut => End::Reason(Reason::AccountInUse),
+            Ok(Ok(Ok(Found::Another))) if end != End::SignOut => End::Reason(Reason::AccountInUse),
             // Windows closed the connection before any session appeared.
-            Ok(Found::Nothing) if end == End::Reason(Reason::PersonLeft) => {
+            Ok(Ok(Ok(Found::Nothing))) if end == End::Reason(Reason::PersonLeft) => {
                 End::Reason(Reason::SignInFailed)
             }
-            Ok(_) => end,
-            Err(e) => {
-                eprintln!("cannot check the session of a Private Desktop: {e:#}");
-                end
-            }
+            _ => end,
         }
     }
 
     /// Judges every session connected to since `before`: the desktop's own is remembered, any
-    /// other disconnected.
-    fn look(&self, before: &Before, place: &Place<'_, W>) -> anyhow::Result<Found> {
+    /// other disconnected. Only the list is waited for, so the judgement is never cut short.
+    async fn look(&self, before: &Before, key: u64) -> anyhow::Result<Found> {
         let mut found = Found::Nothing;
-        for s in self.windows.sessions()? {
+        for s in self.sessions().await? {
             let was = before
                 .sessions
                 .iter()
@@ -943,17 +976,17 @@ impl<W: Windows> Desktops<W> {
                 found = Found::Another;
                 continue;
             }
-            let mut live = self.live.lock().unwrap();
-            let claim = live.1.get_mut(&place.key).context("no claim")?;
-            claim.session = Some(s.sign_in());
+            // None once the desktop has ended.
+            if let Some(claim) = self.live.lock().unwrap().1.get_mut(&key) {
+                claim.session = Some(s.sign_in());
+            }
             let entry = Entry {
                 session: s.id,
                 signed_in: s.signed_in,
                 connected_at: s.connected_at,
                 sid: before.sid.clone(),
-                operator: claim.operator.clone(),
+                operator: before.operator.clone(),
             };
-            drop(live);
             self.update(|entries| {
                 entries.retain(|e| e.session != entry.session);
                 entries.push(entry);
@@ -1004,32 +1037,27 @@ impl<W: Windows> Desktops<W> {
     /// Signs the remembered session out, if it is still the one remembered and nobody else has
     /// connected to it. Whether Windows confirmed it.
     async fn sign_out(&self, entry: &Entry) -> bool {
-        let sessions = match self.windows.sessions() {
-            Ok(sessions) => sessions,
-            Err(e) => {
-                eprintln!("cannot sign a Private Desktop out: {e:#}");
-                return false;
-            }
-        };
-        if !sessions
-            .iter()
-            .any(|s| entry.same(s) && s.connected_at == entry.connected_at)
-        {
-            self.forget(entry);
-            return false;
-        }
-        let (windows, id) = (self.windows.clone(), entry.session);
-        let signing = tokio::task::spawn_blocking(move || windows.sign_out(id));
-        match timeout(SIGN_OUT_WITHIN, signing).await {
-            Ok(Ok(Ok(()))) => {
+        let signing = async {
+            let sessions = self.sessions().await?;
+            if !sessions
+                .iter()
+                .any(|s| entry.same(s) && s.connected_at == entry.connected_at)
+            {
                 self.forget(entry);
-                true
+                return Ok(false);
             }
-            Ok(Ok(Err(e))) => {
+            let id = entry.session;
+            self.aside(move |w| w.sign_out(id)).await?;
+            self.forget(entry);
+            anyhow::Ok(true)
+        };
+        match timeout(SIGN_OUT_WITHIN, signing).await {
+            Ok(Ok(signed_out)) => signed_out,
+            Ok(Err(e)) => {
                 eprintln!("cannot sign a Private Desktop out: {e:#}");
                 false
             }
-            Ok(Err(_)) | Err(_) => {
+            Err(_) => {
                 eprintln!("Windows did not confirm a Private Desktop's sign-out");
                 false
             }
@@ -1047,7 +1075,7 @@ impl<W: Windows> Desktops<W> {
         if entries.is_empty() {
             return;
         }
-        let sessions = match self.windows.sessions() {
+        let sessions = match self.sessions().await {
             Ok(sessions) => sessions,
             Err(e) => {
                 eprintln!("cannot look after Private Desktops: {e:#}");

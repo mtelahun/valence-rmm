@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
@@ -45,6 +45,36 @@ struct Fake {
     disconnected: Mutex<Vec<u32>>,
     signed_out: Mutex<Vec<u32>>,
     sign_out: Mutex<SignOut>,
+    /// While set, a list of the sessions does not return, and `listing` counts those waiting.
+    held: AtomicBool,
+    listing: AtomicUsize,
+    /// A list was held for longer than `HELD_AT_MOST`.
+    overdue: AtomicBool,
+}
+
+/// In real time, so that a relay that waits for the list fails the test instead of hanging it.
+const HELD_AT_MOST: Duration = Duration::from_secs(5);
+
+impl Fake {
+    /// Holds the lists from now on, and returns once `count` of them wait.
+    async fn hold(&self, count: usize) {
+        self.held.store(true, Ordering::SeqCst);
+        self.waiting(count).await;
+    }
+
+    async fn waiting(&self, count: usize) {
+        while self.listing.load(Ordering::SeqCst) < count {
+            assert!(!self.overdue.load(Ordering::SeqCst), "the list held all up");
+            sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Lets the lists return. None may have been waited for until now.
+    fn release(&self) {
+        let overdue = self.overdue.load(Ordering::SeqCst);
+        self.held.store(false, Ordering::SeqCst);
+        assert!(!overdue, "the list held all up");
+    }
 }
 
 impl Windows for Arc<Fake> {
@@ -56,6 +86,17 @@ impl Windows for Arc<Fake> {
         Ok(account(name))
     }
     fn sessions(&self) -> anyhow::Result<Vec<Session>> {
+        if self.held.load(Ordering::SeqCst) {
+            self.listing.fetch_add(1, Ordering::SeqCst);
+            let from = std::time::Instant::now();
+            while self.held.load(Ordering::SeqCst) {
+                if from.elapsed() > HELD_AT_MOST {
+                    self.overdue.store(true, Ordering::SeqCst);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
         Ok(self.sessions.lock().unwrap().clone())
     }
     fn session_host(&self) -> anyhow::Result<bool> {
@@ -296,6 +337,21 @@ impl Call {
                 e.signed_out
             }
             other => panic!("{reason:?} expected, not {other:?}"),
+        }
+    }
+
+    /// Its end while Windows does not answer, and after how many seconds. Pauses the time, which
+    /// does not advance by itself during a blocking call.
+    async fn ends_unanswered(&mut self) -> (Ended, u64) {
+        tokio::time::pause();
+        let began = Instant::now();
+        loop {
+            match self.from.try_recv().map(|m| m.message) {
+                Ok(Some(FromAgent::Ended(ended))) => return (ended, began.elapsed().as_secs()),
+                Ok(other) => panic!("an end expected, not {other:?}"),
+                Err(_) => tokio::time::advance(Duration::from_secs(1)).await,
+            }
+            assert!(began.elapsed().as_secs() < 300, "it does not end");
         }
     }
 
@@ -699,6 +755,84 @@ async fn the_second_desktop_waits_for_the_first_session() {
     rig.add(windows_session(5, "S-carol"));
     second.output().await;
     assert_eq!(rig.connections.load(Ordering::SeqCst), 2);
+    rig.add(windows_session(6, "S-bob"));
+    rig.identified(6).await;
+    assert!(rig.windows.disconnected.lock().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_relay_goes_on_while_windows_does_not_list_its_sessions() {
+    let rig = rig(|w, _| w.host = true).await;
+    let mut running = rig.relaying(5).await;
+    let mut signing_in = rig.open(request_for("bob"));
+    signing_in.answered().await;
+    rig.windows.hold(2).await;
+    // Windows lists nothing until it has the client's answer.
+    for call in [&mut signing_in, &mut running] {
+        call.input(b"answer").await;
+        assert_eq!(call.output().await, b"answer");
+    }
+    rig.add(windows_session(6, "S-bob"));
+    rig.windows.release();
+    rig.identified(6).await;
+}
+
+#[tokio::test]
+async fn the_sign_in_limit_holds_when_windows_never_lists_its_sessions() {
+    let rig = rig(|_, _| {}).await;
+    let mut call = rig.open(request_for("carol"));
+    call.answered().await;
+    rig.windows.hold(1).await;
+    let (ended, after) = call.ends_unanswered().await;
+    assert_eq!(ended.reason(), Reason::SignInFailed);
+    assert!((55..=70).contains(&after), "{after}");
+    call.serving.await.unwrap();
+    assert!(rig.desktops.live.lock().unwrap().1.is_empty());
+    // What it opened is still remembered, and is no claim.
+    rig.add(windows_session(5, "S-carol"));
+    rig.windows.release();
+    rig.identified(5).await;
+    assert!(rig.desktops.live.lock().unwrap().1.is_empty());
+}
+
+#[tokio::test]
+async fn end_is_answered_when_windows_never_lists_its_sessions() {
+    let rig = rig(|_, _| {}).await;
+    let mut call = rig.relaying(5).await;
+    rig.windows.hold(1).await;
+    call.send(ToAgent::End(true)).await;
+    let (ended, after) = call.ends_unanswered().await;
+    assert!(!ended.signed_out);
+    // The Server waits 40 seconds.
+    assert!(after < 40, "{after}");
+    rig.windows.release();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_given_up_during_its_checks_leaves_no_claim() {
+    // At the first checks, and at those before connecting.
+    for started in [false, true] {
+        let rig = rig(|_, _| {}).await;
+        let mut call;
+        if started {
+            call = rig.open(request_for("carol"));
+            call.started().await;
+            rig.windows.held.store(true, Ordering::SeqCst);
+            call.input(&first_request()).await;
+        } else {
+            rig.windows.held.store(true, Ordering::SeqCst);
+            call = rig.open(request_for("carol"));
+        }
+        rig.windows.waiting(1).await;
+        drop(call.from);
+        call.serving.await.unwrap();
+        assert!(rig.desktops.live.lock().unwrap().1.is_empty());
+        rig.windows.release();
+        // The list returns to nobody.
+        sleep(Duration::from_millis(100)).await;
+        assert!(rig.desktops.live.lock().unwrap().1.is_empty());
+        assert_eq!(rig.connections.load(Ordering::SeqCst), 0);
+    }
 }
 
 #[tokio::test]
