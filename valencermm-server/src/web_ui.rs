@@ -20,6 +20,13 @@ const REMOTE_SHELL_PAGE: &str = "remote-shell.html";
 const REMOTE_SHELL_CSP: &str = "default-src 'self'; style-src 'self' 'unsafe-inline'; \
     frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
+/// The Private Desktop page's own policy: IronRDP is WebAssembly, loads it from a `data:` address,
+/// and injects styles. `'wasm-unsafe-eval'` does not allow JavaScript's `eval`.
+const PRIVATE_DESKTOP_PAGE: &str = "private-desktop.html";
+const PRIVATE_DESKTOP_CSP: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; \
+    style-src 'self' 'unsafe-inline'; connect-src 'self' data:; \
+    frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
+
 const PLACEHOLDER: &str = "<!doctype html><title>ValenceRMM</title><p>The web UI is not built. \
     Run <code>npm ci &amp;&amp; npm run build</code> in <code>valencermm-web/</code> and rebuild the Server.</p>";
 
@@ -61,10 +68,10 @@ pub async fn serve(uri: Uri) -> Response {
     let headers = response.headers_mut();
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(if path == REMOTE_SHELL_PAGE {
-            REMOTE_SHELL_CSP
-        } else {
-            CSP
+        HeaderValue::from_static(match path {
+            REMOTE_SHELL_PAGE => REMOTE_SHELL_CSP,
+            PRIVATE_DESKTOP_PAGE => PRIVATE_DESKTOP_CSP,
+            _ => CSP,
         }),
     );
     headers.insert(
@@ -77,7 +84,7 @@ pub async fn serve(uri: Uri) -> Response {
 #[cfg(test)]
 mod tests {
     #[tokio::test]
-    async fn only_the_remote_shell_page_allows_inline_styles() {
+    async fn only_the_pages_that_need_it_have_a_looser_policy() {
         let csp = |path: &'static str| async move {
             let response = super::serve(path.parse().unwrap()).await;
             response.headers()["content-security-policy"]
@@ -88,8 +95,25 @@ mod tests {
         let page = csp("/remote-shell.html").await;
         assert!(page.contains("style-src 'self' 'unsafe-inline'"));
         assert!(page.starts_with("default-src 'self';") && !page.contains("script-src"));
-        for path in ["/", "/index.html", "/remote-shell", "/assets/x.js"] {
-            assert!(!csp(path).await.contains("unsafe"), "{path}");
+        assert!(!page.contains("wasm-unsafe-eval") && !page.contains("data:"));
+        let page = csp("/private-desktop.html").await;
+        assert_eq!(
+            page,
+            "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; \
+             style-src 'self' 'unsafe-inline'; connect-src 'self' data:; \
+             frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+        );
+        for path in [
+            "/",
+            "/index.html",
+            "/remote-shell",
+            "/private-desktop",
+            "/assets/x.js",
+        ] {
+            let page = csp(path).await;
+            for looser in ["unsafe", "data:", "script-src", "style-src", "connect-src"] {
+                assert!(!page.contains(looser), "{path}: {looser}");
+            }
         }
     }
 }
