@@ -43,6 +43,7 @@ struct Fake {
     host: bool,
     port: u16,
     disconnected: Mutex<Vec<u32>>,
+    disconnect_fails: bool,
     signed_out: Mutex<Vec<u32>>,
     sign_out: Mutex<SignOut>,
     /// While set, a list of the sessions does not return, and `listing` counts those waiting.
@@ -106,6 +107,7 @@ impl Windows for Arc<Fake> {
         Ok(self.port)
     }
     fn disconnect(&self, session: u32) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.disconnect_fails, "broken");
         self.disconnected.lock().unwrap().push(session);
         Ok(())
     }
@@ -304,6 +306,17 @@ impl Rig {
         self.add(windows_session(id, "S-carol"));
         self.identified(id).await;
         call
+    }
+
+    /// The lines of `private-desktops.log`, each without its time.
+    fn recorded(&self) -> Vec<String> {
+        let log = std::fs::read_to_string(self.dir.path().join("private-desktops.log"));
+        let line = |line: &str| {
+            let (time, what) = line.split_once(' ').expect("a time");
+            assert!(time.len() == 20 && time.ends_with('Z'), "{time}");
+            what.to_string()
+        };
+        log.unwrap_or_default().lines().map(line).collect()
     }
 
     async fn identified(&self, id: u32) {
@@ -796,6 +809,54 @@ async fn the_sign_in_limit_holds_when_windows_never_lists_its_sessions() {
 }
 
 #[tokio::test]
+async fn a_disconnect_after_a_late_answer_is_recorded() {
+    let rig = rig(|_, _| {}).await;
+    let log = rig.dir.path().join("private-desktops.log");
+    // Of an earlier run of the Agent.
+    std::fs::write(&log, "2026-01-01T00:00:00Z earlier\n").unwrap();
+    let mut call = rig.open(request_for("carol"));
+    call.answered().await;
+    rig.windows.hold(1).await;
+    let (ended, _) = call.ends_unanswered().await;
+    assert_eq!(ended.reason(), Reason::SignInFailed);
+    assert!(rig.windows.disconnected.lock().unwrap().is_empty());
+    rig.add(windows_session(5, "S-bob"));
+    rig.windows.release();
+    for _ in 0..200 {
+        if rig.recorded().len() > 1 {
+            break;
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(*rig.windows.disconnected.lock().unwrap(), [5]);
+    assert_eq!(rig.recorded(), ["earlier", "disconnected session 5"]);
+}
+
+#[tokio::test]
+async fn a_failed_last_check_is_recorded() {
+    let rig = rig(|w, _| w.disconnect_fails = true).await;
+    let mut call = rig.open(request_for("carol"));
+    call.answered().await;
+    rig.add(windows_session(4, "S-bob"));
+    call.ends(Reason::SignInFailed).await;
+    assert_eq!(
+        rig.recorded(),
+        ["session check failed: cannot disconnect session 4: broken"]
+    );
+}
+
+#[tokio::test]
+async fn an_unwritable_log_does_not_stop_a_disconnect() {
+    let rig = rig(|_, _| {}).await;
+    std::fs::create_dir(rig.dir.path().join("private-desktops.log")).unwrap();
+    let mut call = rig.open(request_for("carol"));
+    call.answered().await;
+    rig.add(windows_session(4, "S-bob"));
+    call.ends(Reason::AccountInUse).await;
+    assert_eq!(*rig.windows.disconnected.lock().unwrap(), [4]);
+}
+
+#[tokio::test]
 async fn end_is_answered_when_windows_never_lists_its_sessions() {
     let rig = rig(|_, _| {}).await;
     let mut call = rig.relaying(5).await;
@@ -897,6 +958,13 @@ async fn a_session_that_was_not_approved_is_disconnected() {
             call.ends(Reason::AccountInUse).await;
             let id = if reconnects { 3 } else { 4 };
             assert_eq!(*rig.windows.disconnected.lock().unwrap(), [id]);
+            assert_eq!(rig.recorded(), [format!("disconnected session {id}")]);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let log = std::fs::metadata(rig.dir.path().join("private-desktops.log")).unwrap();
+                assert_eq!(log.permissions().mode() & 0o777, 0o600);
+            }
             assert!(rig.desktops.load().is_empty());
         }
     }

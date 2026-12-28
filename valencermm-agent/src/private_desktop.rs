@@ -940,6 +940,7 @@ impl<W: Windows> Desktops<W> {
             sleep(SETTLE).await;
             desktops.look(&before, key).await.inspect_err(|e| {
                 eprintln!("cannot check the session of a Private Desktop: {e:#}");
+                desktops.record(&format!("session check failed: {e:#}"));
             })
         });
         match timeout(SETTLE + LAST_LOOK_WITHIN, looking).await {
@@ -972,7 +973,10 @@ impl<W: Windows> Desktops<W> {
                 && (was.is_none() || before.own.contains(&s.sign_in()));
             // Also another live desktop's: only this one connects now, so this one reached it.
             if !allowed {
-                self.windows.disconnect(s.id)?;
+                self.windows
+                    .disconnect(s.id)
+                    .with_context(|| format!("cannot disconnect session {}", s.id))?;
+                self.record(&format!("disconnected session {}", s.id));
                 found = Found::Another;
                 continue;
             }
@@ -996,6 +1000,23 @@ impl<W: Windows> Desktops<W> {
             }
         }
         Ok(found)
+    }
+
+    /// Appends a line to the trace an Admin can find: the service's output is kept nowhere.
+    fn record(&self, what: &str) {
+        let path = self.file.with_extension("log");
+        let time = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let line = format!("{time} {what}\n");
+        let mut options = std::fs::OpenOptions::new();
+        options.append(true).create(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let written = options
+            .open(&path)
+            .and_then(|mut file| std::io::Write::write_all(&mut file, line.as_bytes()));
+        if let Err(e) = written {
+            eprintln!("cannot write {}: {e}", path.display());
+        }
     }
 
     fn load(&self) -> Vec<Entry> {
