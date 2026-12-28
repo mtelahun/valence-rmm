@@ -4,11 +4,12 @@ import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { createInterface } from "node:readline";
 import { after, before, test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
 
 const ACCOUNT = "Operator";
 const NOT_BLANKED = "The page could not remove the password from what it was about to send, so it sent nothing and closed the connection.";
-const manifest = new URL("stand-in/Cargo.toml", import.meta.url).pathname;
+const manifest = fileURLToPath(new URL("stand-in/Cargo.toml", import.meta.url));
 
 let binary;
 let browser;
