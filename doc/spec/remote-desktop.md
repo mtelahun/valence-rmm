@@ -393,7 +393,7 @@ Windows sets these. Do not work around them.
 
 The Operator signs in to the computer with a Windows account, through Windows' own Remote Desktop service. The Agent connects to that service on loopback, and IronRDP's web client shows it. Our helper, banner and RFB code are not involved.
 
-**Built so far:** the contract, the Server and the Agent on Windows Server 2022 and 2025. There is no web page yet, and no Agent on Windows 10, 11 or Server 2016 offers it. The Server was built ahead of the checks on Windows 10 and 11. The Server tells the Agent of the page's `end` (`end`), and the Agent answers whether Windows signed the session out (`Ended.signed_out`). Nothing of the Agent half has been checked by hand on Windows.
+**Built so far:** the contract, the Server, the Agent on Windows Server 2022 and 2025, and the web page. No Agent on Windows 10, 11 or Server 2016 offers it. The Server was built ahead of the checks on Windows 10 and 11. The Server tells the Agent of the page's `end` (`end`), and the Agent answers whether Windows signed the session out (`Ended.signed_out`). Nothing of the Agent half or the page has been checked by hand on Windows. `npm run test:browser` in `valencermm-web` runs the page and the real IronRDP packages against a stand-in for Windows (tests 6 and 7 below). The page keeps the browser's own pointer shape, since the policy blocks the `data:` images of Windows' pointers.
 
 ## Why not the sign-in screen
 
@@ -516,11 +516,11 @@ rpc StartPrivateDesktop(StartPrivateDesktopRequest) returns (StartPrivateDesktop
 - Require Network Level Authentication: never enable IronRDP's `enableStandardRdpSecurity` or turn its CredSSP off.
 - Remember the sessions opened this way, by session id, sign-in time, SID and Operator, in a file in the state directory, so that an Agent restart does not turn them into strangers.
 - Leave the Operator's own session out of the Notices and of "someone is using it".
-- **End** signs the session out with `WTSLogoffSession`. Every other end only disconnects it, which leaves it locked. Sign out a disconnected one after 1 hour, also when the Endpoint is Offline or Revoked. The page and docs say so.
+- **End** signs the session out with `WTSLogoffSession`. Every other end only disconnects it, which leaves it locked. Sign out a disconnected one after 1 hour, also when the Endpoint is Offline or Revoked. The page and docs say so. A session Windows reports only after **End** was answered is signed out then, and the Audit log still says it was left. One still connected at that point is not: it is left for the 1-hour sign-out.
 - **Idle:** 30 minutes without input once signed in, from the session's `LastInputTime`.
 - Someone signs in or unlocks at the screen of a Windows 10 or 11 computer: end with `person_returned`.
 
-**Notices.** Start: `<username> opened a separate desktop on this computer through ValenceRMM at <time>. They cannot see your screen.` End: `The separate desktop opened by <username> ended at <time>.` Nobody sees a banner, because nobody's own screen is shown.
+**Notices.** Start: `<username> opened a separate desktop on this computer through ValenceRMM at <time>. They cannot see your screen.` End: `The separate desktop opened by <username> ended at <time>.` A call already over when the people signed in have been listed gets no Notice and connects nowhere. A call that ends while they are being told sends them `The separate desktop that <username> was about to open was not opened. Nobody connected.` in place of the end Notice. Nobody sees a banner, because nobody's own screen is shown.
 
 ## Part B: audit
 

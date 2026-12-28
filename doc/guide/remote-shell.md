@@ -9,7 +9,7 @@ To run something once and keep its output, or run it on many Endpoints, use a [C
 1. Open the Endpoint's page and choose **Remote shell**. A new tab opens. Nothing has started yet.
 2. Choose **Start shell**, or **Ask and start** if [someone must agree first](#ask-the-person-first).
 
-When the button is disabled, the reason is beside it:
+When the button is disabled, the reason is on the line under the Endpoint's name:
 
 | Reason | What to do |
 |---|---|

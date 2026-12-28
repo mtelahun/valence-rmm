@@ -20,17 +20,22 @@
   the person signed in, who must agree first and sees a banner with a Stop button throughout. Admins
   can turn the question off per Environment, not the banner. The web UI has no page for it yet, so
   only the Operator API can start one.
-- The Server side of Private Desktop, a desktop of the Operator's own over Windows Remote Desktop,
-  and Agent protocol 12.
+- Private Desktop: a desktop of the Operator's own over Windows Remote Desktop, opened from the
+  Endpoint's page in the web UI. The page removes the Windows password from what the Server can
+  read, and closes the connection if it cannot. See [the guide](doc/guide/private-desktop.md).
+- The Server side of Private Desktop, and Agent protocol 12.
 - Agents on Windows Server 2022 and 2025 now offer Private Desktop. Remote Desktop must be on, and
-  its port blocked from other computers: the Agent connects on loopback only. The web UI has no page
-  for it yet. It has not been checked by hand on Windows.
+  its port blocked from other computers: the Agent connects on loopback only. Neither the Agent's
+  part nor the page has been checked by hand on Windows.
 
 ### Fixed
 
 - Windows restarts the Agent's service when its process dies unexpectedly, after 5 seconds, then
   30, then 60 for each later crash within a day. Before, the Endpoint stayed Offline until a
   reboot. Installed Endpoints get this once their Agent is updated.
+- Hold matches, notes, tags and the Private Desktop account now refuse more characters that show
+  as nothing or as a blank, such as the blank Braille pattern, and the desktop user name an Agent
+  reports has them removed. Text already stored is not changed.
 
 ## 0.6.0 - 2026-12-26
 

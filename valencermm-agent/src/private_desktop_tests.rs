@@ -51,6 +51,8 @@ struct Fake {
     listing: AtomicUsize,
     /// A list was held for longer than `HELD_AT_MOST`.
     overdue: AtomicBool,
+    /// The sessions become these at the next list that is not held.
+    then: Mutex<Option<Vec<Session>>>,
 }
 
 /// In real time, so that a relay that waits for the list fails the test instead of hanging it.
@@ -87,7 +89,11 @@ impl Windows for Arc<Fake> {
         Ok(account(name))
     }
     fn sessions(&self) -> anyhow::Result<Vec<Session>> {
-        if self.held.load(Ordering::SeqCst) {
+        if !self.held.load(Ordering::SeqCst) {
+            if let Some(next) = self.then.lock().unwrap().take() {
+                *self.sessions.lock().unwrap() = next;
+            }
+        } else {
             self.listing.fetch_add(1, Ordering::SeqCst);
             let from = std::time::Instant::now();
             while self.held.load(Ordering::SeqCst) {
@@ -131,6 +137,27 @@ struct People {
     notice_fails: bool,
     shown: Mutex<Vec<(Vec<String>, String)>>,
     asked: Mutex<Vec<Vec<String>>>,
+    /// While set, listing the people or telling them does not return, and `waiting` counts it.
+    hold_list: AtomicBool,
+    hold_notify: AtomicBool,
+    waiting: AtomicUsize,
+}
+
+impl People {
+    async fn pause(&self, held: &AtomicBool) {
+        if held.load(Ordering::SeqCst) {
+            self.waiting.fetch_add(1, Ordering::SeqCst);
+            while held.load(Ordering::SeqCst) {
+                sleep(Duration::from_millis(5)).await;
+            }
+        }
+    }
+
+    async fn waits(&self) {
+        while self.waiting.load(Ordering::SeqCst) == 0 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    }
 }
 
 fn ids(people: &[Person]) -> Vec<String> {
@@ -139,9 +166,11 @@ fn ids(people: &[Person]) -> Vec<String> {
 
 impl Notices for Arc<People> {
     async fn signed_in(&self) -> anyhow::Result<Vec<Person>> {
+        self.pause(&self.hold_list).await;
         Ok(self.signed_in.lock().unwrap().clone())
     }
     async fn notify(&self, people: &[Person], text: &str) -> anyhow::Result<()> {
+        self.pause(&self.hold_notify).await;
         anyhow::ensure!(!self.notice_fails, "broken");
         self.shown.lock().unwrap().push((ids(people), text.into()));
         Ok(())
@@ -297,6 +326,11 @@ impl Rig {
 
     fn add(&self, session: Session) {
         self.windows.sessions.lock().unwrap().push(session);
+    }
+
+    fn change(&self, id: u32, change: impl FnOnce(&mut Session)) {
+        let mut sessions = self.windows.sessions.lock().unwrap();
+        change(sessions.iter_mut().find(|s| s.id == id).unwrap());
     }
 
     /// Carol's desktop, up to a relay whose session has been identified as `id`.
@@ -1004,7 +1038,7 @@ async fn end_signs_out_and_says_whether_windows_confirmed() {
     rig.desktops.update(|e| e.push(entry.clone()));
     tokio::time::pause();
     let desktops = rig.desktops.clone();
-    let signing = tokio::spawn(async move { desktops.sign_out(&entry).await });
+    let signing = tokio::spawn(async move { desktops.sign_out(&entry, false).await });
     tokio::task::yield_now().await;
     tokio::time::advance(SIGN_OUT_WITHIN + Duration::from_secs(1)).await;
     assert!(!signing.await.unwrap());
@@ -1096,7 +1130,7 @@ async fn a_session_that_is_no_longer_the_remembered_one_is_left_alone() {
         let rig = rig(|_, _| {}).await;
         rig.add(changed);
         rig.desktops.update(|e| e.push(remembered()));
-        assert!(!rig.desktops.sign_out(&remembered()).await);
+        assert!(!rig.desktops.sign_out(&remembered(), false).await);
         rig.desktops.update(|e| e.push(remembered()));
         rig.desktops.sweep().await;
         assert!(rig.windows.signed_out.lock().unwrap().is_empty());
@@ -1118,4 +1152,163 @@ async fn an_unreadable_memory_signs_nothing_out() {
     rig.open(request_for("carol"))
         .ends(Reason::AccountInUse)
         .await;
+}
+
+/// A desktop ended by **End** while the session list is held, so that only the late look can
+/// find its session, 5.
+async fn ended_before_identified(rig: &Rig) {
+    let mut call = rig.open(request_for("carol"));
+    call.answered().await;
+    rig.windows.held.store(true, Ordering::SeqCst);
+    rig.add(windows_session(5, "S-carol"));
+    rig.windows.waiting(1).await;
+    call.send(ToAgent::End(true)).await;
+    let (ended, after) = call.ends_unanswered().await;
+    assert!(!ended.signed_out);
+    // The Server waits 40 seconds.
+    assert!(after < 40, "{after}");
+    tokio::time::resume();
+    // The abandoned watch's list and the late look's.
+    rig.windows.waiting(2).await;
+    assert!(rig.windows.signed_out.lock().unwrap().is_empty());
+    // Windows shows the Agent's own disconnect.
+    rig.change(5, |s| s.connected = false);
+}
+
+/// Releases the held list and waits for the late look and what follows it.
+async fn late_look(rig: &Rig) {
+    rig.windows.release();
+    let done = rig.desktops.connecting.lock();
+    drop(timeout(Duration::from_secs(5), done).await.expect("done"));
+    assert!(!rig.windows.overdue.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn a_session_found_after_end_was_answered_is_signed_out() {
+    let rig = rig(|_, _| {}).await;
+    ended_before_identified(&rig).await;
+    late_look(&rig).await;
+    assert_eq!(*rig.windows.signed_out.lock().unwrap(), [5]);
+    assert!(rig.desktops.load().is_empty());
+}
+
+#[tokio::test]
+async fn a_late_look_that_then_fails_still_signs_out() {
+    let rig = rig(|w, _| w.disconnect_fails = true).await;
+    let mut call = rig.open(request_for("carol"));
+    call.answered().await;
+    rig.windows.held.store(true, Ordering::SeqCst);
+    rig.add(windows_session(5, "S-carol"));
+    rig.add(windows_session(6, "S-bob"));
+    rig.windows.waiting(1).await;
+    call.send(ToAgent::End(true)).await;
+    assert!(!call.ends_unanswered().await.0.signed_out);
+    tokio::time::resume();
+    rig.windows.waiting(2).await;
+    rig.change(5, |s| s.connected = false);
+    late_look(&rig).await;
+    assert_eq!(*rig.windows.signed_out.lock().unwrap(), [5]);
+}
+
+#[tokio::test]
+async fn a_session_connected_to_since_the_late_look_is_left_alone() {
+    let rig = rig(|_, _| {}).await;
+    ended_before_identified(&rig).await;
+    // Somebody connected and left again.
+    let since = Session {
+        connected: false,
+        connected_at: windows_session(5, "S-carol").connected_at + 1,
+        ..windows_session(5, "S-carol")
+    };
+    // The late look's list is held already, so the change shows first to the sign-out's.
+    *rig.windows.then.lock().unwrap() = Some(vec![since]);
+    late_look(&rig).await;
+    assert!(rig.windows.signed_out.lock().unwrap().is_empty());
+    assert!(rig.desktops.load().is_empty());
+}
+
+#[tokio::test]
+async fn a_session_connected_to_before_the_late_look_is_left_alone() {
+    let rig = rig(|_, _| {}).await;
+    ended_before_identified(&rig).await;
+    let since = windows_session(5, "S-carol").connected_at + 1;
+    rig.change(5, |s| (s.connected, s.connected_at) = (true, since));
+    late_look(&rig).await;
+    assert!(rig.windows.signed_out.lock().unwrap().is_empty());
+    assert_eq!(rig.desktops.load()[0].connected_at, since);
+}
+
+#[tokio::test]
+async fn a_later_desktop_connects_only_after_the_late_sign_out() {
+    let rig = rig(|_, _| {}).await;
+    let mut second = rig.open(request_for("carol"));
+    second.started().await;
+    ended_before_identified(&rig).await;
+    // Slow, so that a gate released too early shows.
+    *rig.windows.sign_out.lock().unwrap() = SignOut::Hangs;
+    second.input(&first_request()).await;
+    sleep(Duration::from_millis(100)).await;
+    assert_eq!(rig.connections.load(Ordering::SeqCst), 1);
+    rig.windows.release();
+    second.output().await;
+    assert_eq!(*rig.windows.signed_out.lock().unwrap(), [5]);
+}
+
+#[tokio::test]
+async fn a_session_found_late_by_a_dropped_call_is_not_signed_out() {
+    let rig = rig(|_, _| {}).await;
+    let mut call = rig.open(request_for("carol"));
+    call.answered().await;
+    rig.windows.held.store(true, Ordering::SeqCst);
+    rig.add(windows_session(5, "S-carol"));
+    rig.windows.waiting(1).await;
+    call.to = None;
+    tokio::time::pause();
+    while !call.serving.is_finished() {
+        tokio::time::advance(Duration::from_secs(1)).await;
+    }
+    tokio::time::resume();
+    assert!(rig.desktops.load().is_empty());
+    rig.windows.waiting(2).await;
+    rig.change(5, |s| s.connected = false);
+    late_look(&rig).await;
+    assert_eq!(rig.desktops.load()[0].session, 5);
+    assert!(rig.windows.signed_out.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_call_over_before_the_people_are_told_tells_nobody() {
+    let rig = rig(|_, p| {
+        p.signed_in = Mutex::new(vec![person(3)]);
+        p.hold_list = AtomicBool::new(true);
+    })
+    .await;
+    let call = rig.open(request_for("carol"));
+    rig.people.waits().await;
+    drop(call.from);
+    rig.people.hold_list.store(false, Ordering::SeqCst);
+    call.serving.await.unwrap();
+    assert!(rig.people.shown.lock().unwrap().is_empty());
+    assert_eq!(rig.connections.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_call_over_while_the_people_are_told_says_nothing_was_opened() {
+    let rig = rig(|_, p| {
+        p.signed_in = Mutex::new(vec![person(3)]);
+        p.hold_notify = AtomicBool::new(true);
+    })
+    .await;
+    let call = rig.open(request_for("carol"));
+    rig.people.waits().await;
+    drop(call.from);
+    rig.people.hold_notify.store(false, Ordering::SeqCst);
+    call.serving.await.unwrap();
+    let shown = rig.people.shown.lock().unwrap().clone();
+    assert_eq!(shown.len(), 2, "{shown:?}");
+    assert!(shown[0].1.starts_with("ann opened a separate desktop "));
+    let not_opened = "The separate desktop that ann was about to open was not opened. \
+                      Nobody connected.";
+    assert_eq!(shown[1], (vec!["3".to_string()], not_opened.to_string()));
+    assert_eq!(rig.connections.load(Ordering::SeqCst), 0);
 }

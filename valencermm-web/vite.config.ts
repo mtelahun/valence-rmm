@@ -6,7 +6,7 @@ export default defineConfig({
   build: {
     outDir: "dist",
     emptyOutDir: true,
-    // Remote Shell is a page of its own because it needs a looser content security policy.
-    rolldownOptions: { input: ["index.html", "remote-shell.html"] },
+    // These are pages of their own because each needs a looser content security policy.
+    rolldownOptions: { input: ["index.html", "remote-shell.html", "private-desktop.html"] },
   },
 });

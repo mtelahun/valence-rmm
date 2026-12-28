@@ -66,9 +66,16 @@ jobs:
           node-version: 24
           cache: npm
           cache-dependency-path: valencermm-web/package-lock.json
+      # For the browser test's stand-in.
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: valencermm-web/test/stand-in
       - run: npm ci
       # Generates the client from the protos, type-checks, and bundles.
       - run: npm run build
+      # The Private Desktop page with the real IronRDP packages, in the runner's Chrome.
+      - run: npm run test:browser
 
   agent-other-os:
     # The Agent ships for Windows and macOS too; build, lint and unit-test it there.
