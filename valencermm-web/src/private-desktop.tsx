@@ -309,6 +309,7 @@ function PrivateDesktop({ endpointId }: { endpointId: string }) {
       return;
     }
     setSignedOut(false);
+    if (endAsked) return finish("refused", CANCELLED);
     control = new WebSocket(`wss://${location.host}/remote-desktop/ws/${ticket}`);
     control.onopen = () => {
       if (endAsked) sendEnd();

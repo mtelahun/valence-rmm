@@ -215,3 +215,22 @@ test("a connection that went around the blanking is closed", async (t) => {
   await says(NOT_BLANKED);
   await until(received, (r) => r.pictureClosed);
 });
+
+test("Cancel while the desktop is being asked for opens no connection", async (t) => {
+  const { page, says } = await open(t, "secret password");
+  const sockets = [];
+  page.on("websocket", (socket) => sockets.push(socket.url()));
+  let release;
+  const asked = new Promise((arrived) => {
+    void page.route(/\/StartPrivateDesktop$/, (route) => {
+      release = () => route.continue();
+      arrived();
+    });
+  });
+  await signIn(page, "secret password");
+  await asked;
+  await page.getByRole("button", { name: "Cancel" }).click();
+  await release();
+  await says("Not started: You cancelled it.");
+  assert.deepEqual(sockets, []);
+});
