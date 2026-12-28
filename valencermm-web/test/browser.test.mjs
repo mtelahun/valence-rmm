@@ -9,6 +9,9 @@ import { chromium } from "playwright-core";
 
 const ACCOUNT = "Operator";
 const NOT_BLANKED = "The page could not remove the password from what it was about to send, so it sent nothing and closed the connection.";
+const NOT_SENT = "The page could not make sure that it can remove the password, so it did not connect to Windows and sent no password.";
+const MAY_HAVE_SENT = "The page could not make sure that it removed the password, so the password may have reached the Server.";
+const LOST = "The desktop was closed, or the connection to it was lost or could not be made.";
 const manifest = fileURLToPath(new URL("stand-in/Cargo.toml", import.meta.url));
 
 let binary;
@@ -206,14 +209,73 @@ test("Client Info that cannot be blanked is not sent", async (t) => {
   assert.equal(r.connected, false);
 });
 
-test("a connection that went around the blanking is closed", async (t) => {
-  const { page, received, says } = await open(t, "secret password", () => {
+test("nothing is sent when WebSocket cannot be replaced", async (t) => {
+  const password = "secret password";
+  const { page, received, says } = await open(t, password, () => {
     const Native = WebSocket;
     Object.defineProperty(window, "WebSocket", { get: () => Native, set() {} });
   });
+  await signIn(page, password);
+  await says(NOT_SENT);
+  const r = await received();
+  assert.equal(r.picture.length, 0);
+  assert.equal(r.connected, false);
+  const everything = Buffer.concat([r.rpc, r.control, r.picture]);
+  for (const encoding of ["utf8", "utf16le"]) assert.ok(!everything.includes(Buffer.from(password, encoding)), encoding);
+});
+
+test("nothing is sent to an address the page did not expect", async (t) => {
+  const { page, received, says } = await open(t, "secret password", () => {
+    const Native = WebSocket;
+    let current = Native;
+    Object.defineProperty(window, "WebSocket", {
+      get: () => current,
+      set(value) {
+        current = value;
+        if (value !== Native) Object.defineProperty(value.prototype, "url", { get: () => "wss://elsewhere.invalid/" });
+      },
+    });
+  });
   await signIn(page, "secret password");
-  await says(NOT_BLANKED);
-  await until(received, (r) => r.pictureClosed);
+  await says(NOT_SENT);
+  const r = await received();
+  assert.equal(r.picture.length, 0);
+  assert.equal(r.connected, false);
+});
+
+/** IronRDP's socket is made by the page's replacement, but sends with the browser's own `send`. */
+function goAround() {
+  const Native = WebSocket;
+  let current = Native;
+  Object.defineProperty(window, "WebSocket", {
+    get: () => current,
+    set(value) {
+      current = value;
+      if (value !== Native) delete value.prototype.send;
+    },
+  });
+}
+
+for (const [outcome, password] of [["succeeds", "secret password"], ["fails", "wrong password"]]) {
+  test(`a sign-in that went around the blanking and ${outcome} says the password may have reached the Server`, async (t) => {
+    const { page, received, says } = await open(t, "secret password", goAround);
+    await signIn(page, password);
+    await says(MAY_HAVE_SENT);
+    await until(received, (r) => r.pictureClosed);
+  });
+}
+
+test("a picture connection that cannot be made is not blamed on the blanking", async (t) => {
+  const { page, says } = await open(t, "secret password", () => {
+    const parse = JSON.parse;
+    JSON.parse = (...args) => {
+      const value = parse(...args);
+      if (value?.type === "started") value.ticket += "0";
+      return value;
+    };
+  });
+  await signIn(page, "secret password");
+  await says(LOST);
 });
 
 test("Cancel while the desktop is being asked for opens no connection", async (t) => {
