@@ -1312,6 +1312,16 @@ mod tests {
     }
 
     #[test]
+    fn desktop_user_name_has_no_blank_or_annotation_characters() {
+        let hidden = "\u{2800}\u{FFF0}\u{FFFB}\u{1BCA0}\u{1BCA3}\u{1D173}\u{1D17A}";
+        assert_eq!(
+            desktop_user(&format!("ad{hidden}min")).as_deref(),
+            Some("admin")
+        );
+        assert_eq!(desktop_user(hidden), None);
+    }
+
+    #[test]
     fn private_desktop_user_name_has_no_hidden_characters() {
         assert_eq!(
             desktop_user("ad\u{200B}mi\u{200F}n\n").as_deref(),

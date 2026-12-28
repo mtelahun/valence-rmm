@@ -132,11 +132,14 @@ fn has_kb(key: &str, kb: &str) -> bool {
     })
 }
 
-/// Control characters, line/paragraph separators, and default-ignorable
-/// formatting characters (bidi, zero-width, variation selectors, fillers, tags).
+/// Control characters, line/paragraph separators, default-ignorable characters
+/// (bidi, zero-width, variation selectors, fillers, shorthand and musical format
+/// controls, tags, unassigned U+FFF0 to U+FFF8), and two kinds that are not
+/// default-ignorable: the blank Braille pattern U+2800 and the annotation
+/// characters U+FFF9 to U+FFFB.
 pub(crate) fn is_invisible(c: char) -> bool {
     c.is_control()
-        || matches!(c, '\u{AD}' | '\u{34F}' | '\u{61C}' | '\u{115F}'..='\u{1160}' | '\u{17B4}'..='\u{17B5}' | '\u{180B}'..='\u{180F}' | '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{3164}' | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}' | '\u{FFA0}' | '\u{E0000}'..='\u{E0FFF}')
+        || matches!(c, '\u{AD}' | '\u{34F}' | '\u{61C}' | '\u{115F}'..='\u{1160}' | '\u{17B4}'..='\u{17B5}' | '\u{180B}'..='\u{180F}' | '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{2800}' | '\u{3164}' | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}' | '\u{FFA0}' | '\u{FFF0}'..='\u{FFFB}' | '\u{1BCA0}'..='\u{1BCA3}' | '\u{1D173}'..='\u{1D17A}' | '\u{E0000}'..='\u{E0FFF}')
 }
 
 /// The trimmed, normalised match and note, or why they are refused.
@@ -250,6 +253,45 @@ mod tests {
         ] {
             assert!(validate_tag(&c.to_string()).is_err(), "{c:?}");
             assert!(validate_tag(&format!("a{c}b")).is_err(), "mid {c:?}");
+        }
+    }
+
+    #[test]
+    fn blank_and_annotation_characters_are_refused() {
+        for c in [
+            '\u{2800}',
+            '\u{FFF0}',
+            '\u{FFFB}',
+            '\u{1BCA0}',
+            '\u{1BCA3}',
+            '\u{1D173}',
+            '\u{1D17A}',
+        ] {
+            assert_eq!(
+                check(&format!("a{c}b"), "n"),
+                Err("match must not contain control or invisible formatting characters")
+            );
+            assert_eq!(
+                check("m", &format!("a{c}b")),
+                Err("note must not contain control or invisible formatting characters")
+            );
+            for tag in [c.to_string(), format!("a{c}b")] {
+                assert_eq!(
+                    validate_tag(&tag),
+                    Err("tag must not contain control or invisible formatting characters")
+                );
+            }
+        }
+        for c in [
+            '\u{27FF}',
+            '\u{2801}',
+            '\u{FFFC}',
+            '\u{1BC9F}',
+            '\u{1BCA4}',
+            '\u{1D172}',
+            '\u{1D17B}',
+        ] {
+            assert!(!is_invisible(c), "{c:?}");
         }
     }
 
