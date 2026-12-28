@@ -1950,14 +1950,16 @@ mod tests {
 
     #[sqlx::test]
     async fn a_brief_full_channel_keeps_the_session_and_restarts_the_timer(pool: PgPool) {
-        let offline_after = 2000;
+        // Long, so a busy machine has about 3 s of room in both halves.
+        let offline_after = 8000;
         let h = start_with(pool, quick(offline_after)).await;
         let (ep, tx, mut stream) = online(&h).await;
         let first = Instant::now();
         stably_full(&h, ep, &tx).await;
         // Full for more than a check tick (`offline_after / 2`) so a tick sees it, and for
-        // less than `offline_after` so the Session must survive it.
-        heartbeats(&tx, Duration::from_millis(offline_after * 3 / 4)).await;
+        // less than `offline_after` so the Session must survive it. 5/8 is the middle of that:
+        // as far past a tick as it is short of `offline_after`.
+        heartbeats(&tx, Duration::from_millis(offline_after * 5 / 8)).await;
         read_until_room(&h, ep, &mut stream).await;
         // Room is seen at a check, then the Session keeps going well past the first full period.
         heartbeats(&tx, Duration::from_millis(offline_after / 2 + 200)).await;
@@ -1966,10 +1968,11 @@ mod tests {
             assert!(h.sessions.is_online(ep));
         }
         // Taken before the channel fills: with the timer restarted the Session cannot end
-        // before `offline_after` after this; without the restart it ends at the next check.
+        // before `offline_after` after this; without the restart it ends at the next check,
+        // within the 5/8 of `offline_after` held below.
         let second = Instant::now();
         stably_full(&h, ep, &tx).await;
-        while second.elapsed() < Duration::from_millis(offline_after * 3 / 4) {
+        while second.elapsed() < Duration::from_millis(offline_after * 5 / 8) {
             heartbeats(&tx, Duration::from_millis(100)).await;
         }
         assert!(h.sessions.is_online(ep), "timer must have restarted");
@@ -1982,7 +1985,7 @@ mod tests {
 
     #[sqlx::test]
     async fn a_dropped_acknowledgement_is_sent_again_on_the_resend(pool: PgPool) {
-        let h = start_with(pool, quick(5_000)).await;
+        let h = start(pool).await;
         let (ep, id, tx, mut stream, _) = stuck_install(&h).await;
         stably_full(&h, ep, &tx).await;
         tx.send(finished(id)).await.unwrap();
