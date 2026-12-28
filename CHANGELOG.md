@@ -20,11 +20,13 @@
   the person signed in, who must agree first and sees a banner with a Stop button throughout. Admins
   can turn the question off per Environment, not the banner. The web UI has no page for it yet, so
   only the Operator API can start one.
-- The Server side of Private Desktop, a desktop of the Operator's own over Windows Remote Desktop,
-  and Agent protocol 12.
+- Private Desktop: a desktop of the Operator's own over Windows Remote Desktop, opened from the
+  Endpoint's page in the web UI. The page removes the Windows password from what the Server can
+  read, and closes the connection if it cannot. See [the guide](doc/guide/private-desktop.md).
+- The Server side of Private Desktop, and Agent protocol 12.
 - Agents on Windows Server 2022 and 2025 now offer Private Desktop. Remote Desktop must be on, and
-  its port blocked from other computers: the Agent connects on loopback only. The web UI has no page
-  for it yet. It has not been checked by hand on Windows.
+  its port blocked from other computers: the Agent connects on loopback only. Neither the Agent's
+  part nor the page has been checked by hand on Windows.
 
 ### Fixed
 
