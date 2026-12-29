@@ -18,10 +18,10 @@ ufw allow 80/tcp && ufw allow 443/tcp && ufw allow 7443/tcp
 
 Postgres listens on localhost only; do not open 5432.
 
-Nothing needs to stand between browsers and the Operator port. If you do put a reverse proxy there, a [Remote Shell](guide/remote-shell.md) needs it to:
+Nothing needs to stand between browsers and the Operator port. If you do put a reverse proxy there, a [Remote Shell](guide/remote-shell.md) and remote desktops, such as [Private Desktop](guide/private-desktop.md), need it to:
 
-- pass WebSocket upgrades to `/remote-shell/ws/`
-- keep the browser's `Host` header, port included; the Server refuses a Remote Shell whose `Origin` does not match it
+- pass WebSocket upgrades to `/remote-shell/ws/` and to everything under `/remote-desktop/`
+- keep the browser's `Host` header, port included; the Server refuses a connection whose `Origin` does not match it
 - allow connections that are quiet for longer than 30 seconds
 
 ## 2. Install the Server
