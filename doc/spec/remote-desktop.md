@@ -400,7 +400,7 @@ The Operator signs in to the computer with a Windows account, through Windows' o
 
 Showing the sign-in or lock screen and typing a password there would need a SYSTEM process on it. Since the January 2026 updates, Windows [refuses simulated typing in its authentication dialogs](https://support.microsoft.com/help/5080542). Programs with administrator rights are still let through, but Microsoft calls relying on that temporary and tells vendors to use its supported sign-in interfaces. Whether the sign-in screen itself is covered, Microsoft does not say.
 
-Remote Desktop is such an interface, and has three more advantages: the computer's own screen should stay locked, so a passer-by cannot use the Operator's desktop; UAC prompts work; and the browser proves the password to Windows without sending it, though IronRDP then sends it anyway, see [The password and the Server](#the-password-and-the-server). The prototype confirmed all three, the first on Windows Server only, see [Results](#part-b-results-so-far).
+Remote Desktop is such an interface, and has three more advantages: the computer's own screen should stay locked, so a passer-by cannot use the Operator's desktop; UAC prompts work; and the browser proves the password to Windows without sending it, though IronRDP then sends it anyway, see [The password and the Server](#the-password-and-the-server). The prototype confirmed all three on Windows Server 2022 and 2025, see [Results](#part-b-results-so-far).
 
 ## Licences
 
@@ -446,7 +446,7 @@ Run in December 2026 on GitHub's Windows Server 2022 and 2025 runners, with a te
 | 1 | **Passes** | Sign-in over loopback worked with Remote Desktop's firewall rules off. A wrong password was refused with a clear error |
 | 2 | **Works, but the password was readable** | Network Level Authentication worked. IronRDP then sent the password again, readable to the Server. Decided: [the page blanks it](#the-password-and-the-server) |
 | 3 | Not tested | Needs Windows 10 or 11 |
-| 4 | **Passes** | With the computer's own screen locked, and with it at sign-in (its user disconnected but still signed in), it stayed that way and was never seen to show the Operator's desktop, see [The computer's own screen](#the-computers-own-screen) |
+| 4 | **Passes** | The computer's own screen never showed the Operator's desktop: not while its own user's desktop was up, unlocked; not while locked; and not at sign-in (its user disconnected but still signed in). Locked and at sign-in it stayed so, see [The computer's own screen](#the-computers-own-screen) |
 | 5 | Not tested | Needs Windows 10 or 11 |
 | 6 | **Passes** | The UAC prompt was visible on the secure desktop, and accepting it by keyboard worked |
 | 7 | **Passes for a slow processor** | With Chrome slowed 20 times for 60 seconds while scrolling, the relay stayed at 6 to 8 MB and Chrome did not grow. A slow network was not tried |
@@ -460,7 +460,7 @@ Also learned: closing the connection leaves the Windows session disconnected, no
 
 Question 4 was checked again in December 2026, with the screen locked and at sign-in, on GitHub's Windows Server 2022 and 2025 runners ([the run](https://github.com/mtelahun/valence-rmm/actions/runs/52625135079); its pictures are kept for 30 days). As before, a small relay stood in for our Server and Agent, with the real IronRDP page in headless Chrome on the same computer. The test code was on the throwaway branch `prototype/private-desktop-own-screen`, since deleted.
 
-- **Watching:** a LocalSystem service kept a program in the session at the screen. It recorded the session, its user, its lock state and the input desktop each second, and pictured the input desktop about every 2 seconds. It first pictured a marker window on the unlocked screen.
+- **Watching:** a LocalSystem service kept a program in the session at the screen. It recorded the session, its user, its lock state and the input desktop each second, and pictured the input desktop about every 2 seconds. It first pictured a marker window on the unlocked screen. The pictures were looked at as reduced contact sheets, and the program counted the pixels of the Operator's marker colour in each: none had as much as 1%.
 - **Locked:** the runner's user locked the screen (`LockWorkStation`) and stayed signed in.
 - **Sign-in:** automatic sign-in was turned off and the runner's user disconnected from the screen (`tsdiscon`). Windows opened a new session there with no user. The runner's user was still signed in, disconnected: a computer with nobody signed in at all was not tried.
 - **In each case:** with another account, the Operator signed in, saw their own marker window in the page and typed a command, which named that account. They then closed the connection, and their session was signed out, as **End** does. The screen was watched for at least 10 seconds after each of those two steps.
@@ -469,8 +469,8 @@ Question 4 was checked again in December 2026, with the screen locked and at sig
 |---|---|---|---|---|
 | Locked | 2022 | **Passes** | The Private Desktop worked. The same session and user, locked, in all 133 records. 67 lock-screen pictures, none with the Operator's desktop | Pictures |
 | Locked | 2025 | **Passes** | The same, in all 100 records and 50 pictures | Pictures |
-| At sign-in, runner's user disconnected but still signed in | 2022 | **Passes** | The Private Desktop worked. The same new session with no user in all 132 records. 66 pictures of the sign-in screen, none with the Operator's desktop | Pictures |
-| At sign-in, runner's user disconnected but still signed in | 2025 | **Passes** | The same, in all 100 records and 50 pictures | Pictures |
+| At sign-in, runner's user disconnected but still signed in | 2022 | **Passes** | The Private Desktop worked. The same new session with no user in all 132 records. 66 pictures of the lock-style screen, none with the Operator's desktop | Pictures; "no user" is session state only |
+| At sign-in, runner's user disconnected but still signed in | 2025 | **Passes** | The same, in all 100 records and 50 pictures | Pictures; "no user" is session state only |
 
 On these versions the sign-in pictures look like the lock screen ("Press Ctrl+Alt+Delete to unlock"), and Windows reports that session as locked. That it was at sign-in rests on Windows reporting a session with no user. Nobody pressed Ctrl+Alt+Delete there.
 
