@@ -38,14 +38,14 @@ While a takeover runs, a banner with your username and a **Stop** button stays o
 |---|---|
 | **Monitor** | Chooses the monitor, when there is more than one |
 | **Size** | **Fit** scales the screen to the page. **Actual size** shows it pixel for pixel, with scroll bars |
-| **Send keys** | Alt+Tab, Windows key, Escape, Ctrl+W and Print Screen, which your own computer or browser would otherwise take |
+| **Send keys** | Alt+Tab, Windows key, Escape, Ctrl+W and Print Screen, which your own computer or browser would otherwise take. Ctrl+W does nothing while Caps Lock is on at the Endpoint, or with a keyboard layout there that has no W |
 | **Keyboard: by position / by character** | By position (the default) sends which key you pressed, so the Endpoint's keyboard layout decides what it types. By character sends the character your own layout gives. Choose the button to change |
 | **Full screen** | Keeps the controls and messages. Esc leaves it |
 | **End** | Ends the takeover. So does closing the tab, which asks first |
 
 Tab goes to the remote screen. To leave the screen by keyboard, press **Ctrl+Shift+Enter**. Screen readers hear each change of state; they cannot read the remote screen itself.
 
-The person at the screen goes first: your pointer and keys wait while they use theirs. The clipboard, files and sound are not shared, and there is no Ctrl+Alt+Del.
+The person at the screen goes first: your pointer does nothing while they move theirs, and for a second after. The clipboard, files and sound are not shared, and there is no Ctrl+Alt+Del.
 
 ## Pauses
 

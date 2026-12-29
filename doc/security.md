@@ -45,7 +45,7 @@ A Remote Shell is an interactive shell as root or SYSTEM, opened from the web UI
 
 ### Console Takeovers
 
-A Console Takeover shows an Operator the screen of the person signed in at a Windows computer and lets them control it ([guide](guide/console-takeover.md)). Any Operator who may run Commands on the Endpoint can open one, from the web UI or the API. Nothing on the Endpoint listens for it: as for a Remote Shell, the Server asks over the open connection and the Agent connects back.
+A Console Takeover shows an Operator the screen of the person signed in at a Windows computer and lets them control it ([guide](guide/console-takeover.md)). Any Operator who may run Commands on the Endpoint can open one, from the web UI only. Nothing on the Endpoint listens for it: as for a Remote Shell, the Server asks over the open connection and the Agent connects back.
 
 - **Who is asked and told.** The person at the screen is asked first unless an Admin turns that off for the Environment and the Endpoint does not ask for it. Either way a banner with the Operator's username and a **Stop** button stays on their screen, and everyone else signed in is told when it starts and ends, the person at the screen also when it ends. No setting turns the banner or the Notices off, and if they cannot be shown, nothing starts.
 - **The Prompt is not a barrier against an Operator who means harm.** One who can run Commands as SYSTEM can get round it. It is a rule of the product.
