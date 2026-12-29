@@ -146,12 +146,25 @@ jobs:
           Set-ItemProperty $t fDenyTSConnections 0
           Set-ItemProperty "$t\WinStations\RDP-Tcp" UserAuthentication 1
           Disable-NetFirewallRule -DisplayGroup 'Remote Desktop'
+          function profiles($when) {
+            Get-NetFirewallProfile -PolicyStore ActiveStore |
+              ForEach-Object { "firewall $when, $($_.Name): enabled=$($_.Enabled) inbound=$($_.DefaultInboundAction)" }
+          }
+          profiles 'as the image has it'
           Set-NetFirewallProfile -All -Enabled True -DefaultInboundAction Block
+          profiles 'now'
           $ports = @{}; $apps = @{}; $services = @{}
           Get-NetFirewallPortFilter -PolicyStore ActiveStore | ForEach-Object { $ports[$_.InstanceID] = $_ }
           Get-NetFirewallApplicationFilter -PolicyStore ActiveStore | ForEach-Object { $apps[$_.InstanceID] = $_ }
           Get-NetFirewallServiceFilter -PolicyStore ActiveStore | ForEach-Object { $services[$_.InstanceID] = $_ }
           $rules = @(Get-NetFirewallRule -PolicyStore ActiveStore -Direction Inbound -Action Allow -Enabled True)
+          # A rule whose filter was not found would pass for one that keeps the port shut.
+          foreach ($rule in $rules) {
+            $id = $rule.InstanceID
+            if (-not ($ports[$id] -and $apps[$id] -and $services[$id])) { throw "no filters read for $($rule.DisplayName)" }
+          }
+          $numbered = @($rules | Where-Object { $ports[$_.InstanceID].Protocol -eq 'TCP' -and "$($ports[$_.InstanceID].LocalPort)" -match '\d' })
+          if (-not $numbered) { throw 'no allow rule names a TCP port: the ports were not read' }
           # A rule lets 3389 in when it names it, or names any port for every program and service.
           $open = @($rules | Where-Object {
             $port = $ports[$_.InstanceID]
@@ -165,9 +178,7 @@ jobs:
             "$($port.LocalPort)" -eq 'Any' -and $app.Program -eq 'Any' -and -not $app.Package -and
               -not $_.Owner -and $services[$_.InstanceID].Service -eq 'Any'
           })
-          Get-NetFirewallProfile -PolicyStore ActiveStore |
-            ForEach-Object { "firewall $($_.Name): enabled=$($_.Enabled) inbound=$($_.DefaultInboundAction)" }
-          "inbound allow rules: $($rules.Count), letting TCP 3389 in: $($open.Count)"
+          "inbound allow rules: $($rules.Count), naming a TCP port: $($numbered.Count), letting TCP 3389 in: $($open.Count)"
           if ($open) { throw "these rules let 3389 in: $($open.DisplayName -join '; ')" }
           Restart-Service TermService -Force
           for ($i = 0; $i -lt 60; $i++) {
