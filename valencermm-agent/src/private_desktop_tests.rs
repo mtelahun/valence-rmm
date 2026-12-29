@@ -1667,3 +1667,19 @@ async fn end_signs_out_when_the_new_time_could_not_be_written() {
     assert!(call.ends(Reason::Unspecified).await);
     assert_eq!(*rig.windows.signed_out.lock().unwrap(), [5]);
 }
+
+#[tokio::test]
+async fn an_unknown_account_leaves_the_file_unwritten_until_it_is_known() {
+    let rig = rig(|_, _| {}).await;
+    let mut call = relaying_untimed(&rig).await;
+    // Laid out as the Agent never writes it, so that any write shows.
+    let file = rig.dir.path().join(FILE);
+    let untouched = serde_json::to_vec_pretty(&rig.desktops.load()).unwrap();
+    std::fs::write(&file, &untouched).unwrap();
+    rig.change(5, |s| (s.signed_in, s.sid) = (105, None));
+    goes_on(&mut call).await;
+    assert_eq!(std::fs::read(&file).unwrap(), untouched);
+    rig.change(5, |s| s.sid = Some("S-carol".into()));
+    goes_on(&mut call).await;
+    assert_eq!(rig.desktops.load(), [remembered()]);
+}

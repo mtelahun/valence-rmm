@@ -1134,7 +1134,11 @@ impl<W: Windows> Desktops<W> {
     fn update(&self, change: impl FnOnce(&mut Vec<Entry>)) {
         let _memory = self.memory.lock().unwrap();
         let mut entries = self.read();
+        let before = entries.clone();
         change(&mut entries);
+        if entries == before {
+            return;
+        }
         let temporary = self.file.with_extension("tmp");
         let written = serde_json::to_vec(&entries)
             .map_err(std::io::Error::from)
