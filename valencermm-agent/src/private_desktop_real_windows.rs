@@ -15,6 +15,9 @@ use super::{filetime_now, Session, System, Windows};
 
 const WAIT: Duration = Duration::from_secs(150);
 const ROUNDS: u32 = 10;
+/// Windows lists a session before it has finished signing in, and signs it out if the
+/// connection drops then. Only a connection dropped after that leaves it disconnected.
+const SIGN_IN_FINISHES: Duration = Duration::from_secs(15);
 
 /// No `Debug`: a password must not reach the log.
 struct Case {
@@ -156,6 +159,7 @@ impl Measured {
         let client = signed_in(&case.user, &case.password)?;
         let session = wait_session(sid, true)?;
         let after = filetime_now();
+        thread::sleep(SIGN_IN_FINISHES);
         drop(client);
 
         let since_before = session.connected_at - before;
