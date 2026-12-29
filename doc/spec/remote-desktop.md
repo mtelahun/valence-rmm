@@ -482,7 +482,7 @@ The longest second figure is each runner's first sign-in, which took that much l
 | `€`, Cyrillic, Greek and CJK characters | Signed in |
 | An emoji (outside the Basic Multilingual Plane) | Signed in |
 
-**Fault: a new session's sign-in time can be 0.** Windows listed a new session with a sign-in time of 0 and set it later: seen once in the 10 new sessions on Server 2022 in the run above (round 4). The reconnect then counted as another session. [Another run](https://github.com/mtelahun/valence-rmm/actions/runs/52584405159/attempts/3) saw the same once on Server 2025 (round 1). The Agent tells sessions apart partly by their sign-in time; what it does in this case was not run. So a failure of the connection-time test does not block CI, and only shows as a warning on the run; the password test blocks.
+**A new session's sign-in time can be 0.** Windows listed a new session with a sign-in time of 0 and set it later: seen once in the 10 new sessions on Server 2022 in the run above (round 4). The reconnect then counted as another session. [Another run](https://github.com/mtelahun/valence-rmm/actions/runs/52584405159/attempts/3) saw the same once on Server 2025 (round 1). The Agent tells sessions apart partly by their sign-in time, and [now allows for this](#agent): that was tested with a stand-in for Windows, not on a real one. The connection-time test still compares the sign-in times, so a failure of the connection-time test does not block CI, and only shows as a warning on the run; the password test blocks.
 
 **A connection dropped early in a sign-in.** In [this run](https://github.com/mtelahun/valence-rmm/actions/runs/52575388435), on both versions, the account's first sign-in was dropped about 0.1 seconds after Windows logged the logon, and Windows signed the session out instead of leaving it disconnected. The test therefore waits 15 seconds before it drops a connection.
 
@@ -490,7 +490,7 @@ The longest second figure is each runner's first sign-in, which took that much l
 
 None of these was tested:
 
-- Private Desktop while the computer's own screen is locked or signed out.
+- Private Desktop on a computer with nobody signed in at all at its own screen.
 - Private Desktop on Server 2016, and with domain, Microsoft and Entra accounts.
 - Private Desktop on Windows 10 and 11 (questions 3 and 5).
 - Console Takeover on Windows 10, Server 2016, Server 2025 beyond a single picture, a physical PC, more than one monitor, and scaled or rotated screens.
