@@ -12986,7 +12986,11 @@ mod tests {
         assert_eq!(instant(&nz.next_window), want(Some("Pacific/Auckland")));
         assert_eq!(instant(&utc.next_window), want(None));
         assert_ne!(instant(&nz.next_window), instant(&utc.next_window));
-        assert!(nz.policy_enabled && nz.current_window.is_none() && nz.last_run.is_none());
+        let open = |tz| update_window::window_containing(&policy, tz, now).map(|w| w.start);
+        let current = |w: &Option<ScheduledWindow>| w.is_some().then(|| instant(w));
+        assert_eq!(current(&nz.current_window), open(Some("Pacific/Auckland")));
+        assert_eq!(current(&utc.current_window), open(None));
+        assert!(nz.policy_enabled && nz.last_run.is_none());
     }
 
     /// A run of `state` on the local date of the otherwise-next window moves the next window to a
