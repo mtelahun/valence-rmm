@@ -18,6 +18,8 @@ ufw allow 80/tcp && ufw allow 443/tcp && ufw allow 7443/tcp
 
 Postgres listens on localhost only; do not open 5432.
 
+A [Console Takeover](guide/console-takeover.md) sends the screen through the Server. Allow up to about 30 Mbit/s in and out of the Server per open takeover while a full 1080p page scrolls, and well under 1 Mbit/s while typing.
+
 Nothing needs to stand between browsers and the Operator port. If you do put a reverse proxy there, a [Remote Shell](guide/remote-shell.md) needs it to:
 
 - pass WebSocket upgrades to `/remote-shell/ws/`

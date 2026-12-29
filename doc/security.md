@@ -43,6 +43,19 @@ A Remote Shell is an interactive shell as root or SYSTEM, opened from the web UI
 - **A shell ends** when the Operator closes it or signs out, when their login expires (12 hours at most) or their access is taken away (within about 10 seconds), at once when the Endpoint is Revoked, when the Endpoint stays Offline, and after 30 minutes without input or output. An Endpoint has at most 5 at a time.
 - **On Windows** the Agent loads DLLs by name from the system directory only, so one planted in a `PATH` folder cannot run as SYSTEM.
 
+### Console Takeovers
+
+A Console Takeover shows an Operator the screen of the person signed in at a Windows computer and lets them control it ([guide](guide/console-takeover.md)). Any Operator who may run Commands on the Endpoint can open one, from the web UI or the API. Nothing on the Endpoint listens for it: as for a Remote Shell, the Server asks over the open connection and the Agent connects back.
+
+- **Who is asked and told.** The person at the screen is asked first unless an Admin turns that off for the Environment and the Endpoint does not ask for it. Either way a banner with the Operator's username and a **Stop** button stays on their screen, and everyone else signed in is told when it starts and ends, the person at the screen also when it ends. No setting turns the banner or the Notices off, and if they cannot be shown, nothing starts.
+- **The Prompt is not a barrier against an Operator who means harm.** One who can run Commands as SYSTEM can get round it. It is a rule of the product.
+- **Before you turn the Prompt off,** find out what the law and your agreements with staff require. Some require that the person agrees, not only that they are told.
+- **Limits.** Windows running as administrator ignore the Operator's input, and while one is in front so does everything else. UAC prompts, the lock screen and the sign-in screen are not seen or used. The Agent never changes UAC or Ctrl+Alt+Del policies. Windows credential dialogs may ignore remote typing. While a ValenceRMM question or Notice is in front, the Operator's input is dropped.
+- **Privileges.** The part of the Agent that reads the screen and applies the Operator's keys and pointer runs as the person at the screen, with their normal rights, never as SYSTEM.
+- **What the Server can see.** Pictures and keys pass through it, passwords typed on the computer included. It does not log or store them, but whoever controls the Server can read them.
+- **The picture is untrusted.** It comes from a computer that may be compromised, and noVNC draws it in your browser, in a page that runs scripts only from the Server's own files. That page may also show images from `data:` addresses, which noVNC needs for the picture and the pointer.
+- **What is recorded.** The Audit log has who opened it, from which address, on which Endpoint, how long it lasted, how many bytes passed, how many people were notified, the Windows user whose screen it was, whether a Prompt was required and answered, and why it ended. Nothing seen or done is recorded.
+
 ### Private Desktops
 
 Agents on Windows Server 2022 and 2025 offer it, on a page of the web UI. The Server relays the RDP connection between the browser and the Agent. The Agent ends its TLS, so the Server can read what passes: the account name, the sign-in exchange (NTLM challenge and response, from which a weak password can be guessed offline) and what is typed inside the desktop, passwords included. RDP also sends the account's password once more after that exchange, readable to the Server: the web page overwrites it with zeros before it leaves the browser. Before it connects, the page checks that this is in place, and otherwise sends no password. It does not send a message it cannot blank. If it can only tell afterwards that the connection went around the blanking, the password may already have reached the Server, and the page says so. The Server still sees how long the password is. Three risks remain, listed under Limits below: guessing a weak password, a hacked Server, and passwords typed inside the desktop. The Server records none of what passes. Before it records or shows the user name the Agent reports for a Private Desktop or a Console Takeover, the Server removes control and invisible formatting characters from it. The Audit log has who opened it, from which address, on which Endpoint, the account name, how long it lasted, how many bytes passed, how many people were notified, whether a Prompt was required and answered, why it ended, and its `session`: `signed_out` when the Operator ended it and Windows confirmed the sign-out, `left` for everything else (also a sign-out from inside Windows).
@@ -87,6 +100,7 @@ Webhook URLs must be `https`. Before each post the Server resolves the host and 
 | See Endpoints, Inventory, software, Samples, Alerts | all Environments | yes |
 | Run Commands (as root or SYSTEM) | yes | yes |
 | Open a Remote Shell (as root or SYSTEM) | yes | yes |
+| Take over a screen (Console Takeover) | yes | yes |
 | Install Updates, set the Update policy and Holds | yes | yes |
 | Install Software: start and cancel Software installs, and uninstalls, of winget applications (Windows), and package installs and uninstalls on Linux | yes | yes |
 | Create and revoke Pairing Tokens | yes | yes |
@@ -123,6 +137,8 @@ Everything is in Postgres, except the Agent CA in the state directory.
 | Operators, password hashes, webhook URLs and secrets | until deleted |
 
 What is typed and shown in a Remote Shell is not stored on the Server: the Audit log has who opened it, from which address, on which Endpoint, how long it lasted, how many bytes passed, how many people were notified, whether a Prompt was required and answered, and why it ended. The shell itself may keep a history on the Endpoint, as `bash` does. If the Server stops while a shell is open, the entry for its end is missing.
+
+The pictures, keys and pointer movement of a Console Takeover are not stored on the Server. Its Audit log entries are listed under [Console Takeovers](#console-takeovers). If the Server stops while one is open, the entry for its end is missing.
 
 Command output can contain anything a script printed, including secrets. Treat the database and its backups as sensitive.
 

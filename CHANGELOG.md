@@ -9,6 +9,7 @@
 - The Prompt was checked by hand on Windows 11 only, with one person signed in. On macOS only
   automated tests ran: try it on one before you require it there.
 - Console Takeover needs the Agent at this version. It was checked by hand on Windows 11 only.
+  Its web page was not tried on a real Windows computer: it was tested against a stand-in.
 
 ### Added
 
@@ -18,8 +19,10 @@
   while anyone is signed in. See [the guide](doc/guide/remote-shell.md#ask-the-person-first).
 - Console Takeover in the Server and the Windows Agent: an Operator sees and controls the screen of
   the person signed in, who must agree first and sees a banner with a Stop button throughout. Admins
-  can turn the question off per Environment, not the banner. The web UI has no page for it yet, so
-  only the Operator API can start one.
+  can turn the question off per Environment, not the banner.
+- A Console Takeover page in the web UI, opened with **Take over screen** on the Endpoint's page,
+  and the Environment setting **Ask the person before a Console Takeover**. See
+  [the guide](doc/guide/console-takeover.md).
 - Private Desktop: a desktop of the Operator's own over Windows Remote Desktop, opened from the
   Endpoint's page in the web UI. The page removes the Windows password from what the Server can
   read, and closes the connection if it cannot. See [the guide](doc/guide/private-desktop.md).

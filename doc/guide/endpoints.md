@@ -22,13 +22,15 @@ The page has tabs:
 
 | Tab | Shows |
 |---|---|
-| **Overview** | Compliance and the Agent side by side, whether [remote control asks the person first](remote-shell.md#ask-the-person-first), Monitoring charts, watched Services, the live process list, and Run a Command with the Command history |
+| **Overview** | Compliance and the Agent side by side, whether [remote control asks the person first](remote-shell.md#ask-the-person-first) (a Remote Shell and a [Console Takeover](console-takeover.md#settings) each say), Monitoring charts, watched Services, the live process list, and Run a Command with the Command history |
 | **Inventory** | OS, CPU, memory, disks, IP addresses and timezone, from the Agent's latest Inventory |
 | **Tags** | The Endpoint's Tags |
 | **Scheduled patching** | The next Update window and the last scheduled run ([Patching](patching.md)) |
 | **Updates** | Pending Updates, Install, and the Update Install history |
 | **Alerts** | Alerts on or off, and this Endpoint's offline, CPU, memory and disk thresholds (empty uses the Environment's); see [Monitoring and alerts](monitoring-and-alerts.md) |
 | **Software** | Installed software, with a filter, and on Windows the Software updates ([Software](software.md)) |
+
+Above the tabs, **Remote shell**, **Take over screen** ([Console Takeover](console-takeover.md)) and **Private desktop** open in a new tab. **Always ask the person first**, on Overview, makes all of them ask on this Endpoint; the Environment has [its own setting for takeovers](console-takeover.md#settings).
 
 **CLI:** `valencermm endpoint show <endpoint>` prints the same facts in one place: Inventory, Compliance, scheduled patching and watched services.
 

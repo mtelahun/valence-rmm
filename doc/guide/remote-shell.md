@@ -33,7 +33,7 @@ By default a Remote Shell starts without asking. To require a yes, turn on a Pro
 - **For an Environment** (Admins only): open it and tick **Ask the person before a Remote Shell starts**.
 - **For one Endpoint:** on its page, tick **Always ask the person first**. Any Operator with access can turn this on; only an Admin can turn it off.
 
-Either one is enough. A change applies to the next Remote Shell.
+Either one is enough. A change applies to the next Remote Shell. A [Console Takeover](console-takeover.md#settings) has an Environment setting of its own; the Endpoint's covers both.
 
 Everyone signed in at a desktop is asked at once, with your username. The first answer decides, and No (**Cancel** on Windows, where **OK** means yes) is the default button. The shell does not start when:
 
