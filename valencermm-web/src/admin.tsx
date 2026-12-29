@@ -267,13 +267,16 @@ function OwnerForm({ environment, saved, failed }: { environment: Environment; s
 }
 
 function RemoteControl({ environment, isAdmin, saved, failed }: { environment: Environment; isAdmin: boolean; saved: () => void; failed: (e: unknown) => void }) {
-  const [remoteShell, setRemoteShell] = useState(environment.promptRemoteShell);
-  const [consoleTakeover, setConsoleTakeover] = useState(environment.promptConsoleTakeover);
+  // What the Admin changed, and nothing else, is sent: this page may be out of date, and the Server
+  // keeps a setting that is left out.
+  const [remoteShell, setRemoteShell] = useState<boolean>();
+  const [consoleTakeover, setConsoleTakeover] = useState<boolean>();
+  useEffect(() => setRemoteShell(undefined), [environment.promptRemoteShell]);
+  useEffect(() => setConsoleTakeover(undefined), [environment.promptConsoleTakeover]);
   const save = (e: Event) => {
     e.preventDefault();
     if (
-      environment.promptConsoleTakeover &&
-      !consoleTakeover &&
+      consoleTakeover === false &&
       !confirm(
         "Turn off asking before a Console Takeover? People will no longer be asked, only told. The law or an agreement with staff may require asking them.",
       )
@@ -288,11 +291,12 @@ function RemoteControl({ environment, isAdmin, saved, failed }: { environment: E
         <label>
           <input
             type="checkbox"
-            checked={remoteShell}
+            checked={remoteShell ?? environment.promptRemoteShell}
             disabled={!isAdmin}
             aria-describedby="prompt-remote-shell"
             onInput={(e) => {
-              setRemoteShell(e.currentTarget.checked);
+              const on = e.currentTarget.checked;
+              setRemoteShell(on === environment.promptRemoteShell ? undefined : on);
             }}
           />{" "}
           Ask the person before a Remote Shell starts
@@ -300,11 +304,12 @@ function RemoteControl({ environment, isAdmin, saved, failed }: { environment: E
         <label>
           <input
             type="checkbox"
-            checked={consoleTakeover}
+            checked={consoleTakeover ?? environment.promptConsoleTakeover}
             disabled={!isAdmin}
             aria-describedby="prompt-console-takeover"
             onInput={(e) => {
-              setConsoleTakeover(e.currentTarget.checked);
+              const on = e.currentTarget.checked;
+              setConsoleTakeover(on === environment.promptConsoleTakeover ? undefined : on);
             }}
           />{" "}
           Ask the person before a Console Takeover
