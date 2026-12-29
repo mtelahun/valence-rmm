@@ -15,6 +15,8 @@ const WRONG_PASSWORD = 1;
 const LOGON_FAILURE = 2;
 
 const NOT_BLANKED = "The page could not remove the password from what it was about to send, so it sent nothing and closed the connection.";
+const NOT_SENT = "The page could not make sure that it can remove the password, so it did not connect to Windows and sent no password.";
+const MAY_HAVE_SENT = "The page could not make sure that it removed the password, so the password may have reached the Server.";
 const NOT_ACCEPTED = "Windows did not accept the account or password.";
 const CANCELLED = "You cancelled it.";
 const LOST = "The desktop was closed, or the connection to it was lost or could not be made.";
@@ -60,22 +62,36 @@ function loadIronRdp() {
   return loading;
 }
 
+// Taken before an attempt replaces it: the control connection is never refused, and one attempt's
+// replacement never builds on another's.
+const BrowserWebSocket = window.WebSocket;
+
 /**
- * Has the socket that IronRDP opens to `url` send through a `Blanker`, and no other socket.
- * Returns what puts the browser's own WebSocket back.
+ * Has the socket that IronRDP opens to `url` send through a `Blanker`, and lets no other socket
+ * send. `inPlace` says whether window.WebSocket could be replaced, `seen` what came through, and
+ * `restore` puts the browser's own back.
  */
-function blankSends(url: string, blanker: Blanker, opened: (socket: WebSocket) => void, failed: () => void) {
-  const Native = window.WebSocket;
-  window.WebSocket = class extends Native {
+function blankSends(url: string, blanker: Blanker, opened: (socket: WebSocket) => void, failed: () => void, refuse: () => void) {
+  const seen = { open: false, sent: false, refused: false };
+  const Blanking = class extends BrowserWebSocket {
     #sent = Promise.resolve();
 
     constructor(address: string | URL, protocols?: string | string[]) {
       super(address, protocols);
-      if (this.url === url) opened(this);
+      if (this.url !== url) {
+        seen.refused = true;
+        this.close();
+        // Not from inside IronRDP's call.
+        queueMicrotask(refuse);
+        return;
+      }
+      this.addEventListener("open", () => (seen.open = true));
+      opened(this);
     }
 
     send(data: string | BufferSource | Blob) {
-      if (this.url !== url) return super.send(data);
+      if (this.url !== url) return;
+      seen.sent = true;
       // IronRDP sends Blobs, which can only be read later: the chain keeps their order.
       const bytes = new Blob([data]).arrayBuffer();
       this.#sent = this.#sent
@@ -89,8 +105,16 @@ function blankSends(url: string, blanker: Blanker, opened: (socket: WebSocket) =
         });
     }
   };
-  return () => {
-    window.WebSocket = Native;
+  // An assignment that does not take may throw: `inPlace` says whether it took.
+  try {
+    window.WebSocket = Blanking;
+  } catch {}
+  return {
+    seen,
+    inPlace: window.WebSocket === Blanking,
+    restore: () => {
+      if (window.WebSocket === Blanking) window.WebSocket = BrowserWebSocket;
+    },
   };
 }
 
@@ -215,9 +239,11 @@ function PrivateDesktop({ endpointId }: { endpointId: string }) {
       setEnding(why);
       setState(state);
     };
+    // What the page must say about the password, whatever else happened.
+    const warns = (why: string) => why === NOT_SENT || why === MAY_HAVE_SENT;
     const settle = () => {
       if (done) return;
-      const why = reason === "closed" || !reason ? failure || (endAsked ? (started ? ENDED.closed : CANCELLED) : "") : (ENDED[reason] ?? "The desktop ended.");
+      const why = warns(failure) ? failure : reason === "closed" || !reason ? failure || (endAsked ? (started ? ENDED.closed : CANCELLED) : "") : (ENDED[reason] ?? "The desktop ended.");
       const end = () => {
         finish("ended", why || LOST);
         // Access may be what was lost.
@@ -231,14 +257,16 @@ function PrivateDesktop({ endpointId }: { endpointId: string }) {
     };
     const fail = (why: string) => {
       // IronRDP also stops because Windows signs out, which is what End asked for.
-      if (endAsked && why !== NOT_BLANKED) return;
-      if (failure !== NOT_BLANKED) failure = why;
+      if (endAsked && why !== NOT_BLANKED && !warns(why)) return;
+      // The desktop may have ended before IronRDP's attempt did.
+      if (done && warns(why)) return setEnding(why);
+      if (why === MAY_HAVE_SENT || (failure !== NOT_BLANKED && !warns(failure))) failure = why;
       settle();
     };
-    const notBlanked = () => {
+    const stop = (why: string) => {
       picture?.close();
       ui?.shutdown();
-      fail(NOT_BLANKED);
+      fail(why);
     };
 
     askEnd.current = () => {
@@ -278,11 +306,15 @@ function PrivateDesktop({ endpointId }: { endpointId: string }) {
           }),
         )
         .build();
-      const restore = blankSends(url, blanker, (socket) => (picture = socket), notBlanked);
+      const blanking = blankSends(url, blanker, (socket) => (picture = socket), () => stop(NOT_BLANKED), () => stop(NOT_SENT));
+      if (!blanking.inPlace) return stop(NOT_SENT);
+      // IronRDP makes its socket before anything else can happen, so only a Cancel from before this
+      // call can have stopped the attempt before there was one.
+      const stopped = endAsked;
       try {
-        const session = await ui.connect(config).finally(restore);
+        const session = await ui.connect(config).finally(blanking.restore);
+        if (!blanker.blanked) return stop(MAY_HAVE_SENT);
         if (done) return ui.shutdown();
-        if (!blanker.blanked) return notBlanked();
         ui.setVisibility(true);
         if (!endAsked) {
           isOpen = true;
@@ -292,6 +324,11 @@ function PrivateDesktop({ endpointId }: { endpointId: string }) {
         await session.run();
         fail(LOST);
       } catch (e) {
+        const { open, sent, refused } = blanking.seen;
+        // A socket that never opened is a network failure. With none at all, IronRDP went another
+        // way, unless the page stopped the attempt first.
+        const around = picture ? open && !sent : !stopped;
+        if (!blanker.blanked && !refused && around) return stop(MAY_HAVE_SENT);
         const kind = (e as Partial<IronError>).kind?.();
         fail(kind === WRONG_PASSWORD || kind === LOGON_FAILURE ? NOT_ACCEPTED : LOST);
       }
@@ -309,7 +346,8 @@ function PrivateDesktop({ endpointId }: { endpointId: string }) {
       return;
     }
     setSignedOut(false);
-    control = new WebSocket(`wss://${location.host}/remote-desktop/ws/${ticket}`);
+    if (endAsked) return finish("refused", CANCELLED);
+    control = new BrowserWebSocket(`wss://${location.host}/remote-desktop/ws/${ticket}`);
     control.onopen = () => {
       if (endAsked) sendEnd();
     };

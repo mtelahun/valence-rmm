@@ -29,6 +29,8 @@ It does not start with an account that someone is signed in with, unless you ope
 
 **Two people at a time:** without the Remote Desktop Session Host role, Windows Server lets two signed-in people be connected at once, counting the one at the screen. If both places are taken, one of them must sign out or disconnect first.
 
+If the page says that the password may have reached the Server, change the password of that Windows account.
+
 ## On the desktop
 
 - **Leave it by keyboard:** Ctrl+Shift+Enter leaves the desktop and full screen, and moves to the **End** button. Other keys go to the desktop.
