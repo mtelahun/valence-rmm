@@ -1126,7 +1126,7 @@ impl<W: Windows> Desktops<W> {
     /// connected to it. Whether Windows confirmed it. `late`: the Agent closed its own connection
     /// some time ago, so a session still connected may be somebody's and stays remembered.
     /// `closed`: when an **End** closed that connection; a session connected to since is somebody's
-    /// too, connected or not, and stays remembered.
+    /// too, connected or not. It stays remembered only if `entry` holds that connection's time.
     async fn sign_out(&self, entry: &Entry, late: bool, closed: Option<i64>) -> bool {
         let signing = async {
             let sessions = self.sessions().await?;
