@@ -27,6 +27,12 @@ const PRIVATE_DESKTOP_CSP: &str = "default-src 'self'; script-src 'self' 'wasm-u
     style-src 'self' 'unsafe-inline'; connect-src 'self' data:; \
     frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
+/// The Console Takeover page's own policy: noVNC draws JPEG areas and the pointer from `data:`
+/// addresses.
+const CONSOLE_TAKEOVER_PAGE: &str = "console-takeover.html";
+const CONSOLE_TAKEOVER_CSP: &str = "default-src 'self'; img-src 'self' data:; \
+    frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
+
 const PLACEHOLDER: &str = "<!doctype html><title>ValenceRMM</title><p>The web UI is not built. \
     Run <code>npm ci &amp;&amp; npm run build</code> in <code>valencermm-web/</code> and rebuild the Server.</p>";
 
@@ -71,6 +77,7 @@ pub async fn serve(uri: Uri) -> Response {
         HeaderValue::from_static(match path {
             REMOTE_SHELL_PAGE => REMOTE_SHELL_CSP,
             PRIVATE_DESKTOP_PAGE => PRIVATE_DESKTOP_CSP,
+            CONSOLE_TAKEOVER_PAGE => CONSOLE_TAKEOVER_CSP,
             _ => CSP,
         }),
     );
@@ -103,7 +110,13 @@ mod tests {
              style-src 'self' 'unsafe-inline'; connect-src 'self' data:; \
              frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
         );
+        assert_eq!(
+            csp("/console-takeover.html").await,
+            "default-src 'self'; img-src 'self' data:; \
+             frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+        );
         for path in [
+            "/console-takeover",
             "/",
             "/index.html",
             "/remote-shell",
@@ -111,7 +124,14 @@ mod tests {
             "/assets/x.js",
         ] {
             let page = csp(path).await;
-            for looser in ["unsafe", "data:", "script-src", "style-src", "connect-src"] {
+            for looser in [
+                "unsafe",
+                "data:",
+                "script-src",
+                "style-src",
+                "connect-src",
+                "img-src",
+            ] {
                 assert!(!page.contains(looser), "{path}: {looser}");
             }
         }
