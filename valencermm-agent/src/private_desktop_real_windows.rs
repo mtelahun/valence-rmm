@@ -272,6 +272,8 @@ fn passwords() {
         let label = &case.label;
         if let Some(error) = &case.set_error {
             println!("{label}: could not set ({error})");
+            // Not a sign-in result, but an untried case must not pass.
+            failed.push(label.as_str());
             continue;
         }
         match try_password(case) {
