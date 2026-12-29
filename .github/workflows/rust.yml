@@ -79,6 +79,7 @@ jobs:
 
   agent-other-os:
     # The Agent ships for Windows and macOS too; build, lint and unit-test it there.
+    # On Windows, also run the command-line tool.
     name: Agent (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
@@ -95,6 +96,17 @@ jobs:
       - run: cargo test -p valencermm-agent --lib --locked
       - if: runner.os == 'Windows'
         run: cargo test -p valencermm-agent --test desktop_helper --locked -- --nocapture
+      # A debug build, run through its own startup: it once overflowed the stack here.
+      - name: Run the command-line tool
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          cargo build -p valencermm-cli --locked
+          code=0
+          out=$(echo pw | target/debug/valencermm login https://127.0.0.1:1 --username ann --password-stdin 2>&1) || code=$?
+          printf '%s\nexit code %s\n' "$out" "$code"
+          [ "$code" -eq 1 ]
+          grep -q "cannot reach" <<<"$out"
 
   coverage:
     name: Code coverage
