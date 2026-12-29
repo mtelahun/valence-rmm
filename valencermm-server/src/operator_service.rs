@@ -1035,6 +1035,16 @@ impl OperatorService for OperatorApi {
         Ok(Response::new(StartPrivateDesktopResponse { id, ticket }))
     }
 
+    async fn cancel_private_desktop(
+        &self,
+        req: Request<CancelPrivateDesktopRequest>,
+    ) -> Result<Response<CancelPrivateDesktopResponse>, Status> {
+        let operator = authenticate(&self.pool, &req).await?;
+        let controls = &self.sessions.remote_control;
+        controls.cancel(&req.get_ref().ticket, &operator.token_hash);
+        Ok(Response::new(CancelPrivateDesktopResponse {}))
+    }
+
     async fn set_endpoint_alert_settings(
         &self,
         req: Request<SetEndpointAlertSettingsRequest>,

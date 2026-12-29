@@ -98,6 +98,9 @@ service OperatorService {
   // at /remote-desktop/ws/<ticket> carries only the JSON messages; its "started" has the ticket
   // for /remote-desktop/rdp/<ticket>, which carries the RDP bytes. At most two on each Endpoint.
   rpc StartPrivateDesktop(StartPrivateDesktopRequest) returns (StartPrivateDesktopResponse);
+  // Gives up a Private Desktop's unused ticket, freeing its place. Only the login it was given
+  // to can; anything else changes nothing, and still succeeds.
+  rpc CancelPrivateDesktop(CancelPrivateDesktopRequest) returns (CancelPrivateDesktopResponse);
   rpc SetEndpointAlertSettings(SetEndpointAlertSettingsRequest) returns (Endpoint);
   // Replaces the Endpoint's watched-service additions and exclusions; takes effect when the
   // Agent reconnects.
@@ -665,6 +668,13 @@ message StartPrivateDesktopResponse {
   // Opens /remote-desktop/ws/<ticket>. Works once, within 30 seconds, for this login only.
   string ticket = 2;
 }
+
+message CancelPrivateDesktopRequest {
+  // From StartPrivateDesktop.
+  string ticket = 1;
+}
+
+message CancelPrivateDesktopResponse {}
 
 message AddEndpointTagRequest {
   string endpoint_id = 1;
