@@ -197,6 +197,19 @@ jobs:
             --ignored --nocapture --test-threads=1 2>&1 | tee rdp-test.log
           # A filter that matches nothing also succeeds.
           grep -q 'test result: ok. 2 passed' rdp-test.log
+      # What Windows itself recorded about the sessions, to explain a failure.
+      - name: Show the session events
+        if: failure()
+        shell: powershell
+        run: |
+          foreach ($log in 'Microsoft-Windows-TerminalServices-LocalSessionManager/Operational',
+                           'Microsoft-Windows-RemoteDesktopServices-RdpCoreTS/Operational') {
+            "== $log"
+            Get-WinEvent -LogName $log -MaxEvents 150 | Sort-Object TimeCreated |
+              ForEach-Object { '{0:HH:mm:ss.fff} {1} {2}' -f $_.TimeCreated, $_.Id, ($_.Message -replace '\s+', ' ') }
+          }
+          reg query 'HKLM\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' /v fResetBroken
+          reg query 'HKLM\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
 
   coverage:
     name: Code coverage

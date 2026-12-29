@@ -112,7 +112,8 @@ fn wait_until(
             return Ok(sessions);
         }
         if start.elapsed() > WAIT {
-            bail!("{what} not seen within {WAIT:?}: {sessions:?}");
+            let all = System.sessions()?;
+            bail!("{what} not seen within {WAIT:?}: {sessions:?}; all sessions: {all:?}");
         }
         thread::sleep(Duration::from_millis(100));
     }
