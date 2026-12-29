@@ -405,13 +405,13 @@ impl RemoteControls {
             .then_some(control)
     }
 
-    /// Gives up a Private Desktop's unused ticket, if it was issued to this login.
-    pub fn cancel(&self, ticket: &str, token_hash: &[u8]) {
+    /// Gives up an unused ticket of this kind, if it was issued to this login.
+    pub fn cancel(&self, kind: Kind, ticket: &str, token_hash: &[u8]) {
         let hash = hash_secret(ticket);
         let mut waiting = self.waiting.lock().unwrap();
         let unused = match waiting.get(&hash) {
-            // Not `channel()`, which a Console Takeover shares.
-            Some(c) if c.start.kind == Kind::Private && c.start.token_hash == token_hash => {
+            // Not `channel()`, which a Console Takeover and a Private Desktop share.
+            Some(c) if c.start.kind == kind && c.start.token_hash == token_hash => {
                 waiting.remove(&hash)
             }
             _ => None,

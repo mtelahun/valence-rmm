@@ -1041,8 +1041,18 @@ impl OperatorService for OperatorApi {
     ) -> Result<Response<CancelPrivateDesktopResponse>, Status> {
         let operator = authenticate(&self.pool, &req).await?;
         let controls = &self.sessions.remote_control;
-        controls.cancel(&req.get_ref().ticket, &operator.token_hash);
+        controls.cancel(Kind::Private, &req.get_ref().ticket, &operator.token_hash);
         Ok(Response::new(CancelPrivateDesktopResponse {}))
+    }
+
+    async fn cancel_console_takeover(
+        &self,
+        req: Request<CancelConsoleTakeoverRequest>,
+    ) -> Result<Response<CancelConsoleTakeoverResponse>, Status> {
+        let operator = authenticate(&self.pool, &req).await?;
+        let controls = &self.sessions.remote_control;
+        controls.cancel(Kind::Takeover, &req.get_ref().ticket, &operator.token_hash);
+        Ok(Response::new(CancelConsoleTakeoverResponse {}))
     }
 
     async fn set_endpoint_alert_settings(

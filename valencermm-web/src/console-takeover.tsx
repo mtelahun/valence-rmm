@@ -38,7 +38,7 @@ const SEND_KEYS: [string, [number, string][]][] = [
   ["Print Screen", [[0xff61, "PrintScreen"]]],
 ];
 
-type State = "idle" | "connecting" | "asking" | "open" | "ended" | "refused";
+type State = "idle" | "connecting" | "cancelling" | "asking" | "open" | "ended" | "refused";
 type Screen = { monitors: number; monitor: number; pause: "none" | "locked" | "secure_screen" | "our_message"; admin_window: boolean };
 
 /**
@@ -80,7 +80,9 @@ function ConsoleTakeover({ endpointId }: { endpointId: string }) {
   const picture = useRef<{ rfb: RFB; channel: ReturnType<typeof channel> } | undefined>(undefined);
   /** Which start this is, so that nothing late from an earlier one is listened to. */
   const attempt = useRef(0);
-  const running = state === "connecting" || state === "asking" || state === "open";
+  /** Cancel was chosen before there was a WebSocket to say it on. */
+  const cancelled = useRef(false);
+  const running = state === "connecting" || state === "cancelling" || state === "asking" || state === "open";
   const pause = state === "open" ? (screen?.pause ?? "none") : "none";
   const covered = pause === "locked" || pause === "secure_screen" ? PAUSED[pause] : "";
 
@@ -173,22 +175,29 @@ function ConsoleTakeover({ endpointId }: { endpointId: string }) {
     setError("");
     setUser("");
     setByCharacter(false);
+    cancelled.current = false;
     let ticket: string;
     try {
       ({ ticket } = await api.startConsoleTakeover({ endpointId }));
     } catch (e) {
-      if (mine !== attempt.current) return;
       setState("refused");
       if (needsLogin(e)) setSignedOut(true);
       else setEnding({ reason: "", text: message(e) });
       return;
     }
-    // Cancelled meanwhile: the unused ticket expires.
-    if (mine !== attempt.current) return;
     setSignedOut(false);
+    if (cancelled.current) {
+      // Waited for, so Start is not offered while the place is taken. The ticket expires anyway.
+      await api.cancelConsoleTakeover({ ticket }).catch(() => {});
+      return finish("closed");
+    }
     const ws = new WebSocket(`wss://${location.host}/remote-desktop/ws/${ticket}`);
     ws.binaryType = "arraybuffer";
     socket.current = ws;
+    // Cancelled while connecting.
+    ws.onopen = () => {
+      if (cancelled.current) tell({ type: "end" });
+    };
     ws.onmessage = ({ data }: MessageEvent<ArrayBuffer | string>) => {
       if (mine !== attempt.current) return;
       if (typeof data !== "string") {
@@ -196,6 +205,8 @@ function ConsoleTakeover({ endpointId }: { endpointId: string }) {
         return;
       }
       const msg = JSON.parse(data) as { type: string; reason?: string; user?: string } & Screen;
+      // Once cancelled, only the end is of interest.
+      if (cancelled.current && msg.type !== "ended") return;
       if (msg.type === "asking") setState("asking");
       else if (msg.type === "started") {
         setState("open");
@@ -216,14 +227,17 @@ function ConsoleTakeover({ endpointId }: { endpointId: string }) {
       else if (msg.type === "ended") finish(msg.reason ?? "");
     };
     ws.onclose = () => {
-      if (mine === attempt.current) finish("connection_lost");
+      if (mine === attempt.current) finish(cancelled.current ? "closed" : "connection_lost");
     };
   }
 
   function end() {
-    // The Server answers with `ended`. Before it can be told, closing is the way to cancel.
+    // The Server answers with `ended`.
     if (socket.current?.readyState === WebSocket.OPEN) tell({ type: "end" });
-    else finish("closed");
+    else {
+      cancelled.current = true;
+      setState("cancelling");
+    }
   }
 
   function sendKeys(keys: [number, string][]) {
@@ -235,6 +249,7 @@ function ConsoleTakeover({ endpointId }: { endpointId: string }) {
   const says = {
     idle: "Not started.",
     connecting: "Connecting…",
+    cancelling: "Cancelling…",
     asking: "Waiting for the person at the computer to agree, for up to 30 seconds.",
     open: covered
       ? `Paused. ${covered}.`
@@ -285,6 +300,8 @@ function ConsoleTakeover({ endpointId }: { endpointId: string }) {
                         onClick={(e) => {
                           sendKeys(keys);
                           e.currentTarget.closest("details")!.open = false;
+                          // Or it is left on a hidden button, and what is typed next goes nowhere.
+                          picture.current?.rfb.focus({ preventScroll: true });
                         }}
                       >
                         {name}
@@ -309,11 +326,11 @@ function ConsoleTakeover({ endpointId }: { endpointId: string }) {
             )}
             {running ? (
               // A held Enter that brought the focus here must not end it.
-              <button ref={endButton} class="danger" onClick={end} onKeyDown={(e) => e.repeat && e.preventDefault()}>
+              <button key="end" ref={endButton} class="danger" disabled={state === "cancelling"} onClick={end} onKeyDown={(e) => e.repeat && e.preventDefault()}>
                 {state === "open" ? "End" : "Cancel"}
               </button>
             ) : (
-              <button disabled={!endpoint && !error && !signedOut} onClick={() => void start()}>
+              <button key="start" disabled={!endpoint && !error && !signedOut} onClick={() => void start()}>
                 {endpoint?.prompts ? "Ask and start" : "Start"}
               </button>
             )}
@@ -339,7 +356,7 @@ function ConsoleTakeover({ endpointId }: { endpointId: string }) {
           <div ref={box} class="screen" />
           {covered && <div class="cover" aria-hidden="true">{covered}</div>}
         </div>
-        {running && <p id="leave" class="muted">Tab goes to the remote screen. To leave it, press Ctrl+Shift+Enter.</p>}
+        {state === "open" && <p id="leave" class="muted">Tab goes to the remote screen. To leave it, press Ctrl+Shift+Enter.</p>}
       </div>
       {!running && endpoint && (
         <p>

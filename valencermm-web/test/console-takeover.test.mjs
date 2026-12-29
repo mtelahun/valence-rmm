@@ -35,7 +35,8 @@ async function open(t, path, scenario = {}) {
     standIn.kill();
   });
   const [address] = await once(createInterface(standIn.stdout), "line");
-  await context.request.post(`${address}/scenario`, { data: JSON.stringify(scenario) });
+  const answer = (s) => context.request.post(`${address}/scenario`, { data: JSON.stringify(s) });
+  await answer(scenario);
   const page = await context.newPage();
   const errors = [];
   page.on("pageerror", (e) => errors.push(e.stack));
@@ -62,6 +63,7 @@ async function open(t, path, scenario = {}) {
   const response = await page.goto(`${address}/${path}`);
   return {
     policy: response.headers()["content-security-policy"],
+    scenario: answer,
     page,
     errors,
     received: async () => (await context.request.get(`${address}/received`)).json(),
@@ -114,6 +116,11 @@ test("the Endpoint page offers a takeover, or says why not", async (t) => {
   }
 });
 
+test("the Endpoint page names all that are Offline as a list", async (t) => {
+  const { page } = await open(t, "index.html#/endpoints/endpoint", { consoleTakeover: OFFLINE, privateDesktop: OFFLINE });
+  await page.getByText("Remote shell, Take over screen and Private desktop: Offline").waitFor();
+});
+
 test("the Endpoint page says whether a takeover asks first", async (t) => {
   for (const [scenario, text] of [
     [{ takeoverPrompts: true }, "A Console Takeover asks the person at the screen first: the Environment asks for it."],
@@ -141,7 +148,34 @@ test("turning the Environment's takeover Prompt off asks an Admin first", async 
   page.once("dialog", (d) => void d.accept());
   await save.click();
   await until(async () => (await received()).prompts.length === 1, "the call");
-  assert.deepEqual((await received()).prompts[0], { remoteShell: true, consoleTakeover: false, privateDesktop: null });
+  assert.deepEqual((await received()).prompts[0], { remoteShell: null, consoleTakeover: false, privateDesktop: null });
+});
+
+test("saving sends only what the Admin changed, so an out-of-date page turns nothing off", async (t) => {
+  // The page shows the takeover Prompt off; another Admin turns it on after it has loaded.
+  const { page, received, scenario } = await open(t, "index.html#/environments/environment/overview", { environmentPrompt: false });
+  const takeover = page.getByRole("checkbox", { name: "Ask the person before a Console Takeover" });
+  const shell = page.getByRole("checkbox", { name: "Ask the person before a Remote Shell starts" });
+  const save = page.locator("form", { has: takeover }).getByRole("button", { name: "Save" });
+  await takeover.waitFor();
+  await scenario({ environmentPrompt: true });
+  const asked = [];
+  page.on("dialog", (d) => {
+    asked.push(d.message());
+    void d.accept();
+  });
+  await takeover.check();
+  await takeover.uncheck();
+  await shell.uncheck();
+  await save.click();
+  await until(async () => (await received()).prompts.length === 1, "the call");
+  assert.deepEqual((await received()).prompts[0], { remoteShell: false, consoleTakeover: null, privateDesktop: null });
+  // The page has caught up, and the next save leaves it alone too.
+  await until(() => takeover.isChecked(), "the reload");
+  await save.click();
+  await until(async () => (await received()).prompts.length === 2, "the call");
+  assert.equal((await received()).prompts[1].consoleTakeover, null);
+  assert.deepEqual(asked, []);
 });
 
 test("others see the Environment's takeover Prompt but cannot change it", async (t) => {
@@ -231,8 +265,8 @@ test("a start that fails says why", async (t) => {
   assert.equal(await page.evaluate(() => window.sockets), 0);
 });
 
-test("Cancel before the Server has answered opens nothing", async (t) => {
-  const { page } = await open(t, "console-takeover.html#endpoint");
+test("Cancel before the Server has answered gives the ticket up and opens nothing", async (t) => {
+  const { page, received } = await open(t, "console-takeover.html#endpoint");
   let release;
   const held = new Promise((done) => (release = done));
   await page.route("**/StartConsoleTakeover", async (route) => {
@@ -241,13 +275,32 @@ test("Cancel before the Server has answered opens nothing", async (t) => {
   });
   await button(page, "Ask and start").click();
   await button(page, "Cancel").click();
-  await shows(page, "You ended the takeover.");
-  const answered = page.waitForResponse("**/StartConsoleTakeover");
+  // Start is not offered while the ticket still holds the Endpoint's place.
+  await shows(page, "Cancelling…");
+  assert.ok(await button(page, "Cancel").isDisabled());
+  assert.equal(await button(page, "Ask and start").count(), 0);
   release();
-  await (await answered).finished();
-  await page.waitForTimeout(300);
   await shows(page, "You ended the takeover.");
+  await button(page, "Ask and start").waitFor();
+  assert.ok((await received()).calls.includes("CancelConsoleTakeover"));
   assert.equal(await page.evaluate(() => window.sockets), 0);
+});
+
+test("Cancel while the WebSocket is connecting ends it once it can be told", async (t) => {
+  const { page, received } = await open(t, "console-takeover.html#endpoint");
+  // In the same task as the socket is made, so that it cannot have opened yet.
+  await page.evaluate(() => {
+    const Made = window.WebSocket;
+    window.WebSocket = class extends Made {
+      constructor(...args) {
+        super(...args);
+        queueMicrotask(() => [...document.querySelectorAll("button")].find((b) => b.textContent === "Cancel").click());
+      }
+    };
+  });
+  await button(page, "Ask and start").click();
+  await shows(page, "You ended the takeover.");
+  assert.deepEqual((await received()).takeover.texts, ['{"type":"end"}']);
 });
 
 test("the picture is drawn within the page's policy, and text frames leave noVNC alone", async (t) => {
@@ -347,6 +400,7 @@ test("the toolbar", async (t) => {
     await until(async () => (await received()).takeover.keys.length >= seen + wanted.length, name);
     assert.deepEqual((await received()).takeover.keys.slice(seen), wanted, name);
     seen += wanted.length;
+    assert.equal(await page.evaluate(() => document.activeElement.getAttribute("aria-label")), "Remote screen", name);
   }
 
   const sizes = () =>
