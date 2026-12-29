@@ -4,3 +4,4 @@
 /.env
 /certs/
 .claude/launch.json
+/valencermm-agent/test/rdp-client/target/

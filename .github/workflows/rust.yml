@@ -108,6 +108,96 @@ jobs:
           [ "$code" -eq 1 ]
           grep -q "cannot reach" <<<"$out"
 
+  private-desktop-windows:
+    # What the Agent relies on when a person signs in by Remote Desktop, measured on a real
+    # Windows Server: the client in valencermm-agent/test/rdp-client signs in over loopback.
+    name: Private Desktop on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            valencermm-agent/test/rdp-client
+      - name: Build the test client
+        shell: bash
+        run: |
+          manifest=valencermm-agent/test/rdp-client/Cargo.toml
+          cargo clippy --manifest-path $manifest --locked -- -D warnings
+          cargo build --manifest-path $manifest --locked
+      # The machine is deleted after the job. Remote Desktop on, its firewall rules off.
+      - name: Turn Remote Desktop on
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $t = 'HKLM:\System\CurrentControlSet\Control\Terminal Server'
+          Set-ItemProperty $t fDenyTSConnections 0
+          Set-ItemProperty "$t\WinStations\RDP-Tcp" UserAuthentication 1
+          Disable-NetFirewallRule -DisplayGroup 'Remote Desktop'
+          Set-NetFirewallProfile -All -Enabled True
+          Restart-Service TermService -Force
+          for ($i = 0; $i -lt 60; $i++) {
+            if (Get-NetTCPConnection -LocalPort 3389 -State Listen -ErrorAction SilentlyContinue) { break }
+            Start-Sleep 1
+          }
+          (Get-CimInstance Win32_OperatingSystem).Caption
+          (Get-CimInstance Win32_OperatingSystem).Version
+      # One account per password case. The passwords go to the test in a file and nowhere else.
+      - name: Create the accounts
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function chars { -join ($args | ForEach-Object { [char]$_ }) }
+          # Label, what comes before the random part, what comes after it.
+          $cases = @(
+            @('plain', '', ''),
+            @('inner, leading and trailing spaces', '  in ner  ', '  '),
+            @('double quote, single quote and backtick', '"a''b`c', '"''`'),
+            @('backslashes', '\a\\b', '\\c\'),
+            @('ASCII punctuation', '!#$%&()*+,-./:;<=>?@[]^_{|}~', ''),
+            @('non-ASCII Latin-1', (chars 0xE9 0xFC 0xDF 0xA3), ''),
+            @('other scripts', (chars 0x20AC 0x416 0x434 0x3A9 0x3BB 0x4E2D 0x6587), ''),
+            @('outside the Basic Multilingual Plane', [char]::ConvertFromUtf32(0x1F600), '')
+          )
+          $accounts = @()
+          $n = 0
+          foreach ($case in $cases) {
+            $user = "pdtest$n"
+            $n++
+            # Upper case, lower case and digits, for Windows' complexity policy.
+            $password = $case[1] + 'Rt7' + [guid]::NewGuid().ToString('N') + $case[2]
+            $problem = $null
+            try {
+              New-LocalUser $user -Password (ConvertTo-SecureString $password -AsPlainText -Force) | Out-Null
+            } catch {
+              $problem = $_.FullyQualifiedErrorId
+              "$($case[0]): could not set ($problem)"
+            }
+            if (-not $problem) { Add-LocalGroupMember Administrators -Member $user }
+            $accounts += @{ label = $case[0]; user = $user; password = $password; set_error = $problem }
+          }
+          # WriteAllText writes UTF-8 without a byte order mark.
+          [IO.File]::WriteAllText("$env:RUNNER_TEMP\rdp-cases.json", (ConvertTo-Json $accounts))
+      - name: Sign in by Remote Desktop
+        shell: bash
+        env:
+          RDP_CLIENT: ${{ github.workspace }}/valencermm-agent/test/rdp-client/target/debug/rdp-client.exe
+          RDP_CASES: ${{ runner.temp }}/rdp-cases.json
+        run: |
+          cargo test -p valencermm-agent --lib --locked real_windows -- \
+            --ignored --nocapture --test-threads=1 2>&1 | tee rdp-test.log
+          # A filter that matches nothing also succeeds.
+          grep -q 'test result: ok. 2 passed' rdp-test.log
+
   coverage:
     name: Code coverage
     runs-on: ubuntu-latest

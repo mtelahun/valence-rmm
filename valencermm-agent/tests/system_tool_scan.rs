@@ -13,6 +13,8 @@ const ALLOWED: &[(&str, &str)] = &[
     ("self_update.rs", "new)"),
     ("self_update.rs", "std::env::current_exe()"),
     ("winget.rs", "winget)"),
+    // The test client, by the absolute path CI gives.
+    ("private_desktop_real_windows.rs", "client)"),
 ];
 
 /// `<file>:<line>` of each spawn in `source` whose program doesn't come from `system_tool`.
