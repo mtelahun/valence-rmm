@@ -136,7 +136,8 @@ jobs:
           manifest=valencermm-agent/test/rdp-client/Cargo.toml
           cargo clippy --manifest-path $manifest --locked -- -D warnings
           cargo build --manifest-path $manifest --locked
-      # The machine is deleted after the job. Remote Desktop on, its firewall rules off.
+      # The machine is deleted after the job. Remote Desktop is on, and only loopback can reach
+      # it: the firewall blocks what no rule allows, and no rule may let the port in.
       - name: Turn Remote Desktop on
         shell: powershell
         run: |
@@ -145,7 +146,29 @@ jobs:
           Set-ItemProperty $t fDenyTSConnections 0
           Set-ItemProperty "$t\WinStations\RDP-Tcp" UserAuthentication 1
           Disable-NetFirewallRule -DisplayGroup 'Remote Desktop'
-          Set-NetFirewallProfile -All -Enabled True
+          Set-NetFirewallProfile -All -Enabled True -DefaultInboundAction Block
+          $ports = @{}; $apps = @{}; $services = @{}
+          Get-NetFirewallPortFilter -PolicyStore ActiveStore | ForEach-Object { $ports[$_.InstanceID] = $_ }
+          Get-NetFirewallApplicationFilter -PolicyStore ActiveStore | ForEach-Object { $apps[$_.InstanceID] = $_ }
+          Get-NetFirewallServiceFilter -PolicyStore ActiveStore | ForEach-Object { $services[$_.InstanceID] = $_ }
+          $rules = @(Get-NetFirewallRule -PolicyStore ActiveStore -Direction Inbound -Action Allow -Enabled True)
+          # A rule lets 3389 in when it names it, or names any port for every program and service.
+          $open = @($rules | Where-Object {
+            $port = $ports[$_.InstanceID]
+            if ($port.Protocol -notin 'TCP', 'Any') { return $false }
+            foreach ($range in $port.LocalPort) {
+              $from, $to = "$range" -split '-'
+              if (-not $to) { $to = $from }
+              if ($from -match '^\d+$' -and [int]$from -le 3389 -and [int]$to -ge 3389) { return $true }
+            }
+            $app = $apps[$_.InstanceID]
+            "$($port.LocalPort)" -eq 'Any' -and $app.Program -eq 'Any' -and -not $app.Package -and
+              -not $_.Owner -and $services[$_.InstanceID].Service -eq 'Any'
+          })
+          Get-NetFirewallProfile -PolicyStore ActiveStore |
+            ForEach-Object { "firewall $($_.Name): enabled=$($_.Enabled) inbound=$($_.DefaultInboundAction)" }
+          "inbound allow rules: $($rules.Count), letting TCP 3389 in: $($open.Count)"
+          if ($open) { throw "these rules let 3389 in: $($open.DisplayName -join '; ')" }
           Restart-Service TermService -Force
           for ($i = 0; $i -lt 60; $i++) {
             if (Get-NetTCPConnection -LocalPort 3389 -State Listen -ErrorAction SilentlyContinue) { break }
