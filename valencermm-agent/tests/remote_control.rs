@@ -36,12 +36,12 @@ use valencermm_proto::agent::v1::{
     RemoteDesktopRequest, RemoteDesktopToAgent, RemoteShellFromAgent, RemoteShellRequest,
 };
 use valencermm_proto::operator::v1::{
-    operator_service_client::OperatorServiceClient, ConsoleTakeoverState, Endpoint, Environment,
-    GetEndpointRequest, LoginRequest, LoginResponse, LogoutRequest, PrivateDesktopState,
-    RemoteShellState, RevokeEndpointRequest, SetEndpointAlwaysPromptRequest,
-    SetEnvironmentPromptsRequest, StartConsoleTakeoverRequest, StartConsoleTakeoverResponse,
-    StartPrivateDesktopRequest, StartPrivateDesktopResponse, StartRemoteShellRequest,
-    StartRemoteShellResponse,
+    operator_service_client::OperatorServiceClient, CancelPrivateDesktopRequest,
+    CancelPrivateDesktopResponse, ConsoleTakeoverState, Endpoint, Environment, GetEndpointRequest,
+    LoginRequest, LoginResponse, LogoutRequest, PrivateDesktopState, RemoteShellState,
+    RevokeEndpointRequest, SetEndpointAlwaysPromptRequest, SetEnvironmentPromptsRequest,
+    StartConsoleTakeoverRequest, StartConsoleTakeoverResponse, StartPrivateDesktopRequest,
+    StartPrivateDesktopResponse, StartRemoteShellRequest, StartRemoteShellResponse,
 };
 use valencermm_server::agent_updates::Releases;
 use valencermm_server::ca::Ca;
@@ -1660,6 +1660,91 @@ async fn a_private_desktop_is_offered_and_refused_by_the_rules(pool: PgPool) {
     rig.ticket(&admin, agent.id).await.unwrap();
     let entries = rig.audit_of("start_private_desktop", 2).await;
     assert_eq!(entries[0].1["account"], json!(account));
+}
+
+#[sqlx::test(migrations = "../valencermm-server/migrations")]
+async fn a_cancelled_private_desktop_start_frees_its_place(pool: PgPool) {
+    let rig = start(pool).await;
+    let admin = rig.login("admin").await;
+    let mut agent = rig.agent_that(12, true, false).await;
+    let endpoint_id = agent.id.to_string();
+    let ask = || async {
+        let msg = StartPrivateDesktopRequest {
+            endpoint_id: endpoint_id.clone(),
+            account: "carol".into(),
+        };
+        rig.call::<StartPrivateDesktopResponse>("StartPrivateDesktop", &admin, msg)
+            .await
+            .unwrap()
+            .1
+    };
+    let first = ask().await;
+    let _first_socket = rig
+        .open_at("remote-desktop", &first.ticket, &admin, ORIGIN)
+        .await
+        .unwrap();
+    assert_eq!(agent.takeovers.recv().await.unwrap().id, first.id);
+    let cancelled = ask().await;
+    let msg = CancelPrivateDesktopRequest {
+        ticket: cancelled.ticket.clone(),
+    };
+    rig.call::<CancelPrivateDesktopResponse>("CancelPrivateDesktop", &admin, msg)
+        .await
+        .unwrap();
+    let third = ask().await;
+
+    let gone = rig
+        .open_at("remote-desktop", &cancelled.ticket, &admin, ORIGIN)
+        .await;
+    assert_eq!(gone.err(), Some(404));
+    let _third_socket = rig
+        .open_at("remote-desktop", &third.ticket, &admin, ORIGIN)
+        .await
+        .unwrap();
+    assert_eq!(agent.takeovers.recv().await.unwrap().id, third.id);
+    let started = rig.audit_of("start_private_desktop", 3).await;
+    assert_eq!(started[1].1["private_desktop_id"], json!(cancelled.id));
+    let ended = rig.audit_of("end_private_desktop", 1).await;
+    assert_eq!(ended[0].1["private_desktop_id"], json!(cancelled.id));
+    assert_eq!(ended[0].1["reason"], json!("not_opened"));
+}
+
+#[sqlx::test(migrations = "../valencermm-server/migrations")]
+async fn only_the_login_given_a_ticket_can_give_it_up(pool: PgPool) {
+    const UNAUTHENTICATED: i32 = 16;
+    const RESOURCE_EXHAUSTED: i32 = 8;
+    let rig = start(pool).await;
+    let admin = rig.login("admin").await;
+    let agent = rig.agent_that(12, true, false).await;
+    let other = rig.login("admin").await;
+    let (_, member) = rig.member("ann").await;
+    let cancel = |cookie: String, ticket: String| {
+        let rig = &rig;
+        async move {
+            let msg = CancelPrivateDesktopRequest { ticket };
+            rig.call::<CancelPrivateDesktopResponse>("CancelPrivateDesktop", &cookie, msg)
+                .await
+                .map(|_| ())
+        }
+    };
+
+    let ticket = rig.private_ticket(&admin, agent.id, "carol").await.unwrap();
+    rig.private_ticket(&admin, agent.id, "carol").await.unwrap();
+    let refused = cancel(String::new(), ticket.clone()).await;
+    assert_eq!(refused.err(), Some(UNAUTHENTICATED));
+    cancel(other, ticket.clone()).await.unwrap();
+    cancel(member, ticket.clone()).await.unwrap();
+    let third = rig.private_ticket(&admin, agent.id, "carol").await;
+    assert_eq!(third.err(), Some(RESOURCE_EXHAUSTED));
+    rig.open_at("remote-desktop", &ticket, &admin, ORIGIN)
+        .await
+        .unwrap();
+
+    // Another kind's ticket stays.
+    let takeover = rig.takeover_ticket(&admin, agent.id).await.unwrap();
+    cancel(admin.clone(), takeover).await.unwrap();
+    let second = rig.takeover_ticket(&admin, agent.id).await;
+    assert_eq!(second.err(), Some(RESOURCE_EXHAUSTED));
 }
 
 #[sqlx::test(migrations = "../valencermm-server/migrations")]

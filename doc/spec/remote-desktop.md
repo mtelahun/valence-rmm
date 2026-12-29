@@ -498,6 +498,7 @@ A wrong password ends it with `sign_in_failed`, and the Operator starts again. S
 // Mode:                 PRIVATE_DESKTOP
 // RemoteDesktopRequest: string account = 5; string operator_id = 6;
 rpc StartPrivateDesktop(StartPrivateDesktopRequest) returns (StartPrivateDesktopResponse);
+rpc CancelPrivateDesktop(CancelPrivateDesktopRequest) returns (CancelPrivateDesktopResponse);
 // Endpoint, only on GetEndpoint: private_desktop
 //   (AVAILABLE, OFFLINE, AGENT_TOO_OLD, OS_UNSUPPORTED)
 ```
@@ -505,6 +506,7 @@ rpc StartPrivateDesktop(StartPrivateDesktopRequest) returns (StartPrivateDesktop
 - Migration: `prompt_private_desktop boolean NOT NULL DEFAULT false` on `environments`.
 - `input` and `output` carry RDP instead of RFB. The Server reads neither.
 - **Picture:** `GET /remote-desktop/rdp/<ticket>`, with the same checks as the other WebSockets: cookie, exact `Origin`, single-use ticket, access. Binary frames only. Closing either WebSocket ends the desktop.
+- **Cancel during the start:** if the Operator clicks Cancel while `StartPrivateDesktop` is in flight, the page gives the ticket up with `CancelPrivateDesktop` once it is answered, and opens no WebSocket. That frees the Endpoint's place at once. Only the login that was given the ticket can, and the audit log records it as an unused ticket (`not_opened`).
 - **End reasons**, beyond Part A's: `in_use`, `in_use_remotely`, `remote_desktop_off`, `account_in_use`, `unknown_account`, `sign_in_failed`, `no_free_session`, `person_returned`.
 - One Private Desktop per Endpoint on Windows 10 and 11, two on Server.
 

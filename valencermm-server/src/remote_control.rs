@@ -405,6 +405,21 @@ impl RemoteControls {
             .then_some(control)
     }
 
+    /// Gives up a Private Desktop's unused ticket, if it was issued to this login.
+    pub fn cancel(&self, ticket: &str, token_hash: &[u8]) {
+        let hash = hash_secret(ticket);
+        let mut waiting = self.waiting.lock().unwrap();
+        let unused = match waiting.get(&hash) {
+            // Not `channel()`, which a Console Takeover shares.
+            Some(c) if c.start.kind == Kind::Private && c.start.token_hash == token_hash => {
+                waiting.remove(&hash)
+            }
+            _ => None,
+        };
+        drop(waiting);
+        drop(unused);
+    }
+
     /// As `redeem`, for a picture socket.
     fn redeem_picture(&self, ticket: &str, token_hash: &[u8]) -> Option<Picture> {
         let hash = hash_secret(ticket);
