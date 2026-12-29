@@ -14,6 +14,8 @@ axum = { version = "0.8", default-features = false, features = ["ws"] }
 hex = "0.4.3"
 hyper = { version = "1.6", default-features = false, features = ["http1", "server"] }
 hyper-util = { version = "0.1.17", default-features = false, features = ["tokio"] }
+# As the Agent has it, for its RFB code.
+jpeg-encoder = { version = "0.7.1", features = ["simd"] }
 ironrdp-acceptor = "=0.14.0"
 ironrdp-connector = "=0.14.0"
 ironrdp-pdu = "=0.12.0"
