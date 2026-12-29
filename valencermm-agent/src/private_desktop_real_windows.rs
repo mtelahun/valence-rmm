@@ -164,13 +164,21 @@ impl Measured {
 
         let since_before = session.connected_at - before;
         let until_after = after - session.connected_at;
+        // Windows may list a session before it has set this.
+        let signed_in = if session.signed_in == 0 {
+            "signed_in = 0".to_owned()
+        } else {
+            format!(
+                "signed_in - connected_at = {:.3} ms",
+                ms(session.signed_in - session.connected_at)
+            )
+        };
         println!(
             "{name}: session {}, connected_at - before = {:.3} ms, after - connected_at = {:.3} ms, \
-             signed_in - connected_at = {:.3} ms",
+             {signed_in}",
             session.id,
             ms(since_before),
-            ms(until_after),
-            ms(session.signed_in - session.connected_at)
+            ms(until_after)
         );
         self.since_before.push(since_before);
         self.until_after.push(until_after);
@@ -209,9 +217,11 @@ fn connection_time() -> anyhow::Result<()> {
         let first = measured.connection(&case, &sid, &format!("round {round} sign-in"))?;
         let again = measured.connection(&case, &sid, &format!("round {round} reconnect"))?;
         if (again.id, again.signed_in) != (first.id, first.signed_in) {
-            measured
-                .faults
-                .push(format!("round {round}: the reconnect was another session"));
+            measured.faults.push(format!(
+                "round {round}: the reconnect was another session: id {} signed_in {}, then \
+                 id {} signed_in {}",
+                first.id, first.signed_in, again.id, again.signed_in
+            ));
         }
         System.sign_out(again.id)?;
         wait_until(&sid, "no session", <[Session]>::is_empty)?;

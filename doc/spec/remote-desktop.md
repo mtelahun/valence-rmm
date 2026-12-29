@@ -451,9 +451,50 @@ Run in December 2026 on GitHub's Windows Server 2022 and 2025 runners, with a te
 | 7 | **Passes for a slow processor** | With Chrome slowed 20 times for 60 seconds while scrolling, the relay stayed at 6 to 8 MB and Chrome did not grow. A slow network was not tried |
 | 8 | **Partly** | A local account works. Domain, Microsoft and Entra accounts were not tried |
 
-**Not tested yet:** Windows 10 and 11, Server 2016, and passwords with special characters. Questions 1 to 5 need those Windows versions before Private Desktop is built.
+**Not tested yet:** Windows 10 and 11, and Server 2016. Questions 1 to 5 need those Windows versions before Private Desktop is built.
 
-Also learned: closing the connection leaves the Windows session disconnected, not signed out, so the Agent has to sign it out.
+Also learned: closing the connection leaves the Windows session disconnected, not signed out, so the Agent has to sign it out. That holds once Windows has finished signing in: see below for a connection closed earlier.
+
+#### Real sign-ins in CI
+
+The CI job `private-desktop-windows` signs in by Remote Desktop over loopback on Windows Server 2022 and 2025, with a small native IronRDP program (`valencermm-agent/test/rdp-client`), not the browser page, and reads the sessions and the clock with the Agent's own code. So the password results cover Windows sign-in only: not the page, the Server or the blanking. The figures are from [this run](https://github.com/mtelahun/valence-rmm/actions/runs/52581353269).
+
+**Connection time.** 10 rounds on one account, each a new sign-in and a reconnect to the disconnected session: 20 connections per version. Each time Windows' connection time was between the computer's clock before the client started and after Windows listed the session, and dropping the connection did not change it.
+
+| | Server 2022 | Server 2025 |
+|---|---|---|
+| Connection time after the first reading | 264 to 1052 ms | 328 to 1233 ms |
+| Second reading after the connection time | 77 to 14876 ms | 197 to 19093 ms |
+
+The longest second figure is each runner's first sign-in: Windows listed the session that long after its connection time.
+
+**Passwords.** Windows set and accepted all of these on both versions, and refused a wrong password:
+
+| Password | Server 2022 and 2025 |
+|---|---|
+| Letters and digits (control) | Signed in |
+| Inner, leading and trailing spaces | Signed in |
+| Double quote, single quote and backtick | Signed in |
+| Backslashes, a doubled and a trailing one among them | Signed in |
+| ``!#$%&()*+,-./:;<=>?@[]^_{\|}~`` | Signed in |
+| `é ü ß £` | Signed in |
+| `€`, Cyrillic, Greek and CJK characters | Signed in |
+| An emoji (outside the Basic Multilingual Plane) | Signed in |
+
+**Fault: a session's sign-in time can change.** Windows can list a new session with a sign-in time of 0 and set it later. The run above saw this once on Server 2022 (round 4, in 10 new sessions per version). An [earlier run](https://github.com/mtelahun/valence-rmm/actions/runs/52577801590) saw a reconnect counted as another session once on Server 2025, without printing the time. The Agent tells sessions apart by their id, sign-in time and account. From reading its code, not from running it: if it identifies a new session while the time is still 0, it takes the session to be gone at its next look, ends the desktop (`person_left`) and never signs that session out. So the test's step does not block CI.
+
+**A connection closed while Windows is still signing in** signed the session out instead of leaving it disconnected, on both versions ([run](https://github.com/mtelahun/valence-rmm/actions/runs/52575388435)). The test therefore waits 15 seconds after Windows lists the session before it drops the connection.
+
+#### Still needs a person
+
+None of these was tested:
+
+- Private Desktop while the computer's own screen is locked or signed out.
+- Private Desktop on Server 2016, and with domain, Microsoft and Entra accounts.
+- Private Desktop on Windows 10 and 11 (questions 3 and 5).
+- Console Takeover on Windows 10, Server 2016, Server 2025 beyond a single picture, a physical PC, more than one monitor, and scaled or rotated screens.
+- The Console Takeover Prompt with a disconnected person.
+- Passwords with special characters typed into the browser page.
 
 ## The password and the Server
 
