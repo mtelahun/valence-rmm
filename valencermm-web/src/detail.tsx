@@ -5,6 +5,9 @@ import { Interpreter, RebootPolicy, RebootRequired, RequiredApplicationState, Se
 import { AgentUpdateStatus, BehindReason, CommandStatus, ComplianceState, ConsoleTakeoverState, HoldOs, PrivateDesktopState, RemoteShellState, ScheduledRunState, SoftwareInstallStatus, UpdateInstallRebootState, UpdateInstallStatus, type AgentRelease, type CommandRecord, type Endpoint, type Environment, type Hold, type ScheduledWindow, type ListPendingUpdatesResponse, type ListSoftwareUpdatesResponse, type SoftwareInstallRecord, type UpdateInstallRecord } from "./gen/valencermm/operator/v1/operator_pb";
 import { all, api, COMPLIANCE_LABELS, message, needsLogin, PERCENT_ERROR, SCHEDULED_RUN_LABELS, THRESHOLD_ERROR, thresholdMinutes, thresholdPercent, when } from "./api";
 
+// British: "a, b and c", without a comma before the "and".
+const LIST = new Intl.ListFormat("en-GB");
+
 const RANGES: [number, string][] = [
   [3600, "1 hour"],
   [86400, "24 hours"],
@@ -126,7 +129,7 @@ export function EndpointDetail({ isAdmin, id, tab = "overview", onSessionEnded }
       </div>
       {reasons.map((reason, i) => (
         <p key={reason} class="muted">
-          {pages.filter((p) => p.reason === reason).map((p) => p.name).join(" and ")}: <span id={`unavailable-${i}`}>{reason}</span>
+          {LIST.format(pages.filter((p) => p.reason === reason).map((p) => p.name))}: <span id={`unavailable-${i}`}>{reason}</span>
         </p>
       ))}
       {error && <p class="error" role="alert">{error}</p>}
