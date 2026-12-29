@@ -482,7 +482,7 @@ The longest second figure is each runner's first sign-in, which took that much l
 | `€`, Cyrillic, Greek and CJK characters | Signed in |
 | An emoji (outside the Basic Multilingual Plane) | Signed in |
 
-**Fault: a new session's sign-in time can be 0.** Windows listed a new session with a sign-in time of 0 and set it later: seen once in the 10 new sessions on Server 2022 in the run above (round 4). The reconnect then counted as another session. [Another run](https://github.com/mtelahun/valence-rmm/actions/runs/52584405159/attempts/3) saw the same once on Server 2025 (round 1). The Agent tells sessions apart partly by their sign-in time; what it does in this case was not run. So the test's step does not block CI.
+**Fault: a new session's sign-in time can be 0.** Windows listed a new session with a sign-in time of 0 and set it later: seen once in the 10 new sessions on Server 2022 in the run above (round 4). The reconnect then counted as another session. [Another run](https://github.com/mtelahun/valence-rmm/actions/runs/52584405159/attempts/3) saw the same once on Server 2025 (round 1). The Agent tells sessions apart partly by their sign-in time; what it does in this case was not run. So a failure of the connection-time test does not block CI, and only shows as a warning on the run; the password test blocks.
 
 **A connection dropped early in a sign-in.** In [this run](https://github.com/mtelahun/valence-rmm/actions/runs/52575388435), on both versions, the account's first sign-in was dropped about 0.1 seconds after Windows logged the logon, and Windows signed the session out instead of leaving it disconnected. The test therefore waits 15 seconds before it drops a connection.
 

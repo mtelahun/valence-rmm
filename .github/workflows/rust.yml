@@ -118,6 +118,8 @@ jobs:
       fail-fast: false
       matrix:
         os: [windows-2022, windows-2025]
+    env:
+      RDP_CLIENT: ${{ github.workspace }}/valencermm-agent/test/rdp-client/target/debug/rdp-client.exe
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
@@ -187,21 +189,32 @@ jobs:
           }
           # WriteAllText writes UTF-8 without a byte order mark.
           [IO.File]::WriteAllText("$env:RUNNER_TEMP\rdp-cases.json", (ConvertTo-Json $accounts))
-      - name: Sign in by Remote Desktop
+      # Each test's step checks that its test ran: a filter that matches nothing also succeeds.
+      - name: Sign in by Remote Desktop, connection time
         # Not reliable, so it does not block: Windows can list a new session with a sign-in
         # time of 0 and set it later, so the reconnect is taken for another session.
         continue-on-error: true
         shell: bash
         env:
-          RDP_CLIENT: ${{ github.workspace }}/valencermm-agent/test/rdp-client/target/debug/rdp-client.exe
           RDP_CASES: ${{ runner.temp }}/rdp-cases.json
         run: |
-          cargo test -p valencermm-agent --lib --locked real_windows -- \
-            --ignored --nocapture --test-threads=1 2>&1 | tee rdp-test.log
-      # A filter that matches nothing also succeeds.
-      - name: Both tests ran
+          cargo test -p valencermm-agent --lib --locked real_windows::connection_time -- \
+            --ignored --nocapture 2>&1 | tee connection_time.log || {
+            echo "::warning title=connection_time failed on ${{ matrix.os }}::The test did not" \
+              "pass, though this check is green. It does not block CI: read the step's log."
+            exit 1
+          }
+      - name: The connection time test ran
         shell: bash
-        run: grep -q '^running 2 tests' rdp-test.log
+        run: grep -q '^running 1 test$' connection_time.log
+      - name: Sign in by Remote Desktop, passwords
+        shell: bash
+        env:
+          RDP_CASES: ${{ runner.temp }}/rdp-cases.json
+        run: |
+          cargo test -p valencermm-agent --lib --locked real_windows::passwords -- \
+            --ignored --nocapture 2>&1 | tee passwords.log
+          grep -q '^test result: ok. 1 passed' passwords.log
 
   coverage:
     name: Code coverage
