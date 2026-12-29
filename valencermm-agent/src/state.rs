@@ -349,6 +349,9 @@ mod tests {
         let dir = tmp.path().join("state");
         restrict_dir(&dir).unwrap();
         assert_restricted(&dir, true);
+        let file = dir.join("created-later");
+        std::fs::write(&file, "x").unwrap();
+        assert_restricted(&file, false);
     }
 
     #[test]
