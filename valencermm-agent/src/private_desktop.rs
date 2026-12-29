@@ -68,16 +68,14 @@ const SIGN_OUT_WITHIN: Duration = Duration::from_secs(30);
 /// How long the last message to the Server may take.
 const END_GRACE: Duration = Duration::from_secs(2);
 
-/// A session id and when its person signed in: Windows uses an id again.
-type SignIn = (u32, i64);
-
 /// A Windows session with someone signed in.
 #[derive(Clone, Debug)]
 pub struct Session {
     pub id: u32,
-    /// When they signed in; with `id` and `sid` this tells a session from a later one.
+    /// When they signed in; with `id` and `sid` this tells a session from a later one, as Windows
+    /// uses an id again. Windows can give a new session 0 first and set it later.
     pub signed_in: i64,
-    /// When it was last connected to.
+    /// When it was last connected to. Stands in for `signed_in` while that is 0.
     pub connected_at: i64,
     /// `None` when Windows cannot tell whose it is.
     pub sid: Option<String>,
@@ -91,9 +89,28 @@ pub struct Session {
 }
 
 impl Session {
-    fn sign_in(&self) -> SignIn {
-        (self.id, self.signed_in)
+    /// Whether `later` may be this session, listed again.
+    fn may_be(&self, later: &Session) -> bool {
+        may_be(
+            self.id,
+            self.signed_in,
+            self.connected_at,
+            self.sid.as_deref(),
+            later,
+        )
     }
+}
+
+/// Whether `s` may be the session noted earlier with these. A sign-in time of 0 is one Windows had
+/// not set yet: then the connection time and the account must be the same, though an account Windows
+/// cannot tell is not a different one.
+fn may_be(id: u32, signed_in: i64, connected_at: i64, sid: Option<&str>, s: &Session) -> bool {
+    s.id == id
+        && if signed_in == 0 {
+            s.connected_at == connected_at && s.sid.as_deref().is_none_or(|x| Some(x) == sid)
+        } else {
+            s.signed_in == signed_in
+        }
 }
 
 /// What a name resolves to.
@@ -169,7 +186,8 @@ pub fn supported() -> bool {
     offered(cfg!(windows), server, build)
 }
 
-/// A session this Agent's Private Desktop opened and still looks after.
+/// A session this Agent's Private Desktop opened and still looks after. A `signed_in` of 0 is not
+/// known yet, and is replaced once Windows gives it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct Entry {
     session: u32,
@@ -191,9 +209,20 @@ fn filetime_now() -> i64 {
 }
 
 impl Entry {
+    /// Whether `s` may be this session: its account can still be unknown, or not this one.
+    fn may_be(&self, s: &Session) -> bool {
+        may_be(
+            self.session,
+            self.signed_in,
+            self.connected_at,
+            Some(&self.sid),
+            s,
+        )
+    }
+
     /// The same sign-in of the same account.
     fn same(&self, s: &Session) -> bool {
-        s.id == self.session && s.signed_in == self.signed_in && s.sid.as_deref() == Some(&self.sid)
+        self.may_be(s) && s.sid.as_deref() == Some(&self.sid)
     }
 }
 
@@ -201,7 +230,7 @@ impl Entry {
 struct Claim {
     sid: String,
     operator: String,
-    session: Option<SignIn>,
+    session: Option<Entry>,
 }
 
 /// Every Private Desktop of this Agent.
@@ -232,7 +261,7 @@ struct Others<W, N> {
     notices: N,
     desktops: Arc<Desktops<W>>,
     key: u64,
-    own: Vec<SignIn>,
+    own: Vec<Session>,
 }
 
 impl<W: Windows, N: Notices> Notices for Others<W, N> {
@@ -240,12 +269,11 @@ impl<W: Windows, N: Notices> Notices for Others<W, N> {
         let mut people = timeout(LIST_WITHIN, self.notices.signed_in()).await??;
         let sessions = self.desktops.sessions().await?;
         let live = self.desktops.live.lock().unwrap();
-        let opened = live.1.get(&self.key).and_then(|c| c.session);
+        let opened = live.1.get(&self.key).and_then(|c| c.session.as_ref());
         let theirs: Vec<String> = sessions
             .iter()
-            .map(Session::sign_in)
-            .filter(|s| self.own.contains(s) || opened == Some(*s))
-            .map(|(id, _)| id.to_string())
+            .filter(|s| self.own.iter().any(|o| o.may_be(s)) || opened.is_some_and(|e| e.may_be(s)))
+            .map(|s| s.id.to_string())
             .collect();
         people.retain(|p| !theirs.contains(&p.session));
         Ok(people)
@@ -440,7 +468,7 @@ enum Found {
 struct Before {
     sessions: Vec<Session>,
     /// The Operator's own remembered ones.
-    own: Vec<SignIn>,
+    own: Vec<Session>,
     sid: String,
     operator: String,
 }
@@ -685,12 +713,12 @@ impl<W: Windows> Desktops<W> {
         let entries = self.load();
         let mut live = self.live.lock().unwrap();
         let claimed = |s: &Session| {
-            live.1
-                .values()
-                .any(|c| c.session == Some(s.sign_in()) && c.operator == req.operator_id)
+            live.1.values().any(|c| {
+                c.session.as_ref().is_some_and(|e| e.may_be(s)) && c.operator == req.operator_id
+            })
         };
         // While this Agent is connected to one, the connection time is its own.
-        let own: Vec<SignIn> = sessions
+        let own: Vec<Session> = sessions
             .iter()
             .filter(|s| {
                 entries.iter().any(|e| {
@@ -699,11 +727,10 @@ impl<W: Windows> Desktops<W> {
                         && (e.connected_at == s.connected_at || claimed(s))
                 })
             })
-            .map(Session::sign_in)
+            .cloned()
             .collect();
-        let taken = |s: &Session| {
-            s.sid.is_none() || (s.sid.as_deref() == Some(&sid) && !own.contains(&s.sign_in()))
-        };
+        let is_own = |s: &Session| own.iter().any(|o| o.id == s.id);
+        let taken = |s: &Session| s.sid.is_none() || (s.sid.as_deref() == Some(&sid) && !is_own(s));
         let others_desktop = live
             .1
             .iter()
@@ -719,8 +746,7 @@ impl<W: Windows> Desktops<W> {
         // Windows lets two signed-in sessions be connected, the one at the screen included. Going
         // back to a connected one needs no further place.
         let connected = || sessions.iter().filter(|s| s.connected);
-        let mine =
-            connected().any(|s| own.contains(&s.sign_in()) && s.sid.as_deref() == Some(&sid));
+        let mine = connected().any(|s| is_own(s) && s.sid.as_deref() == Some(&sid));
         if !host && !mine && connected().count() >= 2 {
             return Err(Reason::NoFreeSession);
         }
@@ -894,12 +920,12 @@ impl<W: Windows> Desktops<W> {
         let mut signed_out = false;
         // A late last look signs out itself.
         if end == End::SignOut && !late {
-            let session = self.live.lock().unwrap().1[&place.key].session;
-            if let Some(entry) = self
-                .load()
-                .into_iter()
-                .find(|e| Some((e.session, e.signed_in)) == session)
-            {
+            let noted = self.live.lock().unwrap().1[&place.key].session.clone();
+            if let Some(entry) = self.load().into_iter().find(|e| {
+                noted
+                    .as_ref()
+                    .is_some_and(|n| (n.session, n.signed_in) == (e.session, e.signed_in))
+            }) {
                 signed_out = self.sign_out(&entry, false, Some(closed)).await;
             }
         }
@@ -939,7 +965,7 @@ impl<W: Windows> Desktops<W> {
                 }
                 continue;
             }
-            let id = self.live.lock().unwrap().1[&place.key].session;
+            let noted = self.live.lock().unwrap().1[&place.key].session.clone();
             let sessions = match self.sessions().await {
                 Ok(sessions) => sessions,
                 Err(e) => {
@@ -947,9 +973,16 @@ impl<W: Windows> Desktops<W> {
                     return End::Reason(Reason::PersonLeft);
                 }
             };
-            let Some(session) = sessions.iter().find(|s| Some(s.sign_in()) == id) else {
+            let followed = noted.and_then(|noted| {
+                let session = sessions.iter().find(|s| noted.may_be(s))?;
+                Some((noted, session))
+            });
+            let Some((noted, session)) = followed else {
                 return End::Reason(Reason::PersonLeft);
             };
+            if noted.signed_in != session.signed_in {
+                self.timed(session);
+            }
             let idle = session
                 .idle_for
                 .map_or(since.elapsed(), |idle| idle.min(since.elapsed()));
@@ -1026,10 +1059,7 @@ impl<W: Windows> Desktops<W> {
     ) -> anyhow::Result<Found> {
         let mut found = Found::Nothing;
         for s in self.sessions().await? {
-            let was = before
-                .sessions
-                .iter()
-                .find(|b| b.id == s.id && b.signed_in == s.signed_in);
+            let was = before.sessions.iter().find(|b| b.may_be(&s));
             let reached = was
                 .is_none_or(|b| b.connected_at != s.connected_at || (!b.connected && s.connected));
             if s.console || !reached {
@@ -1037,7 +1067,7 @@ impl<W: Windows> Desktops<W> {
             }
             // The Operator's own may be another of their desktops' too: Windows hands it over.
             let allowed = s.sid.as_deref() == Some(&before.sid)
-                && (was.is_none() || before.own.contains(&s.sign_in()));
+                && was.is_none_or(|b| before.own.iter().any(|o| o.id == b.id));
             // Also another live desktop's: only this one connects now, so this one reached it.
             if !allowed {
                 self.windows
@@ -1047,10 +1077,6 @@ impl<W: Windows> Desktops<W> {
                 found = Found::Another;
                 continue;
             }
-            // None once the desktop has ended.
-            if let Some(claim) = self.live.lock().unwrap().1.get_mut(&key) {
-                claim.session = Some(s.sign_in());
-            }
             let entry = Entry {
                 session: s.id,
                 signed_in: s.signed_in,
@@ -1058,6 +1084,10 @@ impl<W: Windows> Desktops<W> {
                 sid: before.sid.clone(),
                 operator: before.operator.clone(),
             };
+            // None once the desktop has ended.
+            if let Some(claim) = self.live.lock().unwrap().1.get_mut(&key) {
+                claim.session = Some(entry.clone());
+            }
             *own = Some(entry.clone());
             self.update(|entries| {
                 entries.retain(|e| e.session != entry.session);
@@ -1119,6 +1149,23 @@ impl<W: Windows> Desktops<W> {
         }
     }
 
+    /// Moves what was noted with 0 for `s` to the time Windows now gives it: the running desktops
+    /// that follow it, and the file.
+    fn timed(&self, s: &Session) {
+        let set = |e: &mut Entry| {
+            if e.signed_in == 0 && e.same(s) {
+                e.signed_in = s.signed_in;
+            }
+        };
+        let mut live = self.live.lock().unwrap();
+        live.1
+            .values_mut()
+            .filter_map(|c| c.session.as_mut())
+            .for_each(set);
+        drop(live);
+        self.update(|entries| entries.iter_mut().for_each(set));
+    }
+
     fn forget(&self, entry: &Entry) {
         self.update(|entries| entries.retain(|e| e != entry));
     }
@@ -1177,10 +1224,8 @@ impl<W: Windows> Desktops<W> {
                 return;
             }
         };
-        for entry in entries {
-            let session = sessions
-                .iter()
-                .find(|s| s.id == entry.session && s.signed_in == entry.signed_in);
+        for mut entry in entries {
+            let session = sessions.iter().find(|s| entry.may_be(s));
             let Some(s) = session else {
                 self.forget(&entry);
                 continue;
@@ -1189,13 +1234,19 @@ impl<W: Windows> Desktops<W> {
             if s.sid.is_none() {
                 continue;
             }
-            let live = |c: &Claim| c.session == Some(s.sign_in());
+            let live = |c: &Claim| c.session.as_ref().is_some_and(|e| e.may_be(s));
             if self.live.lock().unwrap().1.values().any(live) {
                 continue;
             }
             if !entry.same(s) || s.connected_at != entry.connected_at {
                 self.forget(&entry);
-            } else if s.disconnected_for.is_some_and(|d| d >= DISCONNECTED) {
+                continue;
+            }
+            if entry.signed_in != s.signed_in {
+                self.timed(s);
+                entry.signed_in = s.signed_in;
+            }
+            if s.disconnected_for.is_some_and(|d| d >= DISCONNECTED) {
                 self.sign_out(&entry, false, None).await;
             }
         }
