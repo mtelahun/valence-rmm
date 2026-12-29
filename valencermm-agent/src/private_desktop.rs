@@ -35,10 +35,11 @@ use valencermm_proto::agent::v1::remote_desktop_to_agent::Message as ToAgent;
 use valencermm_proto::agent::v1::{
     RemoteDesktopFromAgent, RemoteDesktopRequest, RemoteDesktopToAgent,
 };
+use valencermm_proto::is_invisible;
 
 use crate::notices::{Answer, Notices, Person};
 use crate::remote_desktop::FRAME;
-use crate::remote_shell::{hidden, notify_end, notify_new, now, shown_name, NEW_PEOPLE_EVERY};
+use crate::remote_shell::{notify_end, notify_new, now, shown_name, NEW_PEOPLE_EVERY};
 use crate::session;
 use crate::state::{write_private, Paired};
 
@@ -667,7 +668,7 @@ impl<W: Windows> Desktops<W> {
         }
 
         let name = &req.account;
-        if name.is_empty() || name.chars().count() > 256 || name.chars().any(hidden) {
+        if name.is_empty() || name.chars().count() > 256 || name.chars().any(is_invisible) {
             return Err(Reason::UnknownAccount);
         }
         let account = name.clone();

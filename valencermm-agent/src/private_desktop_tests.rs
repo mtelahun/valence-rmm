@@ -497,6 +497,7 @@ async fn every_refusal_ends_with_its_reason_and_connects_nowhere() {
         ("car\nol", false, Reason::UnknownAccount, |_, _| {}),
         ("car\u{200b}ol", false, Reason::UnknownAccount, |_, _| {}),
         ("car\u{202e}ol", false, Reason::UnknownAccount, |_, _| {}),
+        ("car\u{3164}ol", false, Reason::UnknownAccount, |_, _| {}),
         ("nobody", false, Reason::UnknownAccount, |_, _| {}),
         ("admins", false, Reason::UnknownAccount, |_, _| {}),
         ("bob", false, Reason::AccountInUse, someone),

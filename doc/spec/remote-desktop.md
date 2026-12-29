@@ -123,6 +123,7 @@ If any Notice or the banner cannot be shown, nothing starts.
 For a Remote Shell: "Allow `<username>` to open a remote shell on this computer? They can run commands and read files on it."
 
 - **Windows:** `WTSSendMessageW` from the service, once per person, with `bWait` true, a 30-second timeout and `MB_OKCANCEL | MB_DEFBUTTON2 | MB_SETFOREGROUND | MB_TOPMOST`, with a line that says OK allows it. Not `MB_YESNO`: the box sometimes takes the keyboard focus, and then a typed Y answered Yes. Cancel is the default, so a stray Enter or Space refuses.
+- **An open Notice hides the Windows Prompt**, because Windows shows one `WTSSendMessageW` box at a time per session. The Prompt then runs out of time, which is a no. Kept as it is ([#467](https://github.com/mtelahun/valence-rmm/issues/467)): a box shown by the helper instead was tried once, in December 2026 on GitHub's `windows-latest` runner. It had the keyboard focus, but the open Notice was ahead of it in window order. Not tried on Windows 10 or 11. Such a box would also run as the person, so their other programs could answer it.
 - **macOS, Remote Shell only:** the existing `osascript` dialog, but waiting for the button, with `giving up after 30`.
 - **Linux, Remote Shell only:** cannot ask yet (step 4). A required Prompt with someone signed in is refused with `CANNOT_ASK`; the setting's help text says so, and that a locked or disconnected Windows computer will refuse too, because nobody can answer.
 - Any result other than Yes is a no: refusal, timeout, error, or the person signing out.

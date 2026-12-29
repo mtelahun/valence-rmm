@@ -36,6 +36,8 @@
 - Hold matches, notes, tags and the Private Desktop account now refuse more characters that show
   as nothing or as a blank, such as the blank Braille pattern, and the desktop user name an Agent
   reports has them removed. Text already stored is not changed.
+- The Agent now removes the same invisible characters as the Server from names shown to the person
+  at the computer, and refuses Private Desktop account names that contain them.
 
 ## 0.6.0 - 2026-12-26
 
