@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use ironrdp_rdcleanpath::{DetectionResult, RDCleanPathPdu};
@@ -177,6 +177,15 @@ struct Entry {
     connected_at: i64,
     sid: String,
     operator: String,
+}
+
+/// The system clock now, in the units of `Session::connected_at`: a FILETIME.
+fn filetime_now() -> i64 {
+    // A clock before 1970 counts every session as connected since, which leaves it.
+    let unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    (unix.as_nanos() / 100) as i64 + 116_444_736_000_000_000
 }
 
 impl Entry {
@@ -871,12 +880,14 @@ impl<W: Windows> Desktops<W> {
             _ = tx.closed() => End::CallOver,
             () = &mut new_people => notice_failed,
         };
+        // Noted before the close, so that any doubt leaves the session.
+        let closed = filetime_now();
         // Closed before the last look, so that Windows signs nothing more in.
         drop((from_windows, to_windows));
 
         let mut late = false;
         if let Some(gate) = gate {
-            (end, late) = self.last_look(before, place.key, end, gate).await;
+            (end, late) = self.last_look(before, place.key, end, closed, gate).await;
         }
         let mut signed_out = false;
         // A late last look signs out itself.
@@ -887,7 +898,7 @@ impl<W: Windows> Desktops<W> {
                 .into_iter()
                 .find(|e| Some((e.session, e.signed_in)) == session)
             {
-                signed_out = self.sign_out(&entry, false).await;
+                signed_out = self.sign_out(&entry, false, Some(closed)).await;
             }
         }
         (end, signed_out)
@@ -954,6 +965,7 @@ impl<W: Windows> Desktops<W> {
         before: Before,
         key: u64,
         end: End,
+        closed: i64,
         gate: OwnedMutexGuard<()>,
     ) -> (End, bool) {
         // Found already, and it was not to be.
@@ -977,7 +989,7 @@ impl<W: Windows> Desktops<W> {
             // Refused once the wait is over: exactly then the sign-out is this task's.
             if looked.send(found).is_err() && end == End::SignOut {
                 if let Some(entry) = own {
-                    desktops.sign_out(&entry, true).await;
+                    desktops.sign_out(&entry, true, Some(closed)).await;
                 }
             }
         });
@@ -1112,7 +1124,9 @@ impl<W: Windows> Desktops<W> {
     /// Signs the remembered session out, if it is still the one remembered and nobody else has
     /// connected to it. Whether Windows confirmed it. `late`: the Agent closed its own connection
     /// some time ago, so a session still connected may be somebody's and stays remembered.
-    async fn sign_out(&self, entry: &Entry, late: bool) -> bool {
+    /// `closed`: when an **End** closed that connection; a session connected to since is somebody's
+    /// too, connected or not, and stays remembered.
+    async fn sign_out(&self, entry: &Entry, late: bool, closed: Option<i64>) -> bool {
         let signing = async {
             let sessions = self.sessions().await?;
             let Some(session) = sessions
@@ -1122,7 +1136,7 @@ impl<W: Windows> Desktops<W> {
                 self.forget(entry);
                 return Ok(false);
             };
-            if late && session.connected {
+            if late && session.connected || closed.is_some_and(|c| session.connected_at >= c) {
                 return Ok(false);
             }
             let id = entry.session;
@@ -1180,7 +1194,7 @@ impl<W: Windows> Desktops<W> {
             if !entry.same(s) || s.connected_at != entry.connected_at {
                 self.forget(&entry);
             } else if s.disconnected_for.is_some_and(|d| d >= DISCONNECTED) {
-                self.sign_out(&entry, false).await;
+                self.sign_out(&entry, false, None).await;
             }
         }
     }
