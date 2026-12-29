@@ -165,10 +165,12 @@ impl Measured {
         let since_before = session.connected_at - before;
         let until_after = after - session.connected_at;
         println!(
-            "{name}: session {}, connected_at - before = {:.3} ms, after - connected_at = {:.3} ms",
+            "{name}: session {}, connected_at - before = {:.3} ms, after - connected_at = {:.3} ms, \
+             signed_in - connected_at = {:.3} ms",
             session.id,
             ms(since_before),
-            ms(until_after)
+            ms(until_after),
+            ms(session.signed_in - session.connected_at)
         );
         self.since_before.push(since_before);
         self.until_after.push(until_after);
@@ -180,6 +182,12 @@ impl Measured {
         wait_session(sid, false)?;
         thread::sleep(Duration::from_secs(5));
         let later = wait_session(sid, false)?;
+        if later.signed_in != session.signed_in {
+            println!(
+                "{name}: signed_in moved by {:.3} ms after Windows first listed the session",
+                ms(later.signed_in - session.signed_in)
+            );
+        }
         if later.connected_at != session.connected_at {
             self.faults.push(format!(
                 "{name}: disconnecting moved connected_at by {:.3} ms",
