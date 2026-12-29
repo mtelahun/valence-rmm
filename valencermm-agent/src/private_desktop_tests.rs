@@ -1240,7 +1240,7 @@ async fn a_session_connected_to_before_the_late_look_is_left_alone() {
 }
 
 /// The real clock as Windows stamps a connection: 100 ns units since 1601.
-fn filetime_now() -> i64 {
+fn clock_as_filetime() -> i64 {
     let unix = SystemTime::UNIX_EPOCH.elapsed().unwrap();
     (unix.as_secs() as i64 + 11_644_473_600) * 10_000_000 + i64::from(unix.subsec_nanos() / 100)
 }
@@ -1249,7 +1249,7 @@ fn filetime_now() -> i64 {
 async fn a_session_connected_to_after_the_close_and_left_is_not_signed_out_by_a_late_end() {
     let rig = rig(|_, _| {}).await;
     ended_before_identified(&rig).await;
-    let after = filetime_now();
+    let after = clock_as_filetime();
     rig.change(5, |s| s.connected_at = after);
     late_look(&rig).await;
     assert!(rig.windows.signed_out.lock().unwrap().is_empty());
@@ -1265,7 +1265,7 @@ async fn a_session_connected_to_after_the_close_and_left_is_not_signed_out_by_a_
 async fn a_session_connected_before_the_close_is_signed_out_by_a_late_end() {
     let rig = rig(|_, _| {}).await;
     // A second back, so that a coarse clock cannot make it the moment of the close.
-    let before = filetime_now() - 10_000_000;
+    let before = clock_as_filetime() - 10_000_000;
     ended_before_identified(&rig).await;
     rig.change(5, |s| s.connected_at = before);
     late_look(&rig).await;
@@ -1284,7 +1284,7 @@ async fn a_session_connected_to_after_the_close_is_not_signed_out_by_an_end_answ
     call.send(ToAgent::End(true)).await;
     // The abandoned watch's list and the last look's: the connection is closed by now.
     rig.windows.waiting(2).await;
-    let after = filetime_now();
+    let after = clock_as_filetime();
     rig.change(5, |s| (s.connected, s.connected_at) = (false, after));
     rig.windows.release();
     assert!(!call.ends(Reason::Unspecified).await);

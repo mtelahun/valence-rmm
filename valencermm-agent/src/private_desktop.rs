@@ -181,11 +181,12 @@ struct Entry {
 
 /// The system clock now, in the units of `Session::connected_at`: a FILETIME.
 fn filetime_now() -> i64 {
-    // A clock before 1970 counts every session as connected since, which leaves it.
-    let unix = SystemTime::now()
+    // A clock before 1970 gives 0: every session counts as connected since, and is left.
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    (unix.as_nanos() / 100) as i64 + 116_444_736_000_000_000
+        .map_or(0, |unix| {
+            (unix.as_nanos() / 100) as i64 + 116_444_736_000_000_000
+        })
 }
 
 impl Entry {
