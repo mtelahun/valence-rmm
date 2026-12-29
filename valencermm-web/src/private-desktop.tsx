@@ -346,7 +346,11 @@ function PrivateDesktop({ endpointId }: { endpointId: string }) {
       return;
     }
     setSignedOut(false);
-    if (endAsked) return finish("refused", CANCELLED);
+    if (endAsked) {
+      // Waited for, so Start is not offered while the place is taken. The ticket expires anyway.
+      await api.cancelPrivateDesktop({ ticket }).catch(() => {});
+      return finish("refused", CANCELLED);
+    }
     control = new BrowserWebSocket(`wss://${location.host}/remote-desktop/ws/${ticket}`);
     control.onopen = () => {
       if (endAsked) sendEnd();
