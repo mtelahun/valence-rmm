@@ -1627,3 +1627,43 @@ async fn an_unknown_account_neither_ends_nor_moves_an_untimed_session() {
     assert_eq!(rig.desktops.load(), [remembered_untimed()]);
     assert!(rig.windows.signed_out.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn end_leaves_another_operators_session_that_reused_the_id() {
+    for signed_in in [105, 0] {
+        let rig = rig(|_, _| {}).await;
+        let mut call = relaying_untimed(&rig).await;
+        // Held, so that **End** arrives before the desktop's next look.
+        rig.windows.held.store(true, Ordering::SeqCst);
+        rig.change(5, |s| {
+            (s.signed_in, s.connected_at, s.sid) = (signed_in, 2000, Some("S-bob".into()));
+        });
+        let bens = Entry {
+            connected_at: 2000,
+            sid: "S-bob".into(),
+            operator: "ben-id".into(),
+            ..remembered_untimed()
+        };
+        rig.desktops.update(|e| *e = vec![bens.clone()]);
+        call.send(ToAgent::End(true)).await;
+        sleep(Duration::from_millis(200)).await;
+        rig.windows.release();
+        assert!(!call.ends(Reason::Unspecified).await);
+        assert!(rig.windows.signed_out.lock().unwrap().is_empty());
+        assert_eq!(rig.desktops.load(), [bens]);
+    }
+}
+
+#[tokio::test]
+async fn end_signs_out_when_the_new_time_could_not_be_written() {
+    let rig = rig(|_, _| {}).await;
+    let mut call = relaying_untimed(&rig).await;
+    // Nothing can be written where the new file is put together.
+    std::fs::create_dir(rig.dir.path().join("private-desktops.tmp")).unwrap();
+    rig.change(5, |s| s.signed_in = 105);
+    goes_on(&mut call).await;
+    assert_eq!(rig.desktops.load(), [remembered_untimed()]);
+    call.send(ToAgent::End(true)).await;
+    assert!(call.ends(Reason::Unspecified).await);
+    assert_eq!(*rig.windows.signed_out.lock().unwrap(), [5]);
+}

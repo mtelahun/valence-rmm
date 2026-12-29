@@ -921,11 +921,7 @@ impl<W: Windows> Desktops<W> {
         // A late last look signs out itself.
         if end == End::SignOut && !late {
             let noted = self.live.lock().unwrap().1[&place.key].session.clone();
-            if let Some(entry) = self.load().into_iter().find(|e| {
-                noted
-                    .as_ref()
-                    .is_some_and(|n| (n.session, n.signed_in) == (e.session, e.signed_in))
-            }) {
+            if let Some(entry) = noted.and_then(|noted| self.to_end(noted)) {
                 signed_out = self.sign_out(&entry, false, Some(closed)).await;
             }
         }
@@ -1164,6 +1160,28 @@ impl<W: Windows> Desktops<W> {
             .for_each(set);
         drop(live);
         self.update(|entries| entries.iter_mut().for_each(set));
+    }
+
+    /// What **End** signs out for a desktop that noted `noted`: `None` once it is forgotten.
+    fn to_end(&self, noted: Entry) -> Option<Entry> {
+        // Not yet timed: the file can name a later session that reused the id, also with 0.
+        if noted.signed_in == 0 {
+            return Some(noted);
+        }
+        // `timed` moves the desktop first, and its write of the file can fail.
+        let behind = Entry {
+            signed_in: 0,
+            ..noted.clone()
+        };
+        let one = |e: &Entry| (e.session, e.signed_in, e.sid.clone(), e.operator.clone());
+        self.load().into_iter().find_map(|e| {
+            if e == behind {
+                Some(noted.clone())
+            } else {
+                // The file's: another of the Operator's desktops may have connected since.
+                (one(&e) == one(&noted)).then_some(e)
+            }
+        })
     }
 
     fn forget(&self, entry: &Entry) {
