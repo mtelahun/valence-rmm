@@ -37,7 +37,7 @@ It does not start with an account that someone is signed in with, unless you ope
 
 ## End it, or close the tab
 
-- **End** signs you out of the computer. Unsaved work is lost. It can take up to 40 seconds.
+- **End** signs you out of the computer. Unsaved work is lost. It can take up to 40 seconds. It does not sign out a session someone connected to after your connection closed; that session is signed out after 1 hour disconnected.
 - **Closing the tab** does not sign you out. The session stays on the computer, locked, with its programs running. Start again with the same account within 1 hour to return to it; after that the Agent signs it out.
 
 Losing the connection, and 30 minutes without input, do the same as closing the tab. So does losing access to the Endpoint or signing out of ValenceRMM.
