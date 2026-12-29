@@ -17,6 +17,7 @@ use valencermm_proto::agent::v1::remote_shell_from_agent::{
 };
 use valencermm_proto::agent::v1::remote_shell_to_agent::Message as ToAgent;
 use valencermm_proto::agent::v1::{RemoteShellFromAgent, RemoteShellRequest, RemoteShellToAgent};
+use valencermm_proto::is_invisible;
 
 use crate::notices::{Answer, Notices, Person};
 use crate::session;
@@ -300,16 +301,14 @@ pub(crate) fn now() -> impl std::fmt::Display {
     chrono::Local::now().format("%Y-%m-%d %H:%M")
 }
 
-/// Could rearrange or hide the text around it.
-pub(crate) fn hidden(c: char) -> bool {
-    c.is_control()
-        || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
-}
-
 /// The Operator's name as a notice shows it. Someone chose it freely, so nothing that could
 /// rearrange or hide the rest of the text stays.
 pub(crate) fn shown_name(username: &str) -> String {
-    let name: String = username.chars().filter(|c| !hidden(*c)).take(64).collect();
+    let name: String = username
+        .chars()
+        .filter(|c| !is_invisible(*c))
+        .take(64)
+        .collect();
     match name.trim() {
         "" => "An Operator".into(),
         name => name.into(),
@@ -1024,6 +1023,9 @@ mod tests {
         assert_eq!(shown_name("a\nb\x1b[2J\u{202e}c\u{200b}"), "ab[2Jc");
         assert_eq!(shown_name(&"é".repeat(200)).chars().count(), 64);
         assert_eq!(shown_name(" \u{7}"), "An Operator");
+        assert_eq!(shown_name("a\u{3164}b\u{fe0f}c\u{e0041}"), "abc");
+        assert_eq!(shown_name("\u{3164}"), "An Operator");
+        assert_eq!(shown_name("\u{ffa0}"), "An Operator");
     }
 
     #[test]
