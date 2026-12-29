@@ -1158,8 +1158,19 @@ impl From<Shell> for Interpreter {
     }
 }
 
+// A debug build overflows the 1 MiB main-thread stack of Windows.
+fn main() -> ExitCode {
+    std::thread::Builder::new()
+        .name("main".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(async_main)
+        .expect("cannot start the main thread")
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
 #[tokio::main]
-async fn main() -> ExitCode {
+async fn async_main() -> ExitCode {
     let cli = parse_cli(std::env::args_os()).unwrap_or_else(|e| e.exit());
     match run(cli).await {
         Ok(code) => code,
