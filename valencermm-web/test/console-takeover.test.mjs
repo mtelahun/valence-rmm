@@ -59,8 +59,9 @@ async function open(t, path, scenario = {}) {
       }
     };
   });
-  await page.goto(`${address}/${path}`);
+  const response = await page.goto(`${address}/${path}`);
   return {
+    policy: response.headers()["content-security-policy"],
     page,
     errors,
     received: async () => (await context.request.get(`${address}/received`)).json(),
@@ -230,8 +231,28 @@ test("a start that fails says why", async (t) => {
   assert.equal(await page.evaluate(() => window.sockets), 0);
 });
 
+test("Cancel before the Server has answered opens nothing", async (t) => {
+  const { page } = await open(t, "console-takeover.html#endpoint");
+  let release;
+  const held = new Promise((done) => (release = done));
+  await page.route("**/StartConsoleTakeover", async (route) => {
+    await held;
+    await route.continue();
+  });
+  await button(page, "Ask and start").click();
+  await button(page, "Cancel").click();
+  await shows(page, "You ended the takeover.");
+  const answered = page.waitForResponse("**/StartConsoleTakeover");
+  release();
+  await (await answered).finished();
+  await page.waitForTimeout(300);
+  await shows(page, "You ended the takeover.");
+  assert.equal(await page.evaluate(() => window.sockets), 0);
+});
+
 test("the picture is drawn within the page's policy, and text frames leave noVNC alone", async (t) => {
-  const { page, errors, say, received } = await takeover(t);
+  const { page, errors, say, received, policy } = await takeover(t);
+  assert.equal(policy, "default-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
   await shows(page, "Open: you see the screen of WS-01\\sam.");
   assert.ok(await asksBeforeLeaving(page));
   assert.ok((await received()).takeover.jpeg, "no part went as JPEG");
@@ -310,7 +331,8 @@ test("the toolbar", async (t) => {
   const alt = [0xffe9, 0x38];
   const tab = [0xff09, 0x0f];
   const ctrl = [0xffe3, 0x1d];
-  const w = [0x77, 0x11];
+  // Without a position, so that it is a W whatever the Endpoint's layout.
+  const w = [0x77, 0];
   let seen = 0;
   for (const [name, keys] of [
     ["Alt+Tab", [alt, tab]],
@@ -353,7 +375,7 @@ test("the toolbar", async (t) => {
 });
 
 test("Tab goes to the remote screen, and Ctrl+Shift+Enter leaves it with no key held", async (t) => {
-  const { page, received } = await takeover(t);
+  const { page, say, received } = await takeover(t);
   const focused = () => page.evaluate(() => document.activeElement.getAttribute("aria-label") ?? document.activeElement.textContent);
   assert.equal(await focused(), "Remote screen");
   await page.keyboard.press("Tab");
@@ -370,6 +392,11 @@ test("Tab goes to the remote screen, and Ctrl+Shift+Enter leaves it with no key 
   await until(async () => (await received()).takeover.keys.length >= 6, "the releases");
   const keys = (await received()).takeover.keys.slice(2).map((k) => `${k.keysym.toString(16)} ${k.down}`);
   assert.deepEqual(keys.sort(), ["ffe1 false", "ffe1 true", "ffe3 false", "ffe3 true"]);
+
+  // An end while the screen has the focus moves it to the status, not to a button.
+  await page.locator(".screen canvas").focus();
+  await say({ type: "ended", reason: "stopped" });
+  await until(() => page.evaluate(() => document.activeElement.getAttribute("role") === "status"), "the focus");
 });
 
 test("only the takeover page loads noVNC", () => {

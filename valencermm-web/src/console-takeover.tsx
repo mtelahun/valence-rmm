@@ -32,7 +32,9 @@ const SEND_KEYS: [string, [number, string][]][] = [
   ["Alt+Tab", [[0xffe9, "AltLeft"], [0xff09, "Tab"]]],
   ["Windows key", [[0xffeb, "MetaLeft"]]],
   ["Escape", [[0xff1b, "Escape"]]],
-  ["Ctrl+W", [[0xffe3, "ControlLeft"], [0x77, "KeyW"]]],
+  // No physical key for W: its position would be Ctrl+Z on a French keyboard. The Agent finds it in
+  // the Endpoint's layout instead.
+  ["Ctrl+W", [[0xffe3, "ControlLeft"], [0x77, ""]]],
   ["Print Screen", [[0xff61, "PrintScreen"]]],
 ];
 
@@ -144,6 +146,8 @@ function ConsoleTakeover({ endpointId }: { endpointId: string }) {
 
   function finish(reason: string, text = ENDED[reason] ?? "The takeover ended.") {
     attempt.current++;
+    // Asked before noVNC takes its canvas, and the focus on it, away.
+    const hadFocus = box.current?.contains(document.activeElement);
     if (picture.current) {
       const { rfb, channel } = picture.current;
       picture.current = undefined;
@@ -157,7 +161,7 @@ function ConsoleTakeover({ endpointId }: { endpointId: string }) {
     setEnding({ reason, text });
     setState("ended");
     // Not to the button: a key still being typed would start another takeover.
-    if (box.current?.contains(document.activeElement)) status.current?.focus();
+    if (hadFocus) status.current?.focus();
     // Access may be what was lost, and Private Desktop may have become possible.
     void load();
   }
