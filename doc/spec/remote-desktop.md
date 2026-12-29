@@ -459,14 +459,14 @@ Also learned: closing the connection leaves the Windows session disconnected, no
 
 The CI job `private-desktop-windows` signs in by Remote Desktop over loopback on Windows Server 2022 and 2025, with a small native IronRDP program (`valencermm-agent/test/rdp-client`), not the browser page, and reads the sessions and the clock with the Agent's own code. So the password results cover Windows sign-in only: not the page, the Server or the blanking. The figures are from [this run](https://github.com/mtelahun/valence-rmm/actions/runs/52581353269).
 
-**Connection time.** 10 rounds on one account, each a new sign-in and a reconnect to the disconnected session: 20 connections per version. Each time Windows' connection time was between the computer's clock before the client started and after Windows listed the session, and dropping the connection did not change it.
+**Connection time.** 10 rounds on one account, each a new sign-in and a reconnect to the disconnected session: 20 connections per version. Each time Windows' connection time was between the computer's clock before the client started and after Windows listed the session as connected, and dropping the connection did not change it.
 
 | | Server 2022 | Server 2025 |
 |---|---|---|
 | Connection time after the first reading | 264 to 1052 ms | 328 to 1233 ms |
 | Second reading after the connection time | 77 to 14876 ms | 197 to 19093 ms |
 
-The longest second figure is each runner's first sign-in: Windows listed the session that long after its connection time.
+The longest second figure is each runner's first sign-in, which took that much longer to complete. The test looks for the session only once the client has signed in, so the figure does not say when Windows first listed it. Each connection was dropped 15 seconds after the second reading.
 
 **Passwords.** Windows set and accepted all of these on both versions, and refused a wrong password:
 
@@ -481,9 +481,9 @@ The longest second figure is each runner's first sign-in: Windows listed the ses
 | `€`, Cyrillic, Greek and CJK characters | Signed in |
 | An emoji (outside the Basic Multilingual Plane) | Signed in |
 
-**Fault: a session's sign-in time can change.** Windows can list a new session with a sign-in time of 0 and set it later. The run above saw this once on Server 2022 (round 4, in 10 new sessions per version). An [earlier run](https://github.com/mtelahun/valence-rmm/actions/runs/52577801590) saw a reconnect counted as another session once on Server 2025, without printing the time. The Agent tells sessions apart by their id, sign-in time and account. From reading its code, not from running it: if it identifies a new session while the time is still 0, it takes the session to be gone at its next look, ends the desktop (`person_left`) and never signs that session out. So the test's step does not block CI.
+**Fault: a new session's sign-in time can be 0.** Windows listed a new session with a sign-in time of 0 and set it later: seen once in the 10 new sessions on Server 2022 in the run above (round 4). The reconnect then counted as another session. An [earlier run](https://github.com/mtelahun/valence-rmm/actions/runs/52577801590) saw a reconnect counted as another session once on Server 2025, without printing the time. The Agent tells sessions apart partly by their sign-in time; what it does in this case was not run. So the test's step does not block CI.
 
-**A connection closed while Windows is still signing in** signed the session out instead of leaving it disconnected, on both versions ([run](https://github.com/mtelahun/valence-rmm/actions/runs/52575388435)). The test therefore waits 15 seconds after Windows lists the session before it drops the connection.
+**A connection dropped early in a sign-in.** In [this run](https://github.com/mtelahun/valence-rmm/actions/runs/52575388435), on both versions, the account's first sign-in was dropped about 0.1 seconds after Windows logged the logon, and Windows signed the session out instead of leaving it disconnected. The test therefore waits 15 seconds before it drops a connection.
 
 #### Still needs a person
 
