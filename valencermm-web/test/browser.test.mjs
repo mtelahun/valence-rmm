@@ -321,6 +321,8 @@ test("Cancel while the desktop is being asked for opens no connection", async (t
   const { page, says } = await open(t, "secret password");
   const sockets = [];
   page.on("websocket", (socket) => sockets.push(socket.url()));
+  const cancels = [];
+  page.on("request", (request) => request.url().endsWith("/CancelPrivateDesktop") && cancels.push(request.postDataBuffer()));
   let release;
   let arrived;
   const asked = new Promise((resolve) => (arrived = resolve));
@@ -334,4 +336,6 @@ test("Cancel while the desktop is being asked for opens no connection", async (t
   await release();
   await says("Not started: You cancelled it.");
   assert.deepEqual(sockets, []);
+  assert.equal(cancels.length, 1);
+  assert.ok(cancels[0].includes("control"));
 });
