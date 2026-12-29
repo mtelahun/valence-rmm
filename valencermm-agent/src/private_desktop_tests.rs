@@ -1,4 +1,5 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::SystemTime;
 
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
@@ -1038,7 +1039,7 @@ async fn end_signs_out_and_says_whether_windows_confirmed() {
     rig.desktops.update(|e| e.push(entry.clone()));
     tokio::time::pause();
     let desktops = rig.desktops.clone();
-    let signing = tokio::spawn(async move { desktops.sign_out(&entry, false).await });
+    let signing = tokio::spawn(async move { desktops.sign_out(&entry, false, None).await });
     tokio::task::yield_now().await;
     tokio::time::advance(SIGN_OUT_WITHIN + Duration::from_secs(1)).await;
     assert!(!signing.await.unwrap());
@@ -1130,7 +1131,7 @@ async fn a_session_that_is_no_longer_the_remembered_one_is_left_alone() {
         let rig = rig(|_, _| {}).await;
         rig.add(changed);
         rig.desktops.update(|e| e.push(remembered()));
-        assert!(!rig.desktops.sign_out(&remembered(), false).await);
+        assert!(!rig.desktops.sign_out(&remembered(), false, None).await);
         rig.desktops.update(|e| e.push(remembered()));
         rig.desktops.sweep().await;
         assert!(rig.windows.signed_out.lock().unwrap().is_empty());
@@ -1236,6 +1237,59 @@ async fn a_session_connected_to_before_the_late_look_is_left_alone() {
     late_look(&rig).await;
     assert!(rig.windows.signed_out.lock().unwrap().is_empty());
     assert_eq!(rig.desktops.load()[0].connected_at, since);
+}
+
+/// The real clock as Windows stamps a connection: 100 ns units since 1601.
+fn clock_as_filetime() -> i64 {
+    let unix = SystemTime::UNIX_EPOCH.elapsed().unwrap();
+    (unix.as_secs() as i64 + 11_644_473_600) * 10_000_000 + i64::from(unix.subsec_nanos() / 100)
+}
+
+#[tokio::test]
+async fn a_session_connected_to_after_the_close_and_left_is_not_signed_out_by_a_late_end() {
+    let rig = rig(|_, _| {}).await;
+    ended_before_identified(&rig).await;
+    let after = clock_as_filetime();
+    rig.change(5, |s| s.connected_at = after);
+    late_look(&rig).await;
+    assert!(rig.windows.signed_out.lock().unwrap().is_empty());
+    assert_eq!(rig.desktops.load().len(), 1);
+
+    rig.change(5, |s| s.disconnected_for = Some(DISCONNECTED));
+    rig.desktops.sweep().await;
+    assert_eq!(*rig.windows.signed_out.lock().unwrap(), [5]);
+    assert!(rig.desktops.load().is_empty());
+}
+
+#[tokio::test]
+async fn a_session_connected_before_the_close_is_signed_out_by_a_late_end() {
+    let rig = rig(|_, _| {}).await;
+    // A second back, so that a coarse clock cannot make it the moment of the close.
+    let before = clock_as_filetime() - 10_000_000;
+    ended_before_identified(&rig).await;
+    rig.change(5, |s| s.connected_at = before);
+    late_look(&rig).await;
+    assert_eq!(*rig.windows.signed_out.lock().unwrap(), [5]);
+    assert!(rig.desktops.load().is_empty());
+}
+
+#[tokio::test]
+async fn a_session_connected_to_after_the_close_is_not_signed_out_by_an_end_answered_in_time() {
+    let rig = rig(|_, _| {}).await;
+    let mut call = rig.open(request_for("carol"));
+    call.answered().await;
+    rig.windows.held.store(true, Ordering::SeqCst);
+    rig.add(windows_session(5, "S-carol"));
+    rig.windows.waiting(1).await;
+    call.send(ToAgent::End(true)).await;
+    // The abandoned watch's list and the last look's: the connection is closed by now.
+    rig.windows.waiting(2).await;
+    let after = clock_as_filetime();
+    rig.change(5, |s| (s.connected, s.connected_at) = (false, after));
+    rig.windows.release();
+    assert!(!call.ends(Reason::Unspecified).await);
+    assert!(rig.windows.signed_out.lock().unwrap().is_empty());
+    assert_eq!(rig.desktops.load().len(), 1);
 }
 
 #[tokio::test]
