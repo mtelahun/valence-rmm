@@ -586,7 +586,12 @@ header button {
 
 /* On a phone Send keys can wrap to the start of a row, where a menu hanging left is cut off. */
 @media (max-width: 30rem) {
+  .console-takeover .send-keys {
+    flex-basis: 100%;
+  }
+
   .console-takeover .send-keys div {
     position: static;
+    width: max-content;
   }
 }

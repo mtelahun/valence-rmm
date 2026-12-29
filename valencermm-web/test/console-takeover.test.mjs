@@ -258,6 +258,22 @@ test("each state is shown in words, and leaving asks only during a takeover", as
   assert.deepEqual((await received()).takeover.texts, ['{"type":"end"}', '{"type":"end"}']);
 });
 
+test("the focus is never lost with the button that had it", async (t) => {
+  const { page, say, received } = await open(t, "console-takeover.html#endpoint");
+  const focused = () => page.evaluate(() => document.activeElement.getAttribute("role") ?? document.activeElement.textContent);
+  await button(page, "Ask and start").focus();
+  await page.keyboard.press("Enter");
+  await until(async () => (await focused()) === "Cancel", "Cancel");
+  await until(async () => (await received()).takeover.sockets === 1, "the socket");
+  await say({ type: "started" });
+  await until(async () => (await focused()) === "application", "the screen");
+  await page.keyboard.press("Control+Shift+Enter");
+  assert.equal(await focused(), "End");
+  await page.keyboard.press("Enter");
+  await shows(page, "You ended the takeover.");
+  assert.equal(await focused(), "status");
+});
+
 test("a start that fails says why", async (t) => {
   const { page } = await open(t, "console-takeover.html#endpoint", { startError: "another takeover is open" });
   await button(page, "Ask and start").click();

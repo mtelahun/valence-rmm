@@ -131,6 +131,11 @@ function ConsoleTakeover({ endpointId }: { endpointId: string }) {
     };
   }, []);
 
+  // Start and End are two buttons, so the focus on the one has to be handed to the other.
+  useEffect(() => {
+    if (running) endButton.current?.focus();
+  }, [running]);
+
   useEffect(() => {
     if (!running) return;
     const ask = (e: BeforeUnloadEvent) => e.preventDefault();
@@ -148,8 +153,8 @@ function ConsoleTakeover({ endpointId }: { endpointId: string }) {
 
   function finish(reason: string, text = ENDED[reason] ?? "The takeover ended.") {
     attempt.current++;
-    // Asked before noVNC takes its canvas, and the focus on it, away.
-    const hadFocus = box.current?.contains(document.activeElement);
+    // Asked before the End button, or noVNC's canvas, goes and takes the focus with it.
+    const hadFocus = document.activeElement === endButton.current || box.current?.contains(document.activeElement);
     if (picture.current) {
       const { rfb, channel } = picture.current;
       picture.current = undefined;
@@ -180,6 +185,7 @@ function ConsoleTakeover({ endpointId }: { endpointId: string }) {
     try {
       ({ ticket } = await api.startConsoleTakeover({ endpointId }));
     } catch (e) {
+      if (document.activeElement === endButton.current) status.current?.focus();
       setState("refused");
       if (needsLogin(e)) setSignedOut(true);
       else setEnding({ reason: "", text: message(e) });
@@ -236,6 +242,8 @@ function ConsoleTakeover({ endpointId }: { endpointId: string }) {
     if (socket.current?.readyState === WebSocket.OPEN) tell({ type: "end" });
     else {
       cancelled.current = true;
+      // The button is about to be disabled.
+      status.current?.focus();
       setState("cancelling");
     }
   }
