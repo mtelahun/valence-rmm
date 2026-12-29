@@ -268,9 +268,18 @@ function OwnerForm({ environment, saved, failed }: { environment: Environment; s
 
 function RemoteControl({ environment, isAdmin, saved, failed }: { environment: Environment; isAdmin: boolean; saved: () => void; failed: (e: unknown) => void }) {
   const [remoteShell, setRemoteShell] = useState(environment.promptRemoteShell);
+  const [consoleTakeover, setConsoleTakeover] = useState(environment.promptConsoleTakeover);
   const save = (e: Event) => {
     e.preventDefault();
-    api.setEnvironmentPrompts({ environmentId: environment.id, remoteShell }).then(saved).catch(failed);
+    if (
+      environment.promptConsoleTakeover &&
+      !consoleTakeover &&
+      !confirm(
+        "Turn off asking before a Console Takeover? People will no longer be asked, only told. The law or an agreement with staff may require asking them.",
+      )
+    )
+      return;
+    api.setEnvironmentPrompts({ environmentId: environment.id, remoteShell, consoleTakeover }).then(saved).catch(failed);
   };
   return (
     <section>
@@ -288,11 +297,26 @@ function RemoteControl({ environment, isAdmin, saved, failed }: { environment: E
           />{" "}
           Ask the person before a Remote Shell starts
         </label>
+        <label>
+          <input
+            type="checkbox"
+            checked={consoleTakeover}
+            disabled={!isAdmin}
+            aria-describedby="prompt-console-takeover"
+            onInput={(e) => {
+              setConsoleTakeover(e.currentTarget.checked);
+            }}
+          />{" "}
+          Ask the person before a Console Takeover
+        </label>
         {isAdmin && <button type="submit">Save</button>}
       </form>
       <p id="prompt-remote-shell" class="muted">
-        {!isAdmin && "Only an Admin can change this. "}
-        Anyone signed in is told either way. Linux Endpoints cannot ask yet: with this on, a Remote Shell starts on them only while nobody is signed in.
+        {!isAdmin && "Only an Admin can change these. "}
+        For a Remote Shell, anyone signed in is told either way. Linux Endpoints cannot ask yet: with this on, a Remote Shell starts on them only while nobody is signed in.
+      </p>
+      <p id="prompt-console-takeover" class="muted">
+        For a Console Takeover, the person at the screen sees a banner either way.
       </p>
     </section>
   );
