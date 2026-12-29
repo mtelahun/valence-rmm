@@ -1527,37 +1527,46 @@ async fn a_time_of_0_listed_for_a_recorded_time_is_another_session() {
 
 #[tokio::test]
 async fn coming_back_to_an_untimed_session_tells_nobody() {
-    let rig = rig(|_, p| {
-        p.signed_in = Mutex::new(vec![person(5)]);
-        p.answer = Some(Answer::No);
-    })
-    .await;
-    rig.add(untimed(5, "S-carol"));
-    rig.desktops.update(|e| e.push(remembered_untimed()));
-    // Windows sets the time between the start checks' list and the one that says whom to ask.
-    rig.people.hold_list.store(true, Ordering::SeqCst);
-    let mut call = rig.open(RemoteDesktopRequest {
-        prompt: true,
-        ..request_for("carol")
-    });
-    rig.people.waits().await;
-    rig.change(5, |s| s.signed_in = 105);
-    rig.people.hold_list.store(false, Ordering::SeqCst);
-    call.answered().await;
-    rig.change(5, |s| s.connected_at = 2000);
-    for _ in 0..100 {
-        if rig.desktops.load()[0].connected_at == 2000 {
-            break;
+    // Windows sets the time before the start checks, or between their list and the one that says
+    // whom to ask.
+    for between in [false, true] {
+        let rig = rig(|_, p| {
+            p.signed_in = Mutex::new(vec![person(5)]);
+            p.answer = Some(Answer::No);
+        })
+        .await;
+        rig.add(if between {
+            untimed(5, "S-carol")
+        } else {
+            windows_session(5, "S-carol")
+        });
+        rig.desktops.update(|e| e.push(remembered_untimed()));
+        rig.people.hold_list.store(between, Ordering::SeqCst);
+        let mut call = rig.open(RemoteDesktopRequest {
+            prompt: true,
+            ..request_for("carol")
+        });
+        if between {
+            rig.people.waits().await;
+            rig.change(5, |s| s.signed_in = 105);
+            rig.people.hold_list.store(false, Ordering::SeqCst);
         }
-        sleep(Duration::from_millis(50)).await;
+        call.answered().await;
+        rig.change(5, |s| s.connected_at = 2000);
+        for _ in 0..100 {
+            if rig.desktops.load()[0].connected_at == 2000 {
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(rig.desktops.load()[0].connected_at, 2000);
+        goes_on(&mut call).await;
+        call.send(ToAgent::End(true)).await;
+        assert!(call.ends(Reason::Unspecified).await);
+        assert!(rig.people.asked.lock().unwrap().is_empty());
+        assert!(rig.people.shown.lock().unwrap().is_empty());
+        assert!(rig.windows.disconnected.lock().unwrap().is_empty());
     }
-    assert_eq!(rig.desktops.load()[0].connected_at, 2000);
-    goes_on(&mut call).await;
-    call.send(ToAgent::End(true)).await;
-    assert!(call.ends(Reason::Unspecified).await);
-    assert!(rig.people.asked.lock().unwrap().is_empty());
-    assert!(rig.people.shown.lock().unwrap().is_empty());
-    assert!(rig.windows.disconnected.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

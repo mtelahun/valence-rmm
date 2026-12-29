@@ -102,8 +102,8 @@ impl Session {
 }
 
 /// Whether `s` may be the session noted earlier with these. A sign-in time of 0 is one Windows had
-/// not set yet: then the connection time and the account must be the same, though an account Windows
-/// cannot tell is not a different one.
+/// not set yet: then the connection time and the account must be the same, though an account
+/// Windows cannot tell is not a different one.
 fn may_be(id: u32, signed_in: i64, connected_at: i64, sid: Option<&str>, s: &Session) -> bool {
     s.id == id
         && if signed_in == 0 {
