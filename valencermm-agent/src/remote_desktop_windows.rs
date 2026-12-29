@@ -53,6 +53,14 @@ pub struct Running {
     job: OwnedHandle,
 }
 
+impl Running {
+    /// The helper's process id.
+    pub fn id(&self) -> u32 {
+        // SAFETY: the handle is open for as long as `self` is.
+        unsafe { GetProcessId(HANDLE(self.process.as_raw_handle())) }
+    }
+}
+
 impl Process for Running {
     fn end(self) -> Option<u32> {
         let process = HANDLE(self.process.as_raw_handle());

@@ -96,6 +96,8 @@ jobs:
       - run: cargo test -p valencermm-agent --lib --locked
       - if: runner.os == 'Windows'
         run: cargo test -p valencermm-agent --test desktop_helper --locked -- --nocapture
+      - if: runner.os == 'Windows'
+        run: cargo test -p valencermm-agent --test prompt --locked -- --nocapture
       # A debug build, run through its own startup: it once overflowed the stack here.
       - name: Run the command-line tool
         if: runner.os == 'Windows'

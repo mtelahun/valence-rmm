@@ -72,6 +72,8 @@ pub enum ToHelper {
     Input(Vec<u8>),
     Monitor(u32),
     ByCharacter(bool),
+    /// The question of a Prompt; as the first message, the helper only asks it.
+    Prompt(String),
 }
 
 /// A type, a length and the content.
@@ -150,6 +152,7 @@ impl ToHelper {
                 .try_for_each(|part| write_frame(to, b'I', part)),
             Self::Monitor(index) => write_frame(to, b'M', &index.to_be_bytes()),
             Self::ByCharacter(on) => write_frame(to, b'C', &[u8::from(*on)]),
+            Self::Prompt(question) => write_frame(to, b'P', question.as_bytes()),
         }
     }
 
@@ -162,6 +165,9 @@ impl ToHelper {
             (b'I', _) => Ok(Self::Input(content)),
             (b'M', &[a, b, c, d]) => Ok(Self::Monitor(u32::from_be_bytes([a, b, c, d]))),
             (b'C', &[on]) => Ok(Self::ByCharacter(on != 0)),
+            (b'P', _) => String::from_utf8(content)
+                .map(Self::Prompt)
+                .map_err(|_| invalid("a question that is not text")),
             _ => Err(invalid("an unknown message")),
         }
     }
@@ -218,6 +224,10 @@ impl<P: Process> Helper<P> {
             from: from_rx,
             process,
         }
+    }
+
+    pub fn process(&self) -> &P {
+        &self.process
     }
 
     /// Closes its input, on which it lets go of all keys and exits, and makes sure that it did.

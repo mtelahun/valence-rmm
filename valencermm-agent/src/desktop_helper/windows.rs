@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use valencermm_proto::agent::v1::remote_desktop_from_agent::state::Pause;
-use windows::core::{s, w, BOOL, HRESULT, PCSTR, PCWSTR};
+use windows::core::{s, w, BOOL, HRESULT, HSTRING, PCSTR, PCWSTR};
 use windows::Win32::System::Console::{GetStdHandle, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
 use windows::Win32::System::LibraryLoader::{
     GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
@@ -23,6 +23,9 @@ use windows::Win32::System::LibraryLoader::{
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, PROCESS_DPI_AWARENESS,
     PROCESS_PER_MONITOR_DPI_AWARE,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    MessageBoxW, MB_DEFBUTTON2, MB_ICONQUESTION, MB_OKCANCEL, MB_SETFOREGROUND, MB_TOPMOST,
 };
 
 use super::input::Input;
@@ -159,8 +162,10 @@ pub fn run() -> anyhow::Result<()> {
             File::from_raw_handle(GetStdHandle(STD_OUTPUT_HANDLE)?.0),
         )
     };
-    let ToHelper::Name(operator) = ToHelper::read(&mut from_service)? else {
-        anyhow::bail!("the first message must be the name");
+    let operator = match ToHelper::read(&mut from_service)? {
+        ToHelper::Name(operator) => operator,
+        ToHelper::Prompt(question) => return prompt(&question),
+        _ => anyhow::bail!("the first message must be the name or a question"),
     };
     let _ = SHARED.set(Shared {
         output: Mutex::new(ManuallyDrop::new(output)),
@@ -219,6 +224,16 @@ pub fn run() -> anyhow::Result<()> {
     result
 }
 
+/// Shows the Prompt's box, and returns once it is closed.
+fn prompt(question: &str) -> anyhow::Result<()> {
+    let text = HSTRING::from(format!("{question}\n\nOK allows it. Cancel refuses."));
+    let style = MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND | MB_TOPMOST;
+    // SAFETY: both strings end in NUL and outlive the call.
+    let pressed = unsafe { MessageBoxW(None, &text, w!("ValenceRMM"), style) };
+    anyhow::ensure!(pressed.0 != 0, std::io::Error::last_os_error());
+    Ok(())
+}
+
 fn serve(from_service: &mut File) -> anyhow::Result<()> {
     let shared = shared();
     let input = shared.input.get().context("no input")?;
@@ -236,6 +251,7 @@ fn serve(from_service: &mut File) -> anyhow::Result<()> {
             }
             ToHelper::ByCharacter(on) => input.lock().unwrap().by_character = on,
             ToHelper::Name(_) => anyhow::bail!("a second name"),
+            ToHelper::Prompt(_) => anyhow::bail!("a question during a takeover"),
         }
     }
 }
