@@ -289,11 +289,12 @@ async fn attach_and_serve(
     let (tx, rx) = mpsc::channel(1);
     let attach = Attach { id: req.id.clone() };
     tx.send(message(FromAgent::Attach(attach))).await?;
-    let inbound = AgentServiceClient::new(channel)
+    let mut inbound = AgentServiceClient::new(channel)
         .remote_desktop(ReceiverStream::new(rx))
         .await?
         .into_inner();
-    serve(&req, inbound, tx, &notices, &desktop).await;
+    serve(&req, &mut inbound, tx, &notices, &desktop).await;
+    session::until_ended(inbound).await;
     Ok(())
 }
 
