@@ -8,6 +8,13 @@ id; sw_vers; uname -m; env | sort; echo "prefix $P owner $O"; ls -ld $P $B
 r $B --version
 r $B list
 A="$B as-brew-user"
+if [ "$O" = root ]; then
+  r $A --version
+  R=$(cd "$(dirname "$B")" && cd "$(dirname "$(readlink "$B")")/.." && pwd); ls -ld $R $P/Cellar $P/Caskroom $P/bin
+  O=$(stat -f %Su $R); echo "repository $R owner $O: the rest runs with sudo -H -u $O"
+  A="/usr/bin/sudo -H -u $O $B"
+fi
+export A
 r $B help as-brew-user
 r $A --version
 r $A update
@@ -25,8 +32,7 @@ r $A uninstall tree
 r $A uninstall tree
 U=$(python3 - <<'P'
 import json,subprocess,os
-b='/opt/homebrew/bin/brew' if os.path.exists('/opt/homebrew/bin/brew') else '/usr/local/bin/brew'
-d=json.loads(subprocess.run([b,'as-brew-user','outdated','--json=v2'],capture_output=True,text=True).stdout or '{}')
+d=json.loads(subprocess.run(os.environ['A'].split()+['outdated','--json=v2'],capture_output=True,text=True).stdout or '{}')
 print((d.get('formulae') or [{}])[0].get('name',''))
 P
 )
@@ -53,5 +59,5 @@ T=300 r $A uninstall --cask blackhole-2ch
 cp -p /var/root/sudoers/main /etc/sudoers
 while read f; do mv /var/root/sudoers/$(basename $f) $f; done </var/root/sudoers.list
 echo "### a prefix owned by root"
-chown root $P; r $A outdated --json=v2; chown $O $P
+G=$(stat -f %Su $P); chown root $P; r $B as-brew-user outdated --json=v2; chown $G $P
 echo END
