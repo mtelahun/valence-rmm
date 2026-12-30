@@ -279,6 +279,7 @@ Reuse `notices.rs`.
 
 ```proto
 rpc StartConsoleTakeover(StartConsoleTakeoverRequest) returns (StartConsoleTakeoverResponse);
+rpc CancelConsoleTakeover(CancelConsoleTakeoverRequest) returns (CancelConsoleTakeoverResponse);
 rpc SetEnvironmentPrompts(SetEnvironmentPromptsRequest) returns (Environment);     // Admins
 rpc SetEndpointAlwaysPrompt(SetEndpointAlwaysPromptRequest) returns (Endpoint);    // off: Admins
 
@@ -290,6 +291,7 @@ rpc SetEndpointAlwaysPrompt(SetEndpointAlwaysPromptRequest) returns (Endpoint); 
 
 - `StartConsoleTakeover` makes the same checks in the same order as `StartRemoteShell`, needs the same access, and returns the same kind of ticket.
 - **One takeover per Endpoint**, waiting or open. It does not count towards the 5 Remote Shells.
+- **Cancel during the start:** as for a [Private Desktop](#part-b-flow), with `CancelConsoleTakeover`.
 - Generalize `remote_shells.rs` to hold both kinds rather than copying it: tickets, `Origin`, access checks every 10 seconds, revocation and the end audit entry are the same.
 
 **WebSocket:** `GET /remote-desktop/ws/<ticket>`. Binary frames are RFB. Text frames are JSON:
@@ -566,7 +568,7 @@ rpc CancelPrivateDesktop(CancelPrivateDesktopRequest) returns (CancelPrivateDesk
 - Migration: `prompt_private_desktop boolean NOT NULL DEFAULT false` on `environments`.
 - `input` and `output` carry RDP instead of RFB. The Server reads neither.
 - **Picture:** `GET /remote-desktop/rdp/<ticket>`, with the same checks as the other WebSockets: cookie, exact `Origin`, single-use ticket, access. Binary frames only. Closing either WebSocket ends the desktop.
-- **Cancel during the start:** if the Operator clicks Cancel while `StartPrivateDesktop` is in flight, the page gives the ticket up with `CancelPrivateDesktop` once it is answered, and opens no WebSocket. That frees the Endpoint's place at once. Only the login that was given the ticket can, and the audit log records it as an unused ticket (`not_opened`).
+- **Cancel during the start** (a takeover does the same with `CancelConsoleTakeover`; each gives up only its own kind's ticket): if the Operator clicks Cancel while `StartPrivateDesktop` is in flight, the page gives the ticket up with `CancelPrivateDesktop` once it is answered, and opens no WebSocket. That frees the Endpoint's place at once. Only the login that was given the ticket can, and the audit log records it as an unused ticket (`not_opened`).
 - **End reasons**, beyond Part A's: `in_use`, `in_use_remotely`, `remote_desktop_off`, `account_in_use`, `unknown_account`, `sign_in_failed`, `no_free_session`, `person_returned`.
 - One Private Desktop per Endpoint on Windows 10 and 11, two on Server.
 

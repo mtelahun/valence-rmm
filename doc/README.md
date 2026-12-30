@@ -12,9 +12,10 @@ For Operators: how to do things, in the web UI and with the `valencermm` CLI. Re
 6. [Notifications](guide/notifications.md): recipients, email, webhooks
 7. [Commands and Scripts](guide/commands-and-scripts.md): run scripts on one Endpoint or an Environment, saved Scripts
 8. [Remote Shell](guide/remote-shell.md): an interactive shell on one Endpoint
-9. [Private Desktop](guide/private-desktop.md): a Windows desktop of your own on a Windows Server
-10. [Operators and access](guide/operators-and-access.md): roles, Operators, membership, passwords, the Audit log
-11. [Agent updates](guide/agent-updates.md): update Agents from the Server
+9. [Console Takeover](guide/console-takeover.md): see and control the screen of the person signed in to a Windows computer
+10. [Private Desktop](guide/private-desktop.md): a Windows desktop of your own on a Windows Server
+11. [Operators and access](guide/operators-and-access.md): roles, Operators, membership, passwords, the Audit log
+12. [Agent updates](guide/agent-updates.md): update Agents from the Server
 
 ## Running the Server
 

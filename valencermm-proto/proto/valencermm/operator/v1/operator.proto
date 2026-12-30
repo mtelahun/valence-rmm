@@ -94,6 +94,8 @@ service OperatorService {
   // Prepares a Console Takeover of an Online Windows Endpoint, as StartRemoteShell does a shell;
   // the WebSocket is /remote-desktop/ws/<ticket>. One at a time on each Endpoint.
   rpc StartConsoleTakeover(StartConsoleTakeoverRequest) returns (StartConsoleTakeoverResponse);
+  // Gives up a Console Takeover's unused ticket, as CancelPrivateDesktop does.
+  rpc CancelConsoleTakeover(CancelConsoleTakeoverRequest) returns (CancelConsoleTakeoverResponse);
   // Prepares a Private Desktop on an Online Endpoint, as StartConsoleTakeover does. The WebSocket
   // at /remote-desktop/ws/<ticket> carries only the JSON messages; its "started" has the ticket
   // for /remote-desktop/rdp/<ticket>, which carries the RDP bytes. At most two on each Endpoint.
@@ -668,6 +670,13 @@ message StartPrivateDesktopResponse {
   // Opens /remote-desktop/ws/<ticket>. Works once, within 30 seconds, for this login only.
   string ticket = 2;
 }
+
+message CancelConsoleTakeoverRequest {
+  // From StartConsoleTakeover.
+  string ticket = 1;
+}
+
+message CancelConsoleTakeoverResponse {}
 
 message CancelPrivateDesktopRequest {
   // From StartPrivateDesktop.

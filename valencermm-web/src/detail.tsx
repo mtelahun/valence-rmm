@@ -2,8 +2,11 @@ import { Fragment } from "preact";
 import { useEffect, useState } from "preact/hooks";
 import { timestampDate, timestampFromDate, type Timestamp } from "@bufbuild/protobuf/wkt";
 import { Interpreter, RebootPolicy, RebootRequired, RequiredApplicationState, ServiceStatus, SoftwareInstallAction, SoftwareInstallResultKind, SoftwareUpdatesState, UpdateResultStatus, UpdateSelection, type ProcessInfo, type Sample, type SoftwareInstallResult, type SoftwareItem } from "./gen/valencermm/common/v1/common_pb";
-import { AgentUpdateStatus, BehindReason, CommandStatus, ComplianceState, HoldOs, PrivateDesktopState, RemoteShellState, ScheduledRunState, SoftwareInstallStatus, UpdateInstallRebootState, UpdateInstallStatus, type AgentRelease, type CommandRecord, type Endpoint, type Environment, type Hold, type ScheduledWindow, type ListPendingUpdatesResponse, type ListSoftwareUpdatesResponse, type SoftwareInstallRecord, type UpdateInstallRecord } from "./gen/valencermm/operator/v1/operator_pb";
+import { AgentUpdateStatus, BehindReason, CommandStatus, ComplianceState, ConsoleTakeoverState, HoldOs, PrivateDesktopState, RemoteShellState, ScheduledRunState, SoftwareInstallStatus, UpdateInstallRebootState, UpdateInstallStatus, type AgentRelease, type CommandRecord, type Endpoint, type Environment, type Hold, type ScheduledWindow, type ListPendingUpdatesResponse, type ListSoftwareUpdatesResponse, type SoftwareInstallRecord, type UpdateInstallRecord } from "./gen/valencermm/operator/v1/operator_pb";
 import { all, api, COMPLIANCE_LABELS, message, needsLogin, PERCENT_ERROR, SCHEDULED_RUN_LABELS, THRESHOLD_ERROR, thresholdMinutes, thresholdPercent, when } from "./api";
+
+// British: "a, b and c", without a comma before the "and".
+const LIST = new Intl.ListFormat("en-GB");
 
 const RANGES: [number, string][] = [
   [3600, "1 hour"],
@@ -126,7 +129,7 @@ export function EndpointDetail({ isAdmin, id, tab = "overview", onSessionEnded }
       </div>
       {reasons.map((reason, i) => (
         <p key={reason} class="muted">
-          {pages.filter((p) => p.reason === reason).map((p) => p.name).join(" and ")}: <span id={`unavailable-${i}`}>{reason}</span>
+          {LIST.format(pages.filter((p) => p.reason === reason).map((p) => p.name))}: <span id={`unavailable-${i}`}>{reason}</span>
         </p>
       ))}
       {error && <p class="error" role="alert">{error}</p>}
@@ -189,8 +192,16 @@ function remotePages(endpoint: Endpoint) {
     [PrivateDesktopState.AGENT_TOO_OLD]: "Update the Agent to use Private Desktop",
     [PrivateDesktopState.OS_UNSUPPORTED]: "Needs Windows Server 2022 or 2025",
   }[endpoint.privateDesktop];
+  const takeover = {
+    [ConsoleTakeoverState.AVAILABLE]: "",
+    [ConsoleTakeoverState.UNSPECIFIED]: "Offline",
+    [ConsoleTakeoverState.OFFLINE]: "Offline",
+    [ConsoleTakeoverState.AGENT_TOO_OLD]: "Update the Agent to use Console Takeover",
+    [ConsoleTakeoverState.OS_UNSUPPORTED]: "Windows only",
+  }[endpoint.consoleTakeover];
   return [
     { name: "Remote shell", page: "remote-shell.html", reason: shell },
+    { name: "Take over screen", page: "console-takeover.html", reason: takeover },
     { name: "Private desktop", page: "private-desktop.html", reason: desktop },
   ];
 }
@@ -225,7 +236,10 @@ function RemoteControl({ endpoint, isAdmin, saved, failed }: { endpoint: Endpoin
         {!isAdmin && "Only an Admin can turn this off. "}
         {endpoint.remoteShellPrompts
           ? `A Remote Shell starts only if someone signed in agrees${endpoint.alwaysPrompt ? "" : ": the Environment asks for it"}, or nobody is signed in.`
-          : "A Remote Shell starts without asking. Anyone signed in is told."}
+          : "A Remote Shell starts without asking. Anyone signed in is told."}{" "}
+        {endpoint.consoleTakeoverPrompts
+          ? `A Console Takeover asks the person at the screen first${endpoint.alwaysPrompt ? "" : ": the Environment asks for it"}.`
+          : "A Console Takeover does not ask: the person at the screen is only told."}
       </p>
     </section>
   );

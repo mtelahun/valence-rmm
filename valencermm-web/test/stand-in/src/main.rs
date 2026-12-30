@@ -1,8 +1,9 @@
-//! Stands in for the Server, the Agent and Windows in the Private Desktop page's browser test
-//! (`npm run test:browser`), and records all that the browser sends.
+//! Stands in for the Server, the Agent and Windows in the browser tests (`npm run test:browser`),
+//! and records all that the browser sends.
 //!
 //! `private-desktop-stand-in <account> <password>` prints its address and runs until it is killed.
-//! `GET /received` gives what it has received so far.
+//! `GET /received` gives what it has received so far. `POST /scenario` sets what the calls answer,
+//! and `POST /say` sends to the open takeover's page (see `takeover.rs`).
 
 use std::sync::{Arc, Mutex};
 
@@ -26,6 +27,8 @@ use tower::ServiceExt;
 use valencermm_proto::operator::v1 as proto;
 use valencermm_server::web_ui;
 
+mod takeover;
+
 #[derive(Default)]
 struct Received {
     rpc: Vec<u8>,
@@ -34,6 +37,10 @@ struct Received {
     /// Windows' side of the connection was set up to the end.
     connected: bool,
     picture_closed: bool,
+    calls: Vec<String>,
+    /// What each SetEnvironmentPrompts carried.
+    prompts: Vec<serde_json::Value>,
+    takeover: takeover::Received,
 }
 
 struct StandIn {
@@ -42,6 +49,8 @@ struct StandIn {
     public_key: Vec<u8>,
     received: Mutex<Received>,
     picture_closed: Notify,
+    scenario: Mutex<serde_json::Value>,
+    say: takeover::Say,
 }
 
 type Shared = Arc<StandIn>;
@@ -64,6 +73,8 @@ async fn main() -> anyhow::Result<()> {
         public_key: key.public_key_raw().to_vec(),
         received: Default::default(),
         picture_closed: Notify::new(),
+        scenario: Default::default(),
+        say: Default::default(),
     });
     let app = axum::Router::new()
         .route(
@@ -72,6 +83,9 @@ async fn main() -> anyhow::Result<()> {
         )
         .route("/remote-desktop/ws/control", any(control))
         .route("/remote-desktop/rdp/picture", any(picture))
+        .route("/remote-desktop/ws/takeover", any(takeover::socket))
+        .route("/scenario", post(scenario))
+        .route("/say", post(takeover::say))
         .route("/received", get(received))
         .fallback(web_ui::serve)
         .with_state(stand_in);
@@ -110,35 +124,98 @@ async fn received(State(stand_in): State<Shared>) -> String {
         "picture": hex::encode(&r.picture),
         "connected": r.connected,
         "pictureClosed": r.picture_closed,
+        "calls": r.calls,
+        "prompts": r.prompts,
+        "takeover": r.takeover.json(),
     })
     .to_string()
 }
 
-/// The three calls the page makes, as grpc-web.
+async fn scenario(State(stand_in): State<Shared>, body: String) {
+    *stand_in.scenario.lock().unwrap() = serde_json::from_str(&body).expect("a scenario");
+}
+
+/// The calls the pages make, as grpc-web. Any other gets an empty answer.
 async fn rpc(
     State(stand_in): State<Shared>,
     Path(method): Path<String>,
     body: Bytes,
 ) -> impl IntoResponse {
-    stand_in.received.lock().unwrap().rpc.extend(&body);
+    {
+        let mut r = stand_in.received.lock().unwrap();
+        r.rpc.extend(&body);
+        r.calls.push(method.clone());
+    }
+    let scenario = stand_in.scenario.lock().unwrap().clone();
+    let number = |key: &str, or: i32| scenario[key].as_i64().map_or(or, |n| n as i32);
+    let flag = |key: &str, or: bool| scenario[key].as_bool().unwrap_or(or);
+    let mut status = "grpc-status:0\r\n".to_owned();
     let answer = match method.as_str() {
         "GetEndpoint" => proto::Endpoint {
             id: "endpoint".into(),
+            environment_id: "environment".into(),
             hostname: "WS-01".into(),
-            private_desktop: proto::PrivateDesktopState::Available.into(),
+            private_desktop: number(
+                "privateDesktop",
+                proto::PrivateDesktopState::Available.into(),
+            ),
             private_desktop_prompts: true,
+            console_takeover: number(
+                "consoleTakeover",
+                proto::ConsoleTakeoverState::Available.into(),
+            ),
+            console_takeover_prompts: flag("takeoverPrompts", true),
+            always_prompt: flag("alwaysPrompt", false),
             ..Default::default()
         }
         .encode_to_vec(),
+        "ListEnvironments" => proto::ListEnvironmentsResponse {
+            environments: vec![proto::Environment {
+                id: "environment".into(),
+                name: "Head office".into(),
+                prompt_console_takeover: flag("environmentPrompt", true),
+                prompt_remote_shell: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+        .encode_to_vec(),
+        "WhoAmI" => proto::WhoAmIResponse {
+            username: "operator".into(),
+            is_admin: flag("admin", true),
+            ..Default::default()
+        }
+        .encode_to_vec(),
+        "SetEnvironmentPrompts" => {
+            // After the five bytes of the grpc-web frame.
+            let sent = proto::SetEnvironmentPromptsRequest::decode(&body[5..]).expect("a request");
+            stand_in.received.lock().unwrap().prompts.push(json!({
+                "remoteShell": sent.remote_shell,
+                "consoleTakeover": sent.console_takeover,
+                "privateDesktop": sent.private_desktop,
+            }));
+            Vec::new()
+        }
         "StartPrivateDesktop" => proto::StartPrivateDesktopResponse {
             ticket: "control".into(),
             ..Default::default()
         }
         .encode_to_vec(),
+        "StartConsoleTakeover" => match scenario["startError"].as_str() {
+            Some(why) => {
+                status = format!("grpc-status:9\r\ngrpc-message:{why}\r\n");
+                Vec::new()
+            }
+            None => proto::StartConsoleTakeoverResponse {
+                ticket: "takeover".into(),
+                ..Default::default()
+            }
+            .encode_to_vec(),
+        },
         _ => Vec::new(),
     };
     let mut frames = Vec::new();
-    for (flags, frame) in [(0, answer), (0x80, b"grpc-status:0\r\n".to_vec())] {
+    for (flags, frame) in [(0, answer), (0x80, status.into_bytes())] {
         frames.push(flags);
         frames.extend((frame.len() as u32).to_be_bytes());
         frames.extend(frame);

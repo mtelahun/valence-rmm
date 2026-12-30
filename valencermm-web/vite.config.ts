@@ -7,6 +7,6 @@ export default defineConfig({
     outDir: "dist",
     emptyOutDir: true,
     // These are pages of their own because each needs a looser content security policy.
-    rolldownOptions: { input: ["index.html", "remote-shell.html", "private-desktop.html"] },
+    rolldownOptions: { input: ["index.html", "remote-shell.html", "private-desktop.html", "console-takeover.html"] },
   },
 });

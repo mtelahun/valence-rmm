@@ -499,3 +499,99 @@ header button {
   flex-direction: column;
   height: 100%;
 }
+
+.console-takeover .area {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  background: var(--bg);
+}
+
+/* Leaves the rest of the page below the fold while a takeover has the window. */
+.console-takeover .area.running {
+  height: calc(100vh - 2rem);
+  min-height: 24rem;
+}
+
+.console-takeover .area:fullscreen {
+  box-sizing: border-box;
+  height: 100%;
+  padding: 0.5rem;
+}
+
+.console-takeover h1 {
+  font-size: 1.2rem;
+}
+
+.console-takeover h2 {
+  font-size: 1rem;
+}
+
+.console-takeover h1,
+.console-takeover .area p {
+  margin: 0;
+}
+
+.console-takeover .stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  background: #000;
+  border: 2px solid var(--line);
+}
+
+.console-takeover .stage[hidden] {
+  display: none;
+}
+
+.console-takeover .stage:focus-within {
+  border-color: var(--accent);
+}
+
+/* noVNC fills it, and scrolls inside it at actual size. */
+.console-takeover .screen {
+  position: absolute;
+  inset: 0;
+}
+
+.console-takeover .cover {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1rem;
+  text-align: center;
+  background: rgb(0 0 0 / 0.8);
+  color: #fff;
+  font-size: 1.2rem;
+}
+
+.console-takeover .send-keys {
+  position: relative;
+}
+
+.console-takeover .send-keys div {
+  position: absolute;
+  right: 0;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  padding: 0.5rem;
+  white-space: nowrap;
+  background: var(--bg);
+  border: 1px solid var(--line);
+}
+
+/* On a phone Send keys can wrap to the start of a row, where a menu hanging left is cut off. */
+@media (max-width: 30rem) {
+  .console-takeover .send-keys {
+    flex-basis: 100%;
+  }
+
+  .console-takeover .send-keys div {
+    position: static;
+    width: max-content;
+  }
+}

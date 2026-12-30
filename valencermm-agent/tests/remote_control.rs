@@ -36,12 +36,13 @@ use valencermm_proto::agent::v1::{
     RemoteDesktopRequest, RemoteDesktopToAgent, RemoteShellFromAgent, RemoteShellRequest,
 };
 use valencermm_proto::operator::v1::{
-    operator_service_client::OperatorServiceClient, CancelPrivateDesktopRequest,
-    CancelPrivateDesktopResponse, ConsoleTakeoverState, Endpoint, Environment, GetEndpointRequest,
-    LoginRequest, LoginResponse, LogoutRequest, PrivateDesktopState, RemoteShellState,
-    RevokeEndpointRequest, SetEndpointAlwaysPromptRequest, SetEnvironmentPromptsRequest,
-    StartConsoleTakeoverRequest, StartConsoleTakeoverResponse, StartPrivateDesktopRequest,
-    StartPrivateDesktopResponse, StartRemoteShellRequest, StartRemoteShellResponse,
+    operator_service_client::OperatorServiceClient, CancelConsoleTakeoverRequest,
+    CancelConsoleTakeoverResponse, CancelPrivateDesktopRequest, CancelPrivateDesktopResponse,
+    ConsoleTakeoverState, Endpoint, Environment, GetEndpointRequest, LoginRequest, LoginResponse,
+    LogoutRequest, PrivateDesktopState, RemoteShellState, RevokeEndpointRequest,
+    SetEndpointAlwaysPromptRequest, SetEnvironmentPromptsRequest, StartConsoleTakeoverRequest,
+    StartConsoleTakeoverResponse, StartPrivateDesktopRequest, StartPrivateDesktopResponse,
+    StartRemoteShellRequest, StartRemoteShellResponse,
 };
 use valencermm_server::agent_updates::Releases;
 use valencermm_server::ca::Ca;
@@ -1707,6 +1708,66 @@ async fn a_cancelled_private_desktop_start_frees_its_place(pool: PgPool) {
     let ended = rig.audit_of("end_private_desktop", 1).await;
     assert_eq!(ended[0].1["private_desktop_id"], json!(cancelled.id));
     assert_eq!(ended[0].1["reason"], json!("not_opened"));
+}
+
+#[sqlx::test(migrations = "../valencermm-server/migrations")]
+async fn a_cancelled_takeover_start_frees_its_place_for_its_own_login(pool: PgPool) {
+    const UNAUTHENTICATED: i32 = 16;
+    const RESOURCE_EXHAUSTED: i32 = 8;
+    let rig = start(pool).await;
+    let admin = rig.login("admin").await;
+    let mut agent = rig.agent_that(12, true, false).await;
+    let endpoint_id = agent.id;
+    let other = rig.login("admin").await;
+    let (_, member) = rig.member("ann").await;
+    let ask = || async {
+        let msg = StartConsoleTakeoverRequest {
+            endpoint_id: endpoint_id.to_string(),
+        };
+        rig.call::<StartConsoleTakeoverResponse>("StartConsoleTakeover", &admin, msg)
+            .await
+            .map(|r| r.1)
+    };
+    let cancel = |cookie: String, ticket: String| {
+        let rig = &rig;
+        async move {
+            let msg = CancelConsoleTakeoverRequest { ticket };
+            rig.call::<CancelConsoleTakeoverResponse>("CancelConsoleTakeover", &cookie, msg)
+                .await
+                .map(|_| ())
+        }
+    };
+
+    let first = ask().await.unwrap();
+    let refused = cancel(String::new(), first.ticket.clone()).await;
+    assert_eq!(refused.err(), Some(UNAUTHENTICATED));
+    cancel(other, first.ticket.clone()).await.unwrap();
+    cancel(member, first.ticket.clone()).await.unwrap();
+    assert_eq!(ask().await.err(), Some(RESOURCE_EXHAUSTED));
+
+    cancel(admin.clone(), first.ticket.clone()).await.unwrap();
+    let second = ask().await.unwrap();
+    let gone = rig
+        .open_at("remote-desktop", &first.ticket, &admin, ORIGIN)
+        .await;
+    assert_eq!(gone.err(), Some(404));
+    let _socket = rig
+        .open_at("remote-desktop", &second.ticket, &admin, ORIGIN)
+        .await
+        .unwrap();
+    // The first that the Agent hears of.
+    assert_eq!(agent.takeovers.recv().await.unwrap().id, second.id);
+    let ended = rig.audit_of("end_console_takeover", 1).await;
+    assert_eq!(ended[0].1["takeover_id"], json!(first.id));
+    assert_eq!(ended[0].1["reason"], json!("not_opened"));
+
+    // Another kind's ticket stays.
+    let desktop = rig.private_ticket(&admin, endpoint_id, "carol").await;
+    let desktop = desktop.unwrap();
+    cancel(admin.clone(), desktop.clone()).await.unwrap();
+    rig.open_at("remote-desktop", &desktop, &admin, ORIGIN)
+        .await
+        .unwrap();
 }
 
 #[sqlx::test(migrations = "../valencermm-server/migrations")]

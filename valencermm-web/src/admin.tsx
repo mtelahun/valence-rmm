@@ -267,10 +267,22 @@ function OwnerForm({ environment, saved, failed }: { environment: Environment; s
 }
 
 function RemoteControl({ environment, isAdmin, saved, failed }: { environment: Environment; isAdmin: boolean; saved: () => void; failed: (e: unknown) => void }) {
-  const [remoteShell, setRemoteShell] = useState(environment.promptRemoteShell);
+  // What the Admin changed, and nothing else, is sent: this page may be out of date, and the Server
+  // keeps a setting that is left out.
+  const [remoteShell, setRemoteShell] = useState<boolean>();
+  const [consoleTakeover, setConsoleTakeover] = useState<boolean>();
+  useEffect(() => setRemoteShell(undefined), [environment.promptRemoteShell]);
+  useEffect(() => setConsoleTakeover(undefined), [environment.promptConsoleTakeover]);
   const save = (e: Event) => {
     e.preventDefault();
-    api.setEnvironmentPrompts({ environmentId: environment.id, remoteShell }).then(saved).catch(failed);
+    if (
+      consoleTakeover === false &&
+      !confirm(
+        "Turn off asking before a Console Takeover? People will no longer be asked, only told. The law or an agreement with staff may require asking them.",
+      )
+    )
+      return;
+    api.setEnvironmentPrompts({ environmentId: environment.id, remoteShell, consoleTakeover }).then(saved).catch(failed);
   };
   return (
     <section>
@@ -279,20 +291,37 @@ function RemoteControl({ environment, isAdmin, saved, failed }: { environment: E
         <label>
           <input
             type="checkbox"
-            checked={remoteShell}
+            checked={remoteShell ?? environment.promptRemoteShell}
             disabled={!isAdmin}
             aria-describedby="prompt-remote-shell"
             onInput={(e) => {
-              setRemoteShell(e.currentTarget.checked);
+              const on = e.currentTarget.checked;
+              setRemoteShell(on === environment.promptRemoteShell ? undefined : on);
             }}
           />{" "}
           Ask the person before a Remote Shell starts
         </label>
+        <label>
+          <input
+            type="checkbox"
+            checked={consoleTakeover ?? environment.promptConsoleTakeover}
+            disabled={!isAdmin}
+            aria-describedby="prompt-console-takeover"
+            onInput={(e) => {
+              const on = e.currentTarget.checked;
+              setConsoleTakeover(on === environment.promptConsoleTakeover ? undefined : on);
+            }}
+          />{" "}
+          Ask the person before a Console Takeover
+        </label>
         {isAdmin && <button type="submit">Save</button>}
       </form>
       <p id="prompt-remote-shell" class="muted">
-        {!isAdmin && "Only an Admin can change this. "}
-        Anyone signed in is told either way. Linux Endpoints cannot ask yet: with this on, a Remote Shell starts on them only while nobody is signed in.
+        {!isAdmin && "Only an Admin can change these. "}
+        For a Remote Shell, anyone signed in is told either way. Linux Endpoints cannot ask yet: with this on, a Remote Shell starts on them only while nobody is signed in.
+      </p>
+      <p id="prompt-console-takeover" class="muted">
+        For a Console Takeover, the person at the screen sees a banner either way.
       </p>
     </section>
   );
