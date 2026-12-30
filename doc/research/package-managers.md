@@ -19,7 +19,7 @@ Everything else worked as decided.
 
 | | Windows 11 arm64 | Server 2022 | Server 2025 |
 |---|---|---|---|
-| winget | 1.30.319, 1.30.320 | 1.30.320 | 1.11.510, 1.30.320 |
+| winget | 1.30.320 | 1.30.320 | 1.11.510, 1.30.320 |
 | Result | works | works | works |
 
 - About a second, exit code 0, nothing on stderr.
@@ -38,7 +38,7 @@ The failures in winget-cli#4422 and #2748 did not appear with the absolute path.
 |---|---|---|
 | Server 2022 | no App Installer | 14 s, no restart; winget worked for SYSTEM at once |
 | Server 2025 | 1.11.510 | 8 s, no restart; upgraded, both folders stay in `WindowsApps` |
-| Windows 11 arm64 | 1.30.319 | 2 s, no restart; the new package was not listed afterwards |
+| Windows 11 arm64 | 1.30.320 (its folder says 1.30.319.0) | 2 s, no restart; nothing changed, as it had this version |
 
 - A second run succeeds, in 2 to 4 seconds.
 - The `.msixbundle` and each dependency have a valid Microsoft signature. The published SHA-256s matched.
