@@ -281,6 +281,30 @@ test("a start that fails says why", async (t) => {
   assert.equal(await page.evaluate(() => window.sockets), 0);
 });
 
+test("the second click of a double click does nothing to the button it lands on", async (t) => {
+  for (const [across, next] of [[0.2, "Full screen"], [0.8, "Cancel"]]) {
+    const { page, say, received } = await open(t, "console-takeover.html#endpoint");
+    // By place, as a hand does it: the second click is on whatever is there by then.
+    const doubleClick = async (name, next) => {
+      const { x, y, width, height } = await button(page, name).boundingBox();
+      const at = [x + width * across, y + height / 2];
+      await page.mouse.click(...at);
+      await button(page, next).waitFor();
+      assert.equal(await page.evaluate(([x, y]) => document.elementFromPoint(x, y).textContent, at), next);
+      await page.mouse.down({ clickCount: 2 });
+      await page.mouse.up({ clickCount: 2 });
+    };
+    await doubleClick("Ask and start", next);
+    await until(async () => (await received()).takeover.sockets === 1, "the socket");
+    await say({ type: "started" });
+    await button(page, "End").waitFor();
+    assert.equal(await page.evaluate(() => document.fullscreenElement), null);
+    await doubleClick("End", "Ask and start");
+    await shows(page, "You ended the takeover.");
+    assert.equal((await received()).calls.filter((c) => c === "StartConsoleTakeover").length, 1);
+  }
+});
+
 test("Cancel before the Server has answered gives the ticket up and opens nothing", async (t) => {
   const { page, received } = await open(t, "console-takeover.html#endpoint");
   let release;

@@ -61,6 +61,11 @@ function channel(ws: WebSocket) {
   };
 }
 
+// These buttons take each other's place, so a double click's second click would land on another one.
+const firstClick = (act: () => void) => (e: MouseEvent) => {
+  if (e.detail <= 1) act();
+};
+
 function ConsoleTakeover({ endpointId }: { endpointId: string }) {
   const [endpoint, setEndpoint] = useState<{ hostname: string; environment: string; prompts: boolean; privateDesktop: boolean }>();
   const [signedOut, setSignedOut] = useState(false);
@@ -328,17 +333,17 @@ function ConsoleTakeover({ endpointId }: { endpointId: string }) {
               </>
             )}
             {(running || full) && (
-              <button onClick={() => void (full ? document.exitFullscreen() : area.current!.requestFullscreen())}>
+              <button onClick={firstClick(() => void (full ? document.exitFullscreen() : area.current!.requestFullscreen()))}>
                 {full ? "Leave full screen" : "Full screen"}
               </button>
             )}
             {running ? (
               // A held Enter that brought the focus here must not end it.
-              <button key="end" ref={endButton} class="danger" disabled={state === "cancelling"} onClick={end} onKeyDown={(e) => e.repeat && e.preventDefault()}>
+              <button key="end" ref={endButton} class="danger" disabled={state === "cancelling"} onClick={firstClick(end)} onKeyDown={(e) => e.repeat && e.preventDefault()}>
                 {state === "open" ? "End" : "Cancel"}
               </button>
             ) : (
-              <button key="start" disabled={!endpoint && !error && !signedOut} onClick={() => void start()}>
+              <button key="start" disabled={!endpoint && !error && !signedOut} onClick={firstClick(() => void start())}>
                 {endpoint?.prompts ? "Ask and start" : "Start"}
               </button>
             )}
