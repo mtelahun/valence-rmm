@@ -274,15 +274,16 @@ async fn restart() -> anyhow::Result<()> {
     anyhow::bail!("restarting the service is not supported here")
 }
 
-/// Runs the restart `command`, reporting a failure in its first seconds. One that works stops
-/// this process, so a command still running after that counts as a success.
+/// Runs the restart `command`, waiting up to 5 minutes to report a failure: PowerShell can take
+/// over 5 seconds just to start on a slow computer. A restart that works stops this process, so a
+/// command still running after 5 minutes counts as a success.
 #[cfg(windows)]
 async fn windows_restart(command: &str) -> anyhow::Result<()> {
     use std::io::Read;
 
     let mut child = windows_restart_command(command)
         .map_err(|e| anyhow::anyhow!("cannot start PowerShell to restart the service: {e}"))?;
-    for _ in 0..50 {
+    for _ in 0..3000 {
         if let Some(status) = child.try_wait()? {
             // Read only now: a pending read would keep the runtime, and so the service, from
             // stopping.
@@ -462,6 +463,19 @@ mod tests {
             .await
             .unwrap_err()
             .to_string();
+        assert!(e.contains("exit code: 1"), "{e}");
+        assert!(e.contains("valencermm-no-such-service"), "{e}");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_restart_command_that_fails_slowly_is_an_error() {
+        let e = windows_restart(
+            "Start-Sleep -Seconds 6; Restart-Service -Name valencermm-no-such-service -Force",
+        )
+        .await
+        .unwrap_err()
+        .to_string();
         assert!(e.contains("exit code: 1"), "{e}");
         assert!(e.contains("valencermm-no-such-service"), "{e}");
     }
