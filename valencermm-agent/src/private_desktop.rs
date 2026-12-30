@@ -1286,3 +1286,7 @@ impl<W: Windows> Desktops<W> {
 #[cfg(test)]
 #[path = "private_desktop_tests.rs"]
 mod tests;
+
+#[cfg(all(test, windows))]
+#[path = "private_desktop_real_windows.rs"]
+mod real_windows;
