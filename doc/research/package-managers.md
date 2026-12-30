@@ -8,8 +8,9 @@ Results for issue #380 (map #293). The design decisions in #322, #323, #324 and 
 
 1. **Homebrew on Intel Macs (#322):** `brew as-brew-user` refuses to run, because `/usr/local` belonged to root. The decision treats a root-owned prefix as "not available", which would rule out this Intel Mac. `sudo -H -u <owner of /usr/local/Homebrew> /usr/local/bin/brew …` worked there.
 2. **Homebrew needs `HOME` (#322):** a LaunchDaemon has none, and brew then stops with "$HOME must be set to run brew."
-3. **dnf 5 (#323):** `--qf` needs a `\n` at the end, or all rows come out as one line. dnf 4 adds a line break itself, so there the same format gives an empty line after each row.
-4. **dnf 5, two at once (#323):** an install that finishes while another is still downloading makes the first one fail.
+3. **`brew outdated` lists casks that update themselves (#322):** 3 of the 4 it listed (Firefox, Chrome, Edge) are marked `auto_updates` in Homebrew's catalog. The decision relies on it skipping them. `brew info --json=v2` has the mark.
+4. **dnf 5 (#323):** `--qf` needs a `\n` at the end, or all rows come out as one line. dnf 4 adds a line break itself, so there the same format gives an empty line after each row.
+5. **dnf 5, two at once (#323):** an install that finishes while another is still downloading makes the first one fail.
 
 Everything else worked as decided.
 
