@@ -1,8 +1,9 @@
 exec > /var/root/try/out.txt 2>&1
 trap 'touch /var/root/try/done' EXIT
 B=/opt/homebrew/bin/brew; [ -x $B ] || B=/usr/local/bin/brew
+$B --prefix; echo "without HOME: exit $?"; export HOME=/var/root
 P=$($B --prefix); O=$(stat -f %Su $P)
-r(){ echo "\$ $*"; s=$SECONDS; "$@" >/tmp/o 2>/tmp/e </dev/null & p=$!; (sleep ${T:-600}; kill $p) 2>/dev/null & k=$!; wait $p; c=$?; kill $k 2>/dev/null; echo "[exit $c, $((SECONDS-s)) s, stdout $(wc -l </tmp/o) lines, stderr $(wc -l </tmp/e) lines]"; echo "-- stdout"; head -${N:-12} /tmp/o | cut -c1-300; echo "-- stderr"; tail -${N:-12} /tmp/e | cut -c1-300; echo; }
+r(){ echo "\$ $*"; s=$SECONDS; "$@" >/tmp/o 2>/tmp/e </dev/null & p=$!; (sleep ${T:-600}; kill $p) 2>/dev/null & k=$!; disown $k; wait $p; c=$?; kill $k 2>/dev/null; echo "[exit $c, $((SECONDS-s)) s, stdout $(wc -l </tmp/o) lines, stderr $(wc -l </tmp/e) lines]"; echo "-- stdout"; head -${N:-12} /tmp/o | cut -c1-300; echo "-- stderr"; tail -${N:-12} /tmp/e | cut -c1-300; echo; }
 id; sw_vers; uname -m; env | sort; echo "prefix $P owner $O"; ls -ld $P $B
 r $B --version
 r $B list
