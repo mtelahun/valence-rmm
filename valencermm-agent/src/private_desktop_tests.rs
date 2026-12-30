@@ -1367,3 +1367,319 @@ async fn a_call_over_while_the_people_are_told_says_nothing_was_opened() {
     assert_eq!(shown[1], (vec!["3".to_string()], not_opened.to_string()));
     assert_eq!(rig.connections.load(Ordering::SeqCst), 0);
 }
+
+/// `windows_session` as Windows can first list a new one: its sign-in time not set yet.
+fn untimed(id: u32, sid: &str) -> Session {
+    Session {
+        signed_in: 0,
+        ..windows_session(id, sid)
+    }
+}
+
+/// `remembered`, as noted while its sign-in time was 0.
+fn remembered_untimed() -> Entry {
+    Entry {
+        signed_in: 0,
+        ..remembered()
+    }
+}
+
+/// `Rig::relaying`, for a session listed with sign-in time 0.
+async fn relaying_untimed(rig: &Rig) -> Call {
+    let mut call = rig.open(request_for("carol"));
+    call.answered().await;
+    rig.add(untimed(5, "S-carol"));
+    rig.identified(5).await;
+    assert_eq!(rig.desktops.load(), [remembered_untimed()]);
+    call
+}
+
+/// Longer than two looks, with no end.
+async fn goes_on(call: &mut Call) {
+    sleep(LOOK_EVERY * 3).await;
+    assert!(call.from.try_recv().is_err(), "it goes on");
+}
+
+#[tokio::test]
+async fn a_sign_in_time_set_later_is_followed_and_end_signs_out() {
+    let rig = rig(|_, _| {}).await;
+    let mut call = relaying_untimed(&rig).await;
+    rig.change(5, |s| s.signed_in = 105);
+    goes_on(&mut call).await;
+    assert_eq!(rig.desktops.load(), [remembered()]);
+    call.send(ToAgent::End(true)).await;
+    assert!(call.ends(Reason::Unspecified).await);
+    assert_eq!(*rig.windows.signed_out.lock().unwrap(), [5]);
+}
+
+#[tokio::test]
+async fn end_signs_out_a_session_whose_time_is_set_just_before() {
+    let rig = rig(|_, _| {}).await;
+    rig.add(windows_session(5, "S-carol"));
+    rig.desktops.update(|e| e.push(remembered_untimed()));
+    let entry = remembered_untimed();
+    assert!(rig.desktops.sign_out(&entry, false, None).await);
+    assert_eq!(*rig.windows.signed_out.lock().unwrap(), [5]);
+    assert!(rig.desktops.load().is_empty());
+}
+
+#[tokio::test]
+async fn end_signs_out_a_session_whose_time_stays_unset() {
+    let rig = rig(|_, _| {}).await;
+    let mut call = relaying_untimed(&rig).await;
+    goes_on(&mut call).await;
+    call.send(ToAgent::End(true)).await;
+    assert!(call.ends(Reason::Unspecified).await);
+    assert_eq!(*rig.windows.signed_out.lock().unwrap(), [5]);
+    assert!(rig.desktops.load().is_empty());
+}
+
+#[tokio::test]
+async fn an_untimed_session_is_signed_out_after_an_hour_and_a_restart() {
+    for listed in [windows_session(5, "S-carol"), untimed(5, "S-carol")] {
+        let rig = rig(|_, _| {}).await;
+        let away = |for_: u64| Session {
+            connected: false,
+            disconnected_for: Some(Duration::from_secs(for_)),
+            ..listed.clone()
+        };
+        rig.add(away(60 * 60 - 1));
+        rig.desktops.update(|e| e.push(remembered_untimed()));
+
+        let restarted = Desktops::new(rig.dir.path(), rig.windows.clone());
+        restarted.sweep().await;
+        assert!(rig.windows.signed_out.lock().unwrap().is_empty());
+        let kept = Entry {
+            signed_in: listed.signed_in,
+            ..remembered()
+        };
+        assert_eq!(restarted.load(), [kept]);
+        *rig.windows.sessions.lock().unwrap() = vec![away(60 * 60)];
+        restarted.sweep().await;
+        assert_eq!(*rig.windows.signed_out.lock().unwrap(), [5]);
+        assert!(restarted.load().is_empty());
+    }
+}
+
+/// Sessions that reuse the id of `remembered_untimed`, and are not it.
+fn reusing_the_id() -> Vec<Session> {
+    let mut reused = vec![];
+    for listed in [windows_session(5, "S-carol"), untimed(5, "S-carol")] {
+        reused.push(Session {
+            sid: Some("S-bob".into()),
+            ..listed.clone()
+        });
+        reused.push(Session {
+            connected_at: 2000,
+            ..listed
+        });
+    }
+    reused
+}
+
+#[tokio::test]
+async fn a_reused_id_ends_a_running_desktop_and_is_left_alone() {
+    for reused in reusing_the_id() {
+        let rig = rig(|_, _| {}).await;
+        let mut call = relaying_untimed(&rig).await;
+        rig.change(5, |s| *s = reused);
+        assert!(!call.ends(Reason::PersonLeft).await);
+        assert!(rig.windows.signed_out.lock().unwrap().is_empty());
+        assert_eq!(rig.desktops.load(), [remembered_untimed()]);
+    }
+}
+
+#[tokio::test]
+async fn a_reused_id_is_neither_signed_out_nor_remembered() {
+    for reused in reusing_the_id() {
+        let rig = rig(|_, _| {}).await;
+        rig.add(Session {
+            connected: false,
+            disconnected_for: Some(DISCONNECTED * 2),
+            ..reused
+        });
+        rig.desktops.update(|e| e.push(remembered_untimed()));
+        let entry = remembered_untimed();
+        assert!(!rig.desktops.sign_out(&entry, false, None).await);
+        assert!(rig.desktops.load().is_empty());
+        rig.desktops.update(|e| e.push(entry));
+        rig.desktops.sweep().await;
+        assert!(rig.desktops.load().is_empty());
+        assert!(rig.windows.signed_out.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_time_of_0_listed_for_a_recorded_time_is_another_session() {
+    let rig = rig(|_, _| {}).await;
+    rig.add(Session {
+        connected: false,
+        disconnected_for: Some(DISCONNECTED),
+        ..untimed(5, "S-carol")
+    });
+    rig.desktops.update(|e| e.push(remembered()));
+    assert!(!rig.desktops.sign_out(&remembered(), false, None).await);
+    rig.desktops.update(|e| e.push(remembered()));
+    rig.desktops.sweep().await;
+    assert!(rig.desktops.load().is_empty());
+    assert!(rig.windows.signed_out.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn coming_back_to_an_untimed_session_tells_nobody() {
+    // Windows sets the time before the start checks, or between their list and the one that says
+    // whom to ask.
+    for between in [false, true] {
+        let rig = rig(|_, p| {
+            p.signed_in = Mutex::new(vec![person(5)]);
+            p.answer = Some(Answer::No);
+        })
+        .await;
+        rig.add(if between {
+            untimed(5, "S-carol")
+        } else {
+            windows_session(5, "S-carol")
+        });
+        rig.desktops.update(|e| e.push(remembered_untimed()));
+        rig.people.hold_list.store(between, Ordering::SeqCst);
+        let mut call = rig.open(RemoteDesktopRequest {
+            prompt: true,
+            ..request_for("carol")
+        });
+        if between {
+            rig.people.waits().await;
+            rig.change(5, |s| s.signed_in = 105);
+            rig.people.hold_list.store(false, Ordering::SeqCst);
+        }
+        call.answered().await;
+        rig.change(5, |s| s.connected_at = 2000);
+        for _ in 0..100 {
+            if rig.desktops.load()[0].connected_at == 2000 {
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(rig.desktops.load()[0].connected_at, 2000);
+        goes_on(&mut call).await;
+        call.send(ToAgent::End(true)).await;
+        assert!(call.ends(Reason::Unspecified).await);
+        assert!(rig.people.asked.lock().unwrap().is_empty());
+        assert!(rig.people.shown.lock().unwrap().is_empty());
+        assert!(rig.windows.disconnected.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn another_operators_untimed_session_is_in_use() {
+    let rig = rig(|_, _| {}).await;
+    rig.add(windows_session(5, "S-carol"));
+    let others = Entry {
+        operator: "ben-id".into(),
+        ..remembered_untimed()
+    };
+    rig.desktops.update(|e| e.push(others));
+    let mut call = rig.open(request_for("carol"));
+    call.ends(Reason::AccountInUse).await;
+}
+
+#[tokio::test]
+async fn another_persons_session_whose_time_is_set_is_not_disconnected() {
+    for reconnected in [false, true] {
+        let rig = rig(|w, _| {
+            w.host = true;
+            w.sessions = Mutex::new(vec![untimed(3, "S-bob")]);
+        })
+        .await;
+        let mut call = rig.open(request_for("carol"));
+        call.answered().await;
+        rig.change(3, |s| {
+            s.signed_in = 103;
+            if reconnected {
+                s.connected_at = 2000;
+            }
+        });
+        rig.add(windows_session(5, "S-carol"));
+        if reconnected {
+            call.ends(Reason::AccountInUse).await;
+            assert_eq!(*rig.windows.disconnected.lock().unwrap(), [3]);
+        } else {
+            rig.identified(5).await;
+            goes_on(&mut call).await;
+            assert!(rig.windows.disconnected.lock().unwrap().is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_unknown_account_neither_ends_nor_moves_an_untimed_session() {
+    let rig = rig(|_, _| {}).await;
+    let mut call = relaying_untimed(&rig).await;
+    rig.change(5, |s| (s.signed_in, s.sid) = (105, None));
+    goes_on(&mut call).await;
+    assert_eq!(rig.desktops.load(), [remembered_untimed()]);
+    call.to = None;
+    call.serving.await.unwrap();
+
+    rig.change(5, |s| {
+        (s.connected, s.disconnected_for) = (false, Some(DISCONNECTED));
+    });
+    rig.desktops.sweep().await;
+    assert_eq!(rig.desktops.load(), [remembered_untimed()]);
+    assert!(rig.windows.signed_out.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn end_leaves_another_operators_session_that_reused_the_id() {
+    for signed_in in [105, 0] {
+        let rig = rig(|_, _| {}).await;
+        let mut call = relaying_untimed(&rig).await;
+        // Held, so that **End** arrives before the desktop's next look.
+        rig.windows.held.store(true, Ordering::SeqCst);
+        rig.change(5, |s| {
+            (s.signed_in, s.connected_at, s.sid) = (signed_in, 2000, Some("S-bob".into()));
+        });
+        let bens = Entry {
+            connected_at: 2000,
+            sid: "S-bob".into(),
+            operator: "ben-id".into(),
+            ..remembered_untimed()
+        };
+        rig.desktops.update(|e| *e = vec![bens.clone()]);
+        call.send(ToAgent::End(true)).await;
+        sleep(Duration::from_millis(200)).await;
+        rig.windows.release();
+        assert!(!call.ends(Reason::Unspecified).await);
+        assert!(rig.windows.signed_out.lock().unwrap().is_empty());
+        assert_eq!(rig.desktops.load(), [bens]);
+    }
+}
+
+#[tokio::test]
+async fn end_signs_out_when_the_new_time_could_not_be_written() {
+    let rig = rig(|_, _| {}).await;
+    let mut call = relaying_untimed(&rig).await;
+    // Nothing can be written where the new file is put together.
+    std::fs::create_dir(rig.dir.path().join("private-desktops.tmp")).unwrap();
+    rig.change(5, |s| s.signed_in = 105);
+    goes_on(&mut call).await;
+    assert_eq!(rig.desktops.load(), [remembered_untimed()]);
+    call.send(ToAgent::End(true)).await;
+    assert!(call.ends(Reason::Unspecified).await);
+    assert_eq!(*rig.windows.signed_out.lock().unwrap(), [5]);
+}
+
+#[tokio::test]
+async fn an_unknown_account_leaves_the_file_unwritten_until_it_is_known() {
+    let rig = rig(|_, _| {}).await;
+    let mut call = relaying_untimed(&rig).await;
+    // Laid out as the Agent never writes it, so that any write shows.
+    let file = rig.dir.path().join(FILE);
+    let untouched = serde_json::to_vec_pretty(&rig.desktops.load()).unwrap();
+    std::fs::write(&file, &untouched).unwrap();
+    rig.change(5, |s| (s.signed_in, s.sid) = (105, None));
+    goes_on(&mut call).await;
+    assert_eq!(std::fs::read(&file).unwrap(), untouched);
+    rig.change(5, |s| s.sid = Some("S-carol".into()));
+    goes_on(&mut call).await;
+    assert_eq!(rig.desktops.load(), [remembered()]);
+}

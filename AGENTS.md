@@ -56,6 +56,11 @@ cargo test --workspace --locked
 (cd valencermm-web && npm ci && npm run build)
 ```
 
+The test of what Windows does at a Remote Desktop sign-in
+(`valencermm-agent/src/private_desktop_real_windows.rs`) runs only in CI, on
+Windows Server. The client it signs in with, `valencermm-agent/test/rdp-client`,
+is a Cargo workspace of its own, which the commands above do not cover.
+
 The Private Desktop and Console Takeover pages have browser tests, which
 `factory/checks.sh` does not run; CI does. They need Google Chrome installed and build the rest themselves,
 including a stand-in for Windows (`valencermm-web/test/stand-in`, a Cargo

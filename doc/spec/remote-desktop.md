@@ -402,7 +402,7 @@ The Operator signs in to the computer with a Windows account, through Windows' o
 
 Showing the sign-in or lock screen and typing a password there would need a SYSTEM process on it. Since the January 2026 updates, Windows [refuses simulated typing in its authentication dialogs](https://support.microsoft.com/help/5080542). Programs with administrator rights are still let through, but Microsoft calls relying on that temporary and tells vendors to use its supported sign-in interfaces. Whether the sign-in screen itself is covered, Microsoft does not say.
 
-Remote Desktop is such an interface, and has three more advantages: the computer's own screen should stay locked, so a passer-by cannot use the Operator's desktop; UAC prompts work; and the browser proves the password to Windows without sending it, though IronRDP then sends it anyway, see [The password and the Server](#the-password-and-the-server). The prototype confirmed the second and third; the first still needs a locked screen, see [Results](#part-b-results-so-far).
+Remote Desktop is such an interface, and has three more advantages: the computer's own screen should stay locked, so a passer-by cannot use the Operator's desktop; UAC prompts work; and the browser proves the password to Windows without sending it, though IronRDP then sends it anyway, see [The password and the Server](#the-password-and-the-server). The prototype confirmed all three on Windows Server 2022 and 2025, see [Results](#part-b-results-so-far).
 
 ## Licences
 
@@ -448,15 +448,74 @@ Run in December 2026 on GitHub's Windows Server 2022 and 2025 runners, with a te
 | 1 | **Passes** | Sign-in over loopback worked with Remote Desktop's firewall rules off. A wrong password was refused with a clear error |
 | 2 | **Works, but the password was readable** | Network Level Authentication worked. IronRDP then sent the password again, readable to the Server. Decided: [the page blanks it](#the-password-and-the-server) |
 | 3 | Not tested | Needs Windows 10 or 11 |
-| 4 | **Partly** | The computer's own screen kept showing its own user's desktop, never the Operator's. That user was signed in and unlocked; a locked or signed-out screen was not tried |
+| 4 | **Passes** | The computer's own screen never showed the Operator's desktop: not while its own user's desktop was up, unlocked; not while locked; and not at sign-in (its user disconnected but still signed in). Locked and at sign-in it stayed so, see [The computer's own screen](#the-computers-own-screen) |
 | 5 | Not tested | Needs Windows 10 or 11 |
 | 6 | **Passes** | The UAC prompt was visible on the secure desktop, and accepting it by keyboard worked |
 | 7 | **Passes for a slow processor** | With Chrome slowed 20 times for 60 seconds while scrolling, the relay stayed at 6 to 8 MB and Chrome did not grow. A slow network was not tried |
 | 8 | **Partly** | A local account works. Domain, Microsoft and Entra accounts were not tried |
 
-**Not tested yet:** Windows 10 and 11, Server 2016, and passwords with special characters. Questions 1 to 5 need those Windows versions before Private Desktop is built.
+**Not tested yet:** Windows 10 and 11, and Server 2016. Questions 1 to 5 need those Windows versions before Private Desktop is built.
 
-Also learned: closing the connection leaves the Windows session disconnected, not signed out, so the Agent has to sign it out.
+Also learned: closing the connection leaves the Windows session disconnected, not signed out, so the Agent has to sign it out. That holds once Windows has finished signing in: see below for a connection closed earlier.
+
+#### Real sign-ins in CI
+
+The CI job `private-desktop-windows` signs in by Remote Desktop over loopback on Windows Server 2022 and 2025, with a small native IronRDP program (`valencermm-agent/test/rdp-client`), not the browser page, and reads the sessions and the clock with the Agent's own code. So the password results cover Windows sign-in only: not the page, the Server or the blanking. The figures are from [this run](https://github.com/mtelahun/valence-rmm/actions/runs/52581353269).
+
+**Connection time.** 10 rounds on one account, each a new sign-in and a reconnect to the disconnected session: 20 connections per version. Each time Windows' connection time was between the computer's clock before the client started and after Windows listed the session as connected, and dropping the connection did not change it.
+
+| | Server 2022 | Server 2025 |
+|---|---|---|
+| Connection time after the first reading | 264 to 1052 ms | 328 to 1233 ms |
+| Second reading after the connection time | 77 to 14876 ms | 197 to 19093 ms |
+
+The longest second figure is each runner's first sign-in, which took that much longer to complete. The test looks for the session only once the client has signed in, so the figure does not say when Windows first listed it. Each connection was dropped 15 seconds after the second reading.
+
+**Passwords.** Windows set and accepted all of these on both versions, and refused a wrong password:
+
+| Password | Server 2022 and 2025 |
+|---|---|
+| Letters and digits (control) | Signed in |
+| Inner, leading and trailing spaces | Signed in |
+| Double quote, single quote and backtick | Signed in |
+| Backslashes, a doubled and a trailing one among them | Signed in |
+| ``!#$%&()*+,-./:;<=>?@[]^_{\|}~`` | Signed in |
+| `é ü ß £` | Signed in |
+| `€`, Cyrillic, Greek and CJK characters | Signed in |
+| An emoji (outside the Basic Multilingual Plane) | Signed in |
+
+**A new session's sign-in time can be 0.** Windows listed a new session with a sign-in time of 0 and set it later: seen once in the 10 new sessions on Server 2022 in the run above (round 4). The reconnect then counted as another session. [Another run](https://github.com/mtelahun/valence-rmm/actions/runs/52584405159/attempts/3) saw the same once on Server 2025 (round 1). The Agent tells sessions apart partly by their sign-in time, and [now allows for this](#agent): that was tested with a stand-in for Windows, not on a real one. The connection-time test still compares the sign-in times, so a failure of the connection-time test does not block CI, and only shows as a warning on the run; the password test blocks.
+
+**A connection dropped early in a sign-in.** In [this run](https://github.com/mtelahun/valence-rmm/actions/runs/52575388435), on both versions, the account's first sign-in was dropped about 0.1 seconds after Windows logged the logon, and Windows signed the session out instead of leaving it disconnected. The test therefore waits 15 seconds before it drops a connection.
+
+#### Still needs a person
+
+None of these was tested:
+
+- Private Desktop on a computer with nobody signed in at all at its own screen.
+- Private Desktop on Server 2016, and with domain, Microsoft and Entra accounts.
+- Private Desktop on Windows 10 and 11 (questions 3 and 5).
+- Console Takeover on Windows 10, Server 2016, Server 2025 beyond a single picture, a physical PC, more than one monitor, and scaled or rotated screens.
+- The Console Takeover Prompt with a disconnected person.
+- Passwords with special characters typed into the browser page.
+
+#### The computer's own screen
+
+Question 4 was checked again in December 2026, with the screen locked and at sign-in, on GitHub's Windows Server 2022 and 2025 runners ([the run](https://github.com/mtelahun/valence-rmm/actions/runs/52625135079); its pictures are kept for 30 days). As before, a small relay stood in for our Server and Agent, with the real IronRDP page in headless Chrome on the same computer. The test code was on the throwaway branch `prototype/private-desktop-own-screen`, since deleted.
+
+- **Watching:** a LocalSystem service kept a program in the session at the screen. It recorded the session, its user, its lock state and the input desktop each second, and pictured the input desktop about every 2 seconds. It first pictured a marker window on the unlocked screen. The pictures were looked at as reduced contact sheets, and the program counted the pixels of the Operator's marker colour in each: none had as much as 1%.
+- **Locked:** the runner's user locked the screen (`LockWorkStation`) and stayed signed in.
+- **Sign-in:** automatic sign-in was turned off and the runner's user disconnected from the screen (`tsdiscon`). Windows opened a new session there with no user. The runner's user was still signed in, disconnected: a computer with nobody signed in at all was not tried.
+- **In each case:** with another account, the Operator signed in, saw their own marker window in the page and typed a command, which named that account. They then closed the connection, and their session was signed out, as **End** does. The screen was watched for at least 10 seconds after each of those two steps.
+
+| Screen | Windows Server | Result | Seen, from before the start until after the sign-out | Evidence |
+|---|---|---|---|---|
+| Locked | 2022 | **Passes** | The Private Desktop worked. The same session and user, locked, in all 133 records. 67 lock-screen pictures, none with the Operator's desktop | Pictures |
+| Locked | 2025 | **Passes** | The same, in all 100 records and 50 pictures | Pictures |
+| At sign-in, runner's user disconnected but still signed in | 2022 | **Passes** | The Private Desktop worked. The same new session with no user in all 132 records. 66 pictures of the lock-style screen, none with the Operator's desktop | Pictures; "no user" is session state only |
+| At sign-in, runner's user disconnected but still signed in | 2025 | **Passes** | The same, in all 100 records and 50 pictures | Pictures; "no user" is session state only |
+
+On these versions the sign-in pictures look like the lock screen ("Press Ctrl+Alt+Delete to unlock"), and Windows reports that session as locked. That it was at sign-in rests on Windows reporting a session with no user. Nobody pressed Ctrl+Alt+Delete there.
 
 ## The password and the Server
 
@@ -519,7 +578,7 @@ rpc CancelPrivateDesktop(CancelPrivateDesktopRequest) returns (CancelPrivateDesk
 - Refuse a request over 16 KiB, or a second one.
 - The service's certificate is usually self-signed. Accept it on this loopback connection only, and pass it on.
 - Require Network Level Authentication: never enable IronRDP's `enableStandardRdpSecurity` or turn its CredSSP off.
-- Remember the sessions opened this way, by session id, sign-in time, SID and Operator, in a file in the state directory, so that an Agent restart does not turn them into strangers.
+- Remember the sessions opened this way, by session id, sign-in time, SID and Operator, in a file in the state directory, so that an Agent restart does not turn them into strangers. Windows can first give a new session a sign-in time of 0 and set it later: until then the Agent recognises the session by id, account and connection time, and then records the real time. A session where one of these differs is not taken for the Operator's and not signed out. The Agent's handling of this was tested with a stand-in for Windows, not on a real one.
 - Leave the Operator's own session out of the Notices and of "someone is using it".
 - **End** signs the session out with `WTSLogoffSession`. Every other end only disconnects it, which leaves it locked. Sign out a disconnected one after 1 hour, also when the Endpoint is Offline or Revoked. The page and docs say so. A session Windows reports only after **End** was answered is signed out then, and the Audit log still says it was left. One still connected at that point is not: it is left for the 1-hour sign-out. Nor does any **End** sign out a session, connected or not, whose Windows connection time is at or after the moment the Agent closed its own connection (by the computer's clock). That session stays remembered for the 1-hour sign-out only if the Agent had not identified it before that connection; otherwise the Agent forgets it and never signs it out.
 - **Idle:** 30 minutes without input once signed in, from the session's `LastInputTime`.
