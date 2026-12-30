@@ -114,6 +114,12 @@ pub(crate) async fn connect_apart(paired: &Paired) -> anyhow::Result<Channel> {
         .await?)
 }
 
+/// Waits for the Server to end a call. Dropping the call sooner discards what is not sent yet, and
+/// with it the last message.
+pub(crate) async fn until_ended<T>(mut inbound: tonic::Streaming<T>) {
+    while let Ok(Some(_)) = inbound.message().await {}
+}
+
 /// The Server's Agent port, with this Agent's certificate.
 pub(crate) fn endpoint(paired: &Paired) -> anyhow::Result<tonic::transport::Endpoint> {
     let tls = ClientTlsConfig::new()
