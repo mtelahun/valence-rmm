@@ -1,0 +1,47 @@
+# Throwaway: runs the commands of issue 380 on real machines. Removed once the findings are written.
+name: Try package managers
+on:
+  push:
+    branches: [research/package-managers]
+permissions: {}
+jobs:
+  brew:
+    strategy:
+      fail-fast: false
+      matrix: { os: [macos-latest, macos-15-intel] }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - name: Run as a root LaunchDaemon
+        run: |
+          sudo mkdir -p /var/root/try && sudo cp .github/try/brew.sh /var/root/try/
+          sudo tee /Library/LaunchDaemons/try.brew.plist >/dev/null <<'P'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict><key>Label</key><string>try.brew</string>
+          <key>ProgramArguments</key><array><string>/bin/bash</string><string>/var/root/try/brew.sh</string></array>
+          <key>RunAtLoad</key><true/></dict></plist>
+          P
+          sudo launchctl bootstrap system /Library/LaunchDaemons/try.brew.plist
+          for _ in $(seq 200); do sudo test -e /var/root/try/done && break; sleep 10; done
+          sudo cat /var/root/try/out.txt
+  winget:
+    strategy:
+      fail-fast: false
+      matrix: { os: [windows-2025, windows-2022, windows-11-arm] }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - name: Run as SYSTEM
+        shell: powershell
+        run: |
+          mkdir C:\try | Out-Null; copy .github\try\winget.ps1 C:\try\
+          $a = New-ScheduledTaskAction -Execute "$env:windir\System32\WindowsPowerShell\v1.0\powershell.exe" -Argument '-NoProfile -ExecutionPolicy Bypass -File C:\try\winget.ps1'
+          Register-ScheduledTask -TaskName try -Action $a -User SYSTEM -RunLevel Highest | Out-Null
+          Start-ScheduledTask -TaskName try
+          for ($i = 0; $i -lt 230 -and -not (Test-Path C:\try\done); $i++) { Start-Sleep 10 }
+          Get-Content C:\try\out.txt -Encoding UTF8
