@@ -165,9 +165,11 @@ pub async fn fetch(
         check_tag(tag).map_err(anyhow::Error::msg)?;
     }
     std::fs::create_dir_all(state_dir)?;
+    // Windows locks only a file opened for reading or writing, not for appending.
     let lock = std::fs::OpenOptions::new()
         .create(true)
-        .append(true)
+        .write(true)
+        .truncate(false)
         .open(state_dir.join(LOCK))?;
     match lock.try_lock() {
         Ok(()) => {}
@@ -313,7 +315,11 @@ async fn download(
             .download(tag, name, &dest)
             .await
             .with_context(|| format!("downloading {name}"))?;
-        std::fs::File::open(&dest)?.sync_all()?;
+        // Windows flushes only through a handle that may write.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&dest)?
+            .sync_all()?;
         let (size, sha256) = hash(&dest)?;
         files.push(File {
             name: name.into(),
