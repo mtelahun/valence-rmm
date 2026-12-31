@@ -1,5 +1,5 @@
 import { Fragment } from "preact";
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import { timestampDate, timestampFromDate, type Timestamp } from "@bufbuild/protobuf/wkt";
 import { Interpreter, RebootPolicy, RebootRequired, RequiredApplicationState, ServiceStatus, SoftwareInstallAction, SoftwareInstallResultKind, SoftwareUpdatesState, UpdateResultStatus, UpdateSelection, type ProcessInfo, type Sample, type SoftwareInstallResult, type SoftwareItem } from "./gen/valencermm/common/v1/common_pb";
 import { AgentUpdateStatus, BehindReason, CommandStatus, ComplianceState, ConsoleTakeoverState, HoldOs, PrivateDesktopState, RemoteShellState, ScheduledRunState, SoftwareInstallStatus, UpdateInstallRebootState, UpdateInstallStatus, type AgentRelease, type CommandRecord, type Endpoint, type Environment, type Hold, type ScheduledWindow, type ListPendingUpdatesResponse, type ListSoftwareUpdatesResponse, type SearchSoftwareCatalogResponse, type SoftwareInstallRecord, type UpdateInstallRecord } from "./gen/valencermm/operator/v1/operator_pb";
@@ -1121,6 +1121,9 @@ function CatalogSearch({ id, pick, failed }: { id: string; pick: (id: string) =>
   const [busy, setBusy] = useState(false);
   const [found, setFound] = useState<SearchSoftwareCatalogResponse>();
   const [error, setError] = useState("");
+  const box = useRef<HTMLInputElement>(null);
+  // The panel opens below the fold; focus brings it into view.
+  useEffect(() => box.current?.focus(), []);
 
   async function search(e: Event) {
     e.preventDefault();
@@ -1142,7 +1145,7 @@ function CatalogSearch({ id, pick, failed }: { id: string; pick: (id: string) =>
       <form class="stack" onSubmit={search}>
         <label>
           Search the winget catalog{" "}
-          <input type="search" value={query} maxLength={64} placeholder="name or id" onInput={(e) => setQuery(e.currentTarget.value)} />
+          <input ref={box} type="search" value={query} maxLength={64} placeholder="name or id" onInput={(e) => setQuery(e.currentTarget.value)} />
         </label>
         <button type="submit" disabled={busy || !query}>Search</button>
       </form>
@@ -1153,26 +1156,26 @@ function CatalogSearch({ id, pick, failed }: { id: string; pick: (id: string) =>
       {error && <p class="error" role="alert">{error}</p>}
       {found && found.packages.length > 0 && (
         <div class="scroll">
-          <table>
+          <table class="catalog">
             <thead>
               <tr>
+                <th></th>
                 <th>winget id</th>
                 <th>Name</th>
                 <th>Version</th>
                 <th>Source</th>
-                <th></th>
               </tr>
             </thead>
             <tbody>
               {found.packages.map((p) => (
                 <tr key={p.id}>
+                  <td>
+                    <button type="button" aria-label={`Use ${p.id}`} onClick={() => pick(p.id)}>Use</button>
+                  </td>
                   <td>{p.id}</td>
                   <td>{p.name}</td>
                   <td>{p.version}</td>
                   <td>{p.source}</td>
-                  <td>
-                    <button type="button" aria-label={`Use ${p.id}`} onClick={() => pick(p.id)}>Use</button>
-                  </td>
                 </tr>
               ))}
             </tbody>

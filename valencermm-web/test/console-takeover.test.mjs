@@ -305,6 +305,35 @@ test("the second click of a double click does nothing to the button it lands on"
   }
 });
 
+for (const [width, height] of [[1280, 800], [390, 844]]) {
+  test(`Search catalog shows its box and every Use button at ${width} wide`, async (t) => {
+    const { page, errors } = await open(t, "index.html#/endpoints/endpoint/software", { windows: true });
+    await page.setViewportSize({ width, height });
+    await button(page, "Search catalog").click();
+    const box = page.getByLabel("Search the winget catalog");
+    const within = async (locator) => {
+      const { x, y, width: w, height: h } = await locator.boundingBox();
+      return x >= 0 && y >= 0 && x + w <= width && y + h <= height;
+    };
+    await until(() => box.evaluate((e) => e === document.activeElement), "the search box to take focus");
+    assert.ok(await within(box), "the search box is on screen");
+
+    await box.fill("git");
+    await box.press("Enter");
+    const uses = page.getByRole("button", { name: /^Use / });
+    await uses.first().waitFor();
+    for (const use of await uses.all()) {
+      await use.scrollIntoViewIfNeeded();
+      assert.ok(await within(use), "Use is on screen");
+    }
+    const table = page.locator(".scroll", { has: uses.first() });
+    assert.ok(await table.evaluate((e) => e.scrollWidth <= e.clientWidth), "the results do not scroll sideways");
+    await button(page, "Use Git.Git").click();
+    assert.equal(await page.getByLabel("Install application", { exact: true }).inputValue(), "Git.Git");
+    assert.deepEqual(errors, []);
+  });
+}
+
 test("Cancel before the Server has answered gives the ticket up and opens nothing", async (t) => {
   const { page, received } = await open(t, "console-takeover.html#endpoint");
   let release;

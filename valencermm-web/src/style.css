@@ -225,6 +225,33 @@ button.danger {
   background: var(--bg);
 }
 
+/* A phone has no width for five columns: each result stacks, with Use beside it. */
+@media (max-width: 600px) {
+  table.catalog thead {
+    display: none;
+  }
+
+  table.catalog tr {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    padding: 0.4rem 0;
+    border-bottom: 1px solid var(--line);
+  }
+
+  table.catalog td {
+    grid-column: 2;
+    padding-block: 0;
+    border: 0;
+    overflow-wrap: anywhere;
+  }
+
+  table.catalog td:first-child {
+    grid-column: 1;
+    grid-row: 1 / span 4;
+    align-self: center;
+  }
+}
+
 .cmdline {
   font-family: ui-monospace, monospace;
   font-size: 0.85rem;
