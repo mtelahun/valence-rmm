@@ -3,7 +3,7 @@
 //! Compiled and unit-tested everywhere, like `winget.rs`, but only macOS runs it.
 
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, SystemTime};
 
@@ -25,6 +25,12 @@ const UPDATE_EVERY: u64 = 24 * 60 * 60;
 
 /// The Software updates, or None when the check failed. One check runs at a time.
 pub async fn check(state_dir: &Path) -> Option<SoftwareUpdates> {
+    // A task of its own: a Session that ends drops its caller, which must not free the lock
+    // while brew is still running.
+    tokio::spawn(check_one(state_dir.join(MARKER))).await.ok()?
+}
+
+async fn check_one(marker: PathBuf) -> Option<SoftwareUpdates> {
     static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _one = ONE.lock().await;
     let (brew, repo) = layout(cfg!(target_arch = "aarch64"));
@@ -32,7 +38,7 @@ pub async fn check(state_dir: &Path) -> Option<SoftwareUpdates> {
         return Some(updates(SoftwareUpdatesState::NotAvailable, Vec::new()));
     };
     let deadline = Instant::now() + TIMEOUT;
-    check_with(&state_dir.join(MARKER), |args| {
+    check_with(&marker, |args| {
         run(command(uid, brew, args), deadline, LIMIT)
     })
     .await
@@ -297,10 +303,8 @@ mod tests {
         for (key, renamed) in [
             (r#""full_name": "tree""#, r#""fullName": "tree""#),
             (
-                r#""tap": "homebrew/core"}
-  ]"#,
-                r#""Tap": "homebrew/core"}
-  ]"#,
+                r#""full_name": "tree", "tap""#,
+                r#""full_name": "tree", "Tap""#,
             ),
             (r#""full_token": "firefox""#, r#""fulltoken": "firefox""#),
             (r#""auto_updates": true"#, r#""autoUpdates": true"#),
