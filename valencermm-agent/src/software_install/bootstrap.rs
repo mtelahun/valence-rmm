@@ -121,12 +121,13 @@ impl Source for Server {
     }
 }
 
-/// `winget` runs as SYSTEM on Windows 10 1809 and later, and on Windows Server 2025 and later
-/// with a desktop; not on Server Core or older servers.
+/// `winget` runs as SYSTEM on Windows 10 1809 and later, and on Windows Server 2022 and later
+/// with a desktop; not on Server Core or older servers. Microsoft does not officially support it on
+/// Server 2022; it worked there when tested.
 fn supported(installation_type: &str, build: u32) -> bool {
     match installation_type {
         "Client" => build >= 17763,
-        "Server" => build >= 26100,
+        "Server" => build >= 20348,
         _ => false,
     }
 }

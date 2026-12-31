@@ -203,7 +203,7 @@ enum AlertCmd {
 #[derive(Subcommand)]
 enum SoftwareCmd {
     /// Install winget on one Windows Endpoint from the release the Server holds (`valencermm-server
-    /// winget-bundle fetch`). Windows 10 1809 or later, and Windows Server 2025 or later with a
+    /// winget-bundle fetch`). Windows 10 1809 or later, and Windows Server 2022 or later with a
     /// desktop. A winget at 1.11.510 or later is left as it is. Never reboots.
     BootstrapWinget {
         /// Endpoint id or hostname.

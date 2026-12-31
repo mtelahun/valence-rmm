@@ -133,8 +133,9 @@ valencermm software bootstrap-winget <endpoint> [--wait]
 
 The Server must hold a winget release first (see
 [Winget release for Endpoints](../deploy.md#winget-release-for-endpoints)). It works on Windows 10
-1809 or later, Windows 11, and Windows Server 2025 or later with a desktop. It does not work on
-Server Core or on Windows Server 2022 and older. The Agent installs Microsoft's App Installer for
+1809 or later, Windows 11, and Windows Server 2022 or later with a desktop. It does not work on
+Server Core or on Windows Server 2019 and older. Microsoft does not officially support winget on
+Server 2022; it worked there when tested. The Agent installs Microsoft's App Installer for
 the whole machine, as SYSTEM, after checking the files and Microsoft's signature. It never reboots.
 It appears in the Software installs list as **Install winget**.
 

@@ -99,14 +99,16 @@ fn downloaded(dir: &Path, json: &[u8]) {
 }
 
 #[test]
-fn windows_10_1809_and_server_2025_with_a_desktop_are_supported() {
+fn windows_10_1809_and_server_2022_with_a_desktop_are_supported() {
     for (installation_type, build, expected) in [
         ("Client", 17762, false),
         ("Client", 17763, true),
         ("Client", 26100, true),
+        ("Server", 14393, false),
         ("Server", 17763, false),
-        ("Server", 20348, false),
+        ("Server", 20348, true),
         ("Server", 26100, true),
+        ("Server Core", 20348, false),
         ("Server Core", 26100, false),
     ] {
         assert_eq!(
@@ -125,7 +127,7 @@ async fn a_new_enough_winget_or_an_unsupported_windows_downloads_nothing() {
         (("Client", 26100), Some("v1.11.510\r\n"), already),
         (("Client", 26100), Some("v1.12.0-preview"), already),
         (("Server Core", 26100), None, unsupported),
-        (("Server", 20348), Some("v1.30.320"), unsupported),
+        (("Server", 17763), Some("v1.30.320"), unsupported),
         (("Client", 26100), Some("v1.10.0"), None),
         (("Client", 26100), Some("something else"), None),
         (("Client", 26100), None, None),
