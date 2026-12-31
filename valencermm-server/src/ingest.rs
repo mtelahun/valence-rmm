@@ -696,6 +696,20 @@ mod tests {
         .unwrap()
     }
 
+    #[sqlx::test]
+    async fn a_formula_and_a_cask_sharing_a_name_are_both_kept(pool: PgPool) {
+        let ep = endpoint(&pool).await;
+        let list = updates(
+            SoftwareUpdatesState::Known,
+            &["docker", "homebrew/cask/docker"],
+        );
+        software_updates(&pool, ep, &list).await.unwrap();
+        assert_eq!(
+            update_rows(&pool, ep).await,
+            ["docker", "homebrew/cask/docker"]
+        );
+    }
+
     async fn updates_state(pool: &PgPool, ep: Uuid) -> (Option<i32>, Option<DateTime<Utc>>) {
         sqlx::query_as(
             "SELECT software_updates_state, software_updates_collected_at FROM endpoints

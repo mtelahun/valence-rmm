@@ -974,6 +974,69 @@ mod tests {
         assert!(runs(&pool, mac).await.is_empty());
     }
 
+    #[sqlx::test]
+    async fn homebrew_updates_are_never_behind_or_installed(pool: PgPool) {
+        let env = env_with_policy(&pool).await;
+        software_on(&pool, env, true).await;
+        sqlx::query("UPDATE update_policies SET software_behind_days = 1")
+            .execute(&pool)
+            .await
+            .unwrap();
+        // A macOS Endpoint with a known list, long past the threshold.
+        let mac = windows_ep(&pool, env).await;
+        let macos = Inventory {
+            timezone: "UTC".into(),
+            os: Some(valencermm_proto::common::v1::OsInfo {
+                family: "macos".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        sqlx::query("UPDATE inventories SET inventory = $2 WHERE endpoint_id = $1")
+            .bind(mac)
+            .bind(macos.encode_to_vec())
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE endpoints SET update_metadata_refreshed_at = now()")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE software_updates SET source = 'homebrew', first_seen_at = now() - interval '10 days'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let sessions = Sessions::default();
+        let _online = online(&sessions, mac);
+        tick(&pool, &sessions, OPEN).await;
+        assert!(sw(&pool, mac).await.is_empty());
+
+        let state = |pool: PgPool| async move {
+            let loaded = crate::compliance::load(&pool, &[mac], Utc::now()).await;
+            loaded.unwrap()[&mac].state
+        };
+        assert_eq!(
+            state(pool.clone()).await,
+            valencermm_proto::operator::v1::ComplianceState::Compliant as i32
+        );
+        let alerts = crate::jobs::check_behind_alerts(&pool, Utc::now(), None).await;
+        assert_eq!(alerts.unwrap(), 0);
+
+        // The same rows from winget, on Windows, do count.
+        sqlx::query("UPDATE software_updates SET source = 'winget'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            state(pool.clone()).await,
+            valencermm_proto::operator::v1::ComplianceState::Behind as i32
+        );
+        let alerts = crate::jobs::check_behind_alerts(&pool, Utc::now(), None).await;
+        assert_eq!(alerts.unwrap(), 1);
+    }
+
     type Rollup = (NaiveDate, NaiveTime, i32, i32, i32, i32, i32, i32);
 
     async fn rollups(pool: &PgPool) -> Vec<Rollup> {

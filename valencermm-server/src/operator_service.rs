@@ -2034,10 +2034,11 @@ impl OperatorService for OperatorApi {
         };
         // shortcut: offset paging, slow on deep pages; switch to a keyset if results ever run to
         // many thousands of rows. Grouped mode reads every match, unpaged.
-        let rows: Vec<(String, Uuid, String, String, String, String, String, Option<DateTime<Utc>>)> =
+        #[allow(clippy::type_complexity)]
+        let rows: Vec<(String, Uuid, String, String, String, String, String, Option<DateTime<Utc>>, String)> =
             sqlx::query_as(
                 "SELECT e.hostname, e.id, v.name, u.winget_id, u.name, u.installed, u.available,
-                        e.software_updates_collected_at
+                        e.software_updates_collected_at, u.source
                  FROM software_updates u
                  JOIN endpoints e ON e.id = u.endpoint_id
                  JOIN environments v ON v.id = e.environment_id
@@ -2058,12 +2059,16 @@ impl OperatorService for OperatorApi {
             .await
             .map_err(internal)?;
         if req.group_by_application {
-            // winget id -> (name, Endpoints, newest available)
-            let mut groups: BTreeMap<String, (String, BTreeSet<Uuid>, String)> = BTreeMap::new();
-            for (_, endpoint, _, id, name, _, available, _) in rows {
-                let g = groups
-                    .entry(id)
-                    .or_insert((name, BTreeSet::new(), available.clone()));
+            // (id, source) -> (name, Endpoints, newest available). The source keeps what winget can
+            // upgrade apart from Homebrew's, even under one id.
+            let mut groups: BTreeMap<(String, String), (String, BTreeSet<Uuid>, String)> =
+                BTreeMap::new();
+            for (_, endpoint, _, id, name, _, available, _, source) in rows {
+                let g = groups.entry((id, source)).or_insert((
+                    name,
+                    BTreeSet::new(),
+                    available.clone(),
+                ));
                 g.1.insert(endpoint);
                 if agent_updates::compare_versions(&available, &g.2).is_gt() {
                     g.2 = available;
@@ -2072,16 +2077,19 @@ impl OperatorService for OperatorApi {
             let mut groups: Vec<_> = groups
                 .into_iter()
                 .map(
-                    |(winget_id, (name, endpoints, newest_available))| SoftwareUpdateGroup {
-                        winget_id,
-                        name,
-                        endpoint_count: endpoints.len() as u32,
-                        newest_available,
-                        endpoint_ids: if req.with_endpoint_ids {
-                            endpoints.iter().map(Uuid::to_string).collect()
-                        } else {
-                            Vec::new()
-                        },
+                    |((winget_id, source), (name, endpoints, newest_available))| {
+                        SoftwareUpdateGroup {
+                            winget_id,
+                            source,
+                            name,
+                            endpoint_count: endpoints.len() as u32,
+                            newest_available,
+                            endpoint_ids: if req.with_endpoint_ids {
+                                endpoints.iter().map(Uuid::to_string).collect()
+                            } else {
+                                Vec::new()
+                            },
+                        }
                     },
                 )
                 .collect();
@@ -2116,6 +2124,7 @@ impl OperatorService for OperatorApi {
                     installed,
                     available,
                     at,
+                    source,
                 )| {
                     SoftwareUpdateMatch {
                         hostname,
@@ -2126,6 +2135,7 @@ impl OperatorService for OperatorApi {
                         installed,
                         available,
                         reported_at: at.map(ts),
+                        source,
                     }
                 },
             )
@@ -2833,14 +2843,16 @@ impl OperatorService for OperatorApi {
                 ))
             }
         };
-        // Listed Endpoints are taken as they are; otherwise those that have the Software update.
+        // Listed Endpoints are taken as they are; otherwise those that have the Software update
+        // from winget, as only those can be upgraded.
         let endpoints: Vec<(Uuid, Uuid)> = sqlx::query_as(&format!(
             "SELECT e.id, e.environment_id FROM endpoints e
              WHERE ($1 OR {})
                AND ($3::uuid IS NULL OR e.environment_id = $3)
                AND CASE WHEN $4::uuid[] IS NULL
                    THEN EXISTS (SELECT 1 FROM software_updates u
-                                WHERE u.endpoint_id = e.id AND u.winget_id = $5)
+                                WHERE u.endpoint_id = e.id AND u.winget_id = $5
+                                  AND u.source = 'winget')
                    ELSE e.id = ANY($4) END
              ORDER BY e.hostname, e.id",
             accessible(2)
@@ -9981,6 +9993,89 @@ mod tests {
                 tonic::Code::NotFound
             );
         }
+    }
+
+    #[sqlx::test]
+    async fn homebrew_updates_are_searched_apart_and_never_upgraded(pool: PgPool) {
+        use upgrade_software_request::Selection;
+        let (mut client, pool, sessions) = start_with_sessions(pool).await;
+        let admin = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let eps = env_and_endpoints(&pool, &["mac", "win"]).await;
+        for &ep in &eps {
+            windows_with_software_updates(&pool, ep, &["git"]).await;
+        }
+        set_os_family(&pool, eps[0], "macos").await;
+        sqlx::query("UPDATE software_updates SET source = 'homebrew' WHERE endpoint_id = $1")
+            .bind(eps[0])
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (_rx0, _reg0) = online(&sessions, eps[0]);
+        let (_rx1, _reg1) = online(&sessions, eps[1]);
+
+        let search = |group_by_application| {
+            authed(
+                SearchSoftwareUpdatesRequest {
+                    text: "git".into(),
+                    group_by_application,
+                    ..Default::default()
+                },
+                &admin,
+            )
+        };
+        let r = client.search_software_updates(search(false)).await.unwrap();
+        let matches: Vec<_> = r
+            .into_inner()
+            .matches
+            .into_iter()
+            .map(|m| (m.hostname, m.source))
+            .collect();
+        assert_eq!(
+            matches,
+            [
+                ("mac".to_string(), "homebrew".to_string()),
+                ("win".to_string(), "winget".to_string())
+            ]
+        );
+        let r = client.search_software_updates(search(true)).await.unwrap();
+        let groups: Vec<_> = r
+            .into_inner()
+            .groups
+            .into_iter()
+            .map(|g| (g.winget_id, g.source, g.endpoint_count))
+            .collect();
+        assert_eq!(
+            groups,
+            [
+                ("git".to_string(), "homebrew".to_string(), 1),
+                ("git".to_string(), "winget".to_string(), 1)
+            ]
+        );
+
+        let upgrade = UpgradeSoftwareRequest {
+            winget_id: "git".into(),
+            selection: Some(Selection::Everywhere(true)),
+        };
+        let r = client.upgrade_software(authed(upgrade, &admin)).await;
+        let installed: Vec<_> = r
+            .unwrap()
+            .into_inner()
+            .installs
+            .into_iter()
+            .map(|i| i.endpoint_hostname)
+            .collect();
+        assert_eq!(installed, ["win"]);
+
+        let install = InstallSoftwareRequest {
+            endpoint_id: eps[0].to_string(),
+            ids: vec!["git".into()],
+            ..Default::default()
+        };
+        let r = client.install_software(authed(install, &admin)).await;
+        assert_eq!(
+            r.unwrap().into_inner().status,
+            SoftwareInstallStatus::NotAvailable as i32
+        );
     }
 
     #[sqlx::test]
