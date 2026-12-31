@@ -222,7 +222,9 @@ fn parse(outdated: &[u8], info: &[u8]) -> Option<Vec<SoftwareUpdate>> {
             }
             let source = match found.tap.as_str()? {
                 "homebrew/core" | "homebrew/cask" => "homebrew",
-                tap => tap,
+                // A tap is `owner/repo`, so none can read as `winget`, which the Server upgrades.
+                tap if tap.contains('/') => tap,
+                _ => return None,
             };
             // A cask that shares a listed formula's name is told apart by its tap.
             let shared = items[..formulae]
@@ -316,6 +318,9 @@ mod tests {
             let failed = parse(OUTDATED, changed.as_bytes()).is_none();
             assert_eq!(failed, !renamed.contains("other"), "{renamed}");
         }
+        let posing = info.replace(r#""tap": "azure/bicep""#, r#""tap": "winget""#);
+        assert_ne!(posing, info);
+        assert!(parse(OUTDATED, posing.as_bytes()).is_none());
         let missing = info.replace(
             r#""name": "aws-c-auth", "full_name": "aws-c-auth""#,
             r#""name": "x", "full_name": "x""#,
