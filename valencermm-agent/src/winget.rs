@@ -10,10 +10,19 @@ use std::time::{Duration, SystemTime};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::time::Instant;
-use valencermm_proto::common::v1::{SoftwareUpdate, SoftwareUpdates, SoftwareUpdatesState};
+use valencermm_proto::agent::v1::{CatalogSearchOutcome, CatalogSearchReply};
+use valencermm_proto::common::v1::{
+    CatalogPackage, SoftwareUpdate, SoftwareUpdates, SoftwareUpdatesState,
+};
 
 /// The whole check (source update and upgrade list) gives up after this long.
 const TIMEOUT: Duration = Duration::from_secs(300);
+/// A catalog search gives up after this long.
+pub const SEARCH_TIMEOUT: Duration = Duration::from_secs(30);
+/// Most rows of one catalog search.
+const MAX_ROWS: usize = 50;
+/// winget's exit code when a search matches nothing.
+const NO_MATCH: i32 = 0x8A15_0014_u32 as i32;
 
 /// The Software updates, or None when the check failed (it could not run, timed out, exited
 /// non-zero or printed something unreadable). Only meaningful on Windows.
@@ -132,38 +141,16 @@ pub fn resolve(apps: &Path, arch: &str) -> Option<PathBuf> {
 /// unknown are dropped, as are rows with a truncated id. None if there is no table and winget
 /// did not say that nothing needs upgrading.
 pub fn parse_upgrade(out: &str) -> Option<Vec<SoftwareUpdate>> {
-    // A spinner or progress bar redraws the line with `\r`; the last redraw is what is left.
-    let lines: Vec<Vec<char>> = out
-        .lines()
-        .map(|l| {
-            let last = l.rsplit('\r').find(|s| !s.trim().is_empty());
-            last.unwrap_or("")
-                .trim_end()
-                .trim_start_matches('\u{feff}')
-                .chars()
-                .collect()
-        })
-        .collect();
-    let dashes = lines
-        .iter()
-        .position(|l| l.len() >= 10 && l.iter().all(|&c| c == '-'));
-    let Some(dashes) = dashes.filter(|&d| d > 0) else {
+    let lines = redrawn(out);
+    let Some(dashes) = dashes_line(&lines) else {
         let none = out.contains("No installed package found matching input criteria");
         return none.then(Vec::new);
     };
-    let header = &lines[dashes - 1];
-    let starts: Vec<usize> = (0..header.len())
-        .filter(|&i| header[i] != ' ' && (i == 0 || header[i - 1] == ' '))
-        .collect();
+    let starts = column_starts(&lines[dashes - 1]);
     // Name, Id, Version, Available, and Source unless it was left out with `--source`.
     if starts.len() < 4 {
         return None;
     }
-    let cell = |row: &[char], from: usize, to: Option<usize>| {
-        let end = to.unwrap_or(row.len()).min(row.len());
-        let from = from.min(end);
-        row[from..end].iter().collect::<String>().trim().to_owned()
-    };
     let mut items = Vec::new();
     for row in &lines[dashes + 1..] {
         if row.is_empty() {
@@ -188,6 +175,155 @@ pub fn parse_upgrade(out: &str) -> Option<Vec<SoftwareUpdate>> {
         });
     }
     Some(items)
+}
+
+/// What is left of each line on screen: a spinner or progress bar redraws it with `\r`.
+fn redrawn(out: &str) -> Vec<Vec<char>> {
+    out.lines()
+        .map(|l| {
+            let last = l.rsplit('\r').find(|s| !s.trim().is_empty());
+            last.unwrap_or("")
+                .trim_end()
+                .trim_start_matches('\u{feff}')
+                .chars()
+                .collect()
+        })
+        .collect()
+}
+
+/// The line of dashes under a table's header.
+fn dashes_line(lines: &[Vec<char>]) -> Option<usize> {
+    lines
+        .iter()
+        .position(|l| l.len() >= 10 && l.iter().all(|&c| c == '-'))
+        .filter(|&d| d > 0)
+}
+
+fn column_starts(header: &[char]) -> Vec<usize> {
+    (0..header.len())
+        .filter(|&i| header[i] != ' ' && (i == 0 || header[i - 1] == ' '))
+        .collect()
+}
+
+fn cell(row: &[char], from: usize, to: Option<usize>) -> String {
+    let end = to.unwrap_or(row.len()).min(row.len());
+    let from = from.min(end);
+    row[from..end].iter().collect::<String>().trim().to_owned()
+}
+
+/// winget pads its columns by display width, where East Asian wide characters take two.
+fn is_wide(c: char) -> bool {
+    matches!(c, '\u{1100}'..='\u{115F}' | '\u{2E80}'..='\u{A4CF}' | '\u{AC00}'..='\u{D7A3}'
+        | '\u{F900}'..='\u{FAFF}' | '\u{FE30}'..='\u{FE4F}' | '\u{FF00}'..='\u{FF60}'
+        | '\u{FFE0}'..='\u{FFE6}' | '\u{1F300}'..='\u{1F9FF}' | '\u{20000}'..='\u{3FFFD}')
+}
+
+/// The table `winget search` prints (Name, Id, Version and sometimes Match): its rows, at most
+/// [`MAX_ROWS`], and whether there were more. Rows with a cut or empty id are dropped. None if
+/// there is no readable table.
+fn parse_search(out: &str) -> Option<(Vec<CatalogPackage>, bool)> {
+    // A wide character gets a filler after it, so that an index is a screen column.
+    let lines: Vec<Vec<char>> = redrawn(out)
+        .into_iter()
+        .map(|l| {
+            l.into_iter()
+                .flat_map(|c| [Some(c), is_wide(c).then_some('\0')])
+                .flatten()
+                .collect()
+        })
+        .collect();
+    let dashes = dashes_line(&lines)?;
+    let starts = column_starts(&lines[dashes - 1]);
+    if starts.len() < 3 {
+        return None;
+    }
+    let text = |row: &[char], from, to| cell(row, from, to).replace('\0', "");
+    let (mut rows, mut more) = (Vec::new(), false);
+    for row in &lines[dashes + 1..] {
+        if row.is_empty() {
+            break;
+        }
+        if row.iter().collect::<String>() == "<additional entries truncated due to result limit>" {
+            more = true;
+            continue;
+        }
+        // A row that does not line up with the header would give part of an id.
+        let aligned = row.get(starts[1] - 1) == Some(&' ') && row.get(starts[1]) != Some(&' ');
+        let id = text(row, starts[1], Some(starts[2]));
+        if !aligned || id.is_empty() || id.ends_with('…') {
+            continue;
+        }
+        if rows.len() == MAX_ROWS {
+            more = true;
+            break;
+        }
+        rows.push(CatalogPackage {
+            id,
+            name: text(row, 0, Some(starts[1])),
+            version: text(row, starts[2], starts.get(3).copied()),
+            source: "winget".into(),
+        });
+    }
+    Some((rows, more))
+}
+
+/// The reply, without its request id, to what `run` returned for a search.
+fn search_reply(ran: Option<(i32, String)>, timed_out: bool) -> CatalogSearchReply {
+    let (rows, more) = match ran {
+        Some((0, out)) => match parse_search(&out) {
+            Some(table) => table,
+            None => return failed("unreadable winget output".into()),
+        },
+        Some((NO_MATCH, _)) => (Vec::new(), false),
+        Some((code, _)) => return failed(format!("winget exited with code 0x{:08X}", code as u32)),
+        None if timed_out => return outcome(CatalogSearchOutcome::TimedOut),
+        None => return failed("could not run winget".into()),
+    };
+    CatalogSearchReply {
+        rows,
+        more,
+        ..outcome(CatalogSearchOutcome::Ok)
+    }
+}
+
+fn outcome(outcome: CatalogSearchOutcome) -> CatalogSearchReply {
+    CatalogSearchReply {
+        outcome: outcome as i32,
+        ..Default::default()
+    }
+}
+
+fn failed(reason: String) -> CatalogSearchReply {
+    CatalogSearchReply {
+        reason,
+        ..outcome(CatalogSearchOutcome::Failed)
+    }
+}
+
+/// Searches the winget catalog with the `winget` found on this machine, giving up after
+/// `timeout`. The reply's request id is left to the caller.
+pub async fn search(winget: Option<&Path>, query: &str, timeout: Duration) -> CatalogSearchReply {
+    // The Server checks this too.
+    if !valencermm_proto::valid_catalog_query(query) {
+        return failed("query refused".into());
+    }
+    let Some(winget) = winget else {
+        return outcome(CatalogSearchOutcome::NotAvailable);
+    };
+    let deadline = Instant::now() + timeout;
+    let args = [
+        "search",
+        "--query",
+        query,
+        "--source",
+        "winget",
+        "--accept-source-agreements",
+        "--disable-interactivity",
+        "--count",
+        "50",
+    ];
+    let ran = run(winget, &args, deadline).await;
+    search_reply(ran, Instant::now() >= deadline)
 }
 
 #[cfg(test)]
@@ -304,5 +440,193 @@ mod tests {
                 .join("winget.exe")
         );
         assert_eq!(resolve(&tmp.path().join("missing"), "x64"), None);
+    }
+
+    // `winget search` as SYSTEM on real Endpoints; rows from the middle of each are left out.
+    // win2025, winget 1.11.510: `--query "visual studio"`.
+    const OLD_VISUAL_STUDIO: &str = concat!(
+        "\r   - \r                                                                                                                        \r\r  ███▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒  1024 KB / 9.44 MB\r  ██████▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒  2.00 MB / 9.44 MB\r  █████████▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒  3.00 MB / 9.44 MB\r  ████████████▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒  4.00 MB / 9.44 MB\r  ███████████████▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒  5.00 MB / 9.44 MB\r  ███████████████████▒▒▒▒▒▒▒▒▒▒▒  6.00 MB / 9.44 MB\r  ██████████████████████▒▒▒▒▒▒▒▒  7.00 MB / 9.44 MB\r  █████████████████████████▒▒▒▒▒  8.00 MB / 9.44 MB\r  ████████████████████████████▒▒  9.00 MB / 9.44 MB\r  ██████████████████████████████  9.44 MB / 9.44 MB\r                                                                                                                        \rName                                                       Id                                           Version\r\n",
+        "-----------------------------------------------------------------------------------------------------------------------\r\n",
+        "Visual D - Visual Studio Integration of the D Programming… Dlang.VisualD                                1.5.0\r\n",
+        "Microsoft Visual Studio/.NET Log Collection Tool           Microsoft.VSDotNetLogCollect                 18.0.12127.99\r\n",
+        "Microsoft Visual Studio 2010 Tools for Office Runtime      Microsoft.VSTOR                              10.0.60917\r\n",
+        "Microsoft Visual Studio Code                               Microsoft.VisualStudioCode                   1.151.1\r\n",
+        "Microsoft Visual Studio Code CLI                           Microsoft.VisualStudioCode.CLI               1.151.1\r\n",
+        "Microsoft Visual Studio Code Insiders                      Microsoft.VisualStudioCode.Insiders          1.152.0\r\n",
+        "Remote Tools for Visual Studio 2026                        Microsoft.VisualStudio.RemoteTools           18.13.0\r\n",
+        "Remote Tools for Visual Studio 2022                        Microsoft.VisualStudio.2022.RemoteTools      17.14.46\r\n",
+    );
+    // win2025, winget 1.30.320: `--query 7zip`.
+    const SEVENZIP: &str = concat!(
+        "Name                               Id                        Version         Match\r\n",
+        "------------------------------------------------------------------------------------------\r\n",
+        "7-Zip                              7zip.7zip                 26.06           Moniker: 7zip\r\n",
+        "Advanced Archive Password Recovery Elcomsoft.ArchivePassword 4.66.266.6965   Tag: 7zip\r\n",
+        "NanaZip                            M2Team.NanaZip            7.0.1935.0      Tag: 7zip\r\n",
+        "NanaZip Preview                    M2Team.NanaZip.Preview    7.0.1800.0      Tag: 7zip\r\n",
+        "7-Zip ZS Non Darkmode              mcmilk.7zip-zstd-ndm      26.05-v1.5.7-R1 Tag: 7zip\r\n",
+        "7-Zip ZS                           mcmilk.7zip-zstd          26.02-v1.5.7-R2 Tag: 7zip\r\n",
+        "Cram                               Nexalit.Cram              2.0.0           Tag: 7zip\r\n",
+        "Dark7zip                           ozone10.7zip.Dark         26.02-0.70.0    Tag: 7zip\r\n",
+        "SunPack                            Qinjingxue.SunPack        v1.5.7          Tag: 7zip\r\n",
+        "Hatchling                          LempereurTom.Hatchling    0.2.0           Tag: 7zip\r\n",
+        "Py7Zip                             Gabtyss.Py7z              2.0.0           \r\n",
+        "QNapi                              QNapi.QNapi               0.2.3           Tag: p7zip\r\n",
+    );
+    // win11arm, winget 1.30.320: `--query git`.
+    const GIT: &str = concat!(
+        "Name                                  Id                              Version     Match\r\n",
+        "------------------------------------------------------------------------------------------\r\n",
+        "Git                                   Git.Git                         2.56.1.2    \r\n",
+        "Git                                   Microsoft.Git                   2.56.1.0.1  \r\n",
+        "OpenCherry Desktop                    4nrry.OpenCherryDesktop         0.0.1       Tag: git\r\n",
+        "DevMate                               ADELA.Devmate                   0.1.6       Tag: git\r\n",
+        "git-crypt                             AGWA.git-crypt                  0.7.0       Tag: git\r\n",
+        "GitNodes                              AndreaBozzo.GitNodes            0.2.0       Tag: git\r\n",
+        "OffGitx64                             Andrea.OffGitx64                1.1         Tag: git\r\n",
+        "RepoZ                                 AndreasWascher.RepoZ            5.5         Tag: git\r\n",
+        "Araxis Merge                          Araxis.Merge                    2026.1      Tag: git\r\n",
+        "Sourcetree                            Atlassian.Sourcetree            3.4.33      Tag: git\r\n",
+        "Bitbucket CLI                         AvivSinai.Bitbucket-CLI         0.47.1      Tag: git\r\n",
+        "GitKraken                             Axosoft.GitKraken               12.8.0      Tag: git\r\n",
+        "GitTower GitFlowNext                  GitTower.GitFlowNext            2.1.0       Tag: git\r\n",
+        "<additional entries truncated due to result limit>\r\n",
+    );
+
+    fn package(id: &str, name: &str, version: &str) -> CatalogPackage {
+        CatalogPackage {
+            id: id.into(),
+            name: name.into(),
+            version: version.into(),
+            source: "winget".into(),
+        }
+    }
+
+    #[test]
+    fn search_reads_the_header_behind_a_progress_bar_and_keeps_a_cut_name() {
+        let (rows, more) = parse_search(OLD_VISUAL_STUDIO).unwrap();
+        assert!(!more);
+        assert_eq!(
+            rows[0],
+            package(
+                "Dlang.VisualD",
+                "Visual D - Visual Studio Integration of the D Programming…",
+                "1.5.0"
+            )
+        );
+        assert_eq!(rows.len(), 8);
+        assert_eq!(rows[7].version, "17.14.46");
+    }
+
+    #[test]
+    fn search_leaves_the_match_column_out_of_the_version() {
+        let (rows, more) = parse_search(SEVENZIP).unwrap();
+        assert!(!more);
+        assert_eq!(rows[0], package("7zip.7zip", "7-Zip", "26.06"));
+        // A name as wide as its column, and a version as wide as its own.
+        assert_eq!(
+            rows[1],
+            package(
+                "Elcomsoft.ArchivePassword",
+                "Advanced Archive Password Recovery",
+                "4.66.266.6965"
+            )
+        );
+        assert_eq!(rows[4].version, "26.05-v1.5.7-R1");
+    }
+
+    #[test]
+    fn search_flags_the_truncated_line_and_makes_no_row_of_it() {
+        let (rows, more) = parse_search(GIT).unwrap();
+        assert!(more);
+        assert!(rows.iter().all(|r| !r.id.contains(' ')));
+        assert_eq!(rows[0].id, "Git.Git");
+    }
+
+    fn table(rows: &[String]) -> String {
+        format!(
+            "Name      Id        Version\r\n---------------------------\r\n{}",
+            rows.join("\r\n")
+        )
+    }
+
+    #[test]
+    fn search_drops_a_cut_or_empty_id_and_returns_at_most_50_rows() {
+        let out = table(&[
+            "Cut       Vendor.T… 1".into(),
+            "No id".into(),
+            "Kept      A.B       2".into(),
+        ]);
+        assert_eq!(
+            parse_search(&out).unwrap(),
+            (vec![package("A.B", "Kept", "2")], false)
+        );
+        let many: Vec<String> = (0..51).map(|i| format!("n         id{i:<8}1")).collect();
+        let (rows, more) = parse_search(&table(&many)).unwrap();
+        assert_eq!((rows.len(), more), (50, true));
+    }
+
+    #[test]
+    fn search_counts_a_wide_character_as_two_columns() {
+        // "微信" is four columns, so six spaces reach the Id column; a row padded by characters
+        // instead does not line up and is dropped rather than giving part of an id.
+        let out = table(&[
+            "微信      T.WeChat  3".into(),
+            "微信        T.Shifted 3".into(),
+        ]);
+        assert_eq!(
+            parse_search(&out).unwrap().0,
+            [package("T.WeChat", "微信", "3")]
+        );
+    }
+
+    #[test]
+    fn search_outcomes_follow_the_exit_code_and_the_output() {
+        let ok = search_reply(Some((0, SEVENZIP.into())), false);
+        assert_eq!(ok.outcome(), CatalogSearchOutcome::Ok);
+        assert!(!ok.rows.is_empty());
+        let none = search_reply(
+            Some((0x8A15_0014_u32 as i32, "No package found".into())),
+            false,
+        );
+        assert_eq!(none, outcome(CatalogSearchOutcome::Ok));
+        assert_eq!(
+            search_reply(Some((0x8A15_000F_u32 as i32, String::new())), false),
+            failed("winget exited with code 0x8A15000F".into())
+        );
+        assert_eq!(
+            search_reply(Some((0, "something broke".into())), false),
+            failed("unreadable winget output".into())
+        );
+        assert_eq!(
+            search_reply(None, false),
+            failed("could not run winget".into())
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_search_that_outlasts_its_deadline_times_out() {
+        let slow = Path::new(env!("CARGO_MANIFEST_DIR")).join("test/slow-winget.sh");
+        let reply = search(Some(&slow), "git", Duration::from_millis(200)).await;
+        assert_eq!(reply.outcome(), CatalogSearchOutcome::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn a_search_checks_the_query_before_winget_runs() {
+        let missing = Path::new("/no/such/winget");
+        let long = "a".repeat(65);
+        for bad in ["a", &long, "-h", "a;b", "a\"b", "a\nb", "café"] {
+            let reply = search(Some(missing), bad, SEARCH_TIMEOUT).await;
+            assert_eq!(reply, failed("query refused".into()), "{bad:?}");
+        }
+        for good in ["ab", "notepad++", "visual studio"] {
+            let reply = search(None, good, SEARCH_TIMEOUT).await;
+            assert_eq!(
+                reply.outcome(),
+                CatalogSearchOutcome::NotAvailable,
+                "{good:?}"
+            );
+        }
     }
 }

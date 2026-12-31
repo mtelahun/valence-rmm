@@ -13,8 +13,8 @@ use uuid::Uuid;
 
 use crate::remote_control::RemoteControls;
 use valencermm_proto::agent::v1::{
-    server_message, CheckUpdatesDone, CheckUpdatesRequest, ProcessList, ProcessListRequest,
-    ServerMessage,
+    server_message, CatalogSearchReply, CatalogSearchRequest, CheckUpdatesDone,
+    CheckUpdatesRequest, ProcessList, ProcessListRequest, ServerMessage,
 };
 use valencermm_proto::common::v1::ProcessInfo;
 use valencermm_proto::operator::v1::{ConsoleTakeoverState, PrivateDesktopState, RemoteShellState};
@@ -79,6 +79,7 @@ pub struct Sessions {
     next_id: AtomicU64,
     /// Process-list requests awaiting the Agent's reply, keyed by (Endpoint, request id).
     pending_process_lists: Mutex<HashMap<(Uuid, String), ProcessListReply>>,
+    pending_catalog_searches: Mutex<HashMap<(Uuid, String), oneshot::Sender<CatalogSearchReply>>>,
     pending_update_checks: Mutex<HashMap<(Uuid, String), CheckUpdatesReply>>,
     pub remote_control: Arc<RemoteControls>,
 }
@@ -265,6 +266,48 @@ impl Sessions {
         let key = (endpoint_id, list.request_id);
         if let Some(tx) = self.pending_process_lists.lock().unwrap().remove(&key) {
             let _ = tx.send(list.processes);
+        }
+    }
+
+    /// Asks the Endpoint to search the winget catalog and waits up to `wait` for the reply.
+    /// Nothing is stored.
+    pub async fn request_catalog_search(
+        &self,
+        endpoint_id: Uuid,
+        query: String,
+        wait: Duration,
+    ) -> Result<CatalogSearchReply, LiveError> {
+        let outbound = self.sender(endpoint_id).ok_or(LiveError::Offline)?;
+        let request_id = Uuid::now_v7().to_string();
+        let key = (endpoint_id, request_id.clone());
+        let (tx, rx) = oneshot::channel();
+        self.pending_catalog_searches
+            .lock()
+            .unwrap()
+            .insert(key.clone(), tx);
+        let _slot = Slot {
+            map: &self.pending_catalog_searches,
+            key,
+        };
+        let request = ServerMessage {
+            message: Some(server_message::Message::CatalogSearchRequest(
+                CatalogSearchRequest { request_id, query },
+            )),
+        };
+        match outbound.try_send(Ok(request)) {
+            Err(_) => Err(LiveError::Offline),
+            Ok(()) => match tokio::time::timeout(wait, rx).await {
+                Ok(Ok(reply)) => Ok(reply),
+                Ok(Err(_)) | Err(_) => Err(LiveError::Timeout),
+            },
+        }
+    }
+
+    /// Delivers an Agent's search reply to the request waiting for it, if any.
+    pub fn complete_catalog_search(&self, endpoint_id: Uuid, reply: CatalogSearchReply) {
+        let key = (endpoint_id, reply.request_id.clone());
+        if let Some(tx) = self.pending_catalog_searches.lock().unwrap().remove(&key) {
+            let _ = tx.send(reply);
         }
     }
 
