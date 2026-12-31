@@ -224,7 +224,7 @@ enum SoftwareCmd {
         /// Count Endpoints per version instead of listing them.
         #[arg(long, conflicts_with = "version")]
         by_version: bool,
-        /// Search Software updates (winget id or name; the text may be empty) instead of installed
+        /// Search Software updates (id or name; the text may be empty) instead of installed
         /// software.
         #[arg(long, conflicts_with_all = ["version", "by_version"])]
         updates: bool,
@@ -232,7 +232,7 @@ enum SoftwareCmd {
         #[arg(long, requires = "updates")]
         by_application: bool,
     },
-    /// The Software updates winget reported for an Endpoint (Windows).
+    /// The Software updates winget or Homebrew reported for an Endpoint.
     Updates { endpoint: String },
     /// Search the winget catalog live on a Windows Endpoint, for the id to install. The
     /// Endpoint must be Online.
@@ -3365,12 +3365,12 @@ async fn endpoints(api: &mut Api, filter: ListEndpointsRequest) -> anyhow::Resul
     }
 }
 
-/// An Endpoint given by id, or by a hostname that only one Endpoint has.
 fn is_macos(e: &Endpoint) -> bool {
     let os = e.inventory.as_ref().and_then(|i| i.os.as_ref());
     os.is_some_and(|o| o.family == "macos")
 }
 
+/// An Endpoint given by id, or by a hostname that only one Endpoint has.
 async fn endpoint_by_ref(api: &mut Api, id_or_hostname: &str) -> anyhow::Result<Endpoint> {
     if uuid::Uuid::parse_str(id_or_hostname).is_ok() {
         let req = api.req(GetEndpointRequest {
