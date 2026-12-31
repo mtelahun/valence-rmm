@@ -17,8 +17,8 @@ use valencermm_proto::operator::v1::*;
 use output::{
     alert_details, bytes, details, endpoint_required_applications_details, left_out_line,
     not_an_uninstall, parse_duration, parse_until, render_alerts,
-    render_environment_software_installs, render_notifications, render_software,
-    render_software_install, render_software_installs, render_software_matches,
+    render_environment_software_installs, render_macos_check, render_notifications,
+    render_software, render_software_install, render_software_installs, render_software_matches,
     render_software_update_groups, render_software_update_matches, render_software_updates,
     render_software_upgrade, render_software_versions, render_updates,
     required_applications_details, safe, software_install_accepted, software_install_succeeded,
@@ -2075,14 +2075,16 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             command: SoftwareCmd::Updates { endpoint },
         } => {
             let mut api = Api::from_saved().await?;
-            let endpoint_id = endpoint_by_ref(&mut api, &endpoint).await?.id;
+            let ep = endpoint_by_ref(&mut api, &endpoint).await?;
+            let macos = is_macos(&ep);
+            let endpoint_id = ep.id;
             let r = api
                 .client
                 .list_software_updates(api.req(ListSoftwareUpdatesRequest { endpoint_id }))
                 .await
                 .map_err(access)?
                 .into_inner();
-            println!("{}", render_software_updates(&r, json));
+            println!("{}", render_software_updates(&r, macos, json));
         }
         Cmd::Software {
             command:
@@ -2660,15 +2662,18 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             let mut api = Api::from_saved().await?;
             match command {
                 UpdatesCmd::Check { endpoint } => {
-                    let endpoint_id = endpoint_by_ref(&mut api, &endpoint).await?.id;
+                    let ep = endpoint_by_ref(&mut api, &endpoint).await?;
+                    let macos = is_macos(&ep);
+                    let endpoint_id = ep.id;
                     let r = api
                         .client
                         .check_updates(api.req(CheckUpdatesRequest { endpoint_id }))
                         .await
                         .map_err(status)?
                         .into_inner();
-                    println!(
-                        "{}",
+                    let found = if macos {
+                        render_macos_check(json)
+                    } else {
                         details(
                             &[
                                 ("regular", r.regular.to_string()),
@@ -2677,7 +2682,8 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                             ],
                             json,
                         )
-                    );
+                    };
+                    println!("{found}");
                 }
                 UpdatesCmd::List { endpoint } => {
                     let endpoint_id = endpoint_by_ref(&mut api, &endpoint).await?.id;
@@ -3307,6 +3313,11 @@ async fn endpoints(api: &mut Api, filter: ListEndpointsRequest) -> anyhow::Resul
 }
 
 /// An Endpoint given by id, or by a hostname that only one Endpoint has.
+fn is_macos(e: &Endpoint) -> bool {
+    let os = e.inventory.as_ref().and_then(|i| i.os.as_ref());
+    os.is_some_and(|o| o.family == "macos")
+}
+
 async fn endpoint_by_ref(api: &mut Api, id_or_hostname: &str) -> anyhow::Result<Endpoint> {
     if uuid::Uuid::parse_str(id_or_hostname).is_ok() {
         let req = api.req(GetEndpointRequest {
