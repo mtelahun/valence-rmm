@@ -38,6 +38,7 @@ use crate::update_installs::{self, NewUpdateInstall, RequestError};
 use crate::update_policy_runs;
 use crate::update_window;
 use crate::webhooks::{self, Format};
+use crate::winget_bundle;
 
 pub const DEFAULT_PAIRING_TOKEN_TTL: chrono::Duration = chrono::Duration::days(7);
 const DEFAULT_PAGE_SIZE: u32 = 100;
@@ -72,6 +73,8 @@ pub struct OperatorApi {
     pub webhook_tls: Arc<rustls::ClientConfig>,
     /// The Agent releases folder, for Agent updates.
     pub releases: agent_updates::Releases,
+    /// The Server's --state-dir, for the winget bundle.
+    pub state_dir: std::path::PathBuf,
     pub login_limiter: crate::login_limit::LoginLimiter,
 }
 
@@ -2723,13 +2726,41 @@ impl OperatorService for OperatorApi {
         let id = match software_installs::request(&self.pool, &self.sessions, new).await {
             Ok(id) => id,
             Err(software_installs::RequestError::NotFound) => return Err(no_endpoint()),
-            Err(e @ software_installs::RequestError::AgentTooOld) => {
-                return Err(Status::failed_precondition(e.to_string()))
-            }
+            Err(
+                e @ (software_installs::RequestError::AgentTooOld
+                | software_installs::RequestError::AgentTooOldForWinget),
+            ) => return Err(Status::failed_precondition(e.to_string())),
             Err(e @ software_installs::RequestError::Invalid(_)) => {
                 return Err(Status::invalid_argument(e.to_string()))
             }
             Err(software_installs::RequestError::Db(e)) => return Err(internal(e)),
+        };
+        Ok(Response::new(self.software_install(id).await?))
+    }
+
+    async fn bootstrap_winget(
+        &self,
+        req: Request<BootstrapWingetRequest>,
+    ) -> Result<Response<SoftwareInstallRecord>, Status> {
+        let operator = authenticate(&self.pool, &req).await?;
+        let endpoint_id = parse_id(&req.into_inner().endpoint_id, "endpoint_id")?;
+        self.require_endpoint(&operator, endpoint_id).await?;
+        let bundle = winget_bundle::stored(&self.state_dir).ok_or_else(|| {
+            Status::failed_precondition("no winget bundle on the Server; see doc/deploy.md")
+        })?;
+        let installed = software_installs::bootstrap_winget(
+            &self.pool,
+            &self.sessions,
+            endpoint_id,
+            operator.username,
+            &bundle,
+        )
+        .await;
+        let id = match installed {
+            Ok(id) => id,
+            Err(software_installs::RequestError::NotFound) => return Err(no_endpoint()),
+            Err(software_installs::RequestError::Db(e)) => return Err(internal(e)),
+            Err(e) => return Err(Status::failed_precondition(e.to_string())),
         };
         Ok(Response::new(self.software_install(id).await?))
     }
@@ -5205,7 +5236,8 @@ impl OperatorApi {
                 // An Agent too old for a pinned install gets no record; the others still run.
                 Err(
                     software_installs::RequestError::NotFound
-                    | software_installs::RequestError::AgentTooOld,
+                    | software_installs::RequestError::AgentTooOld
+                    | software_installs::RequestError::AgentTooOldForWinget,
                 ) => {}
                 Err(e @ software_installs::RequestError::Invalid(_)) => {
                     return Err(Status::invalid_argument(e.to_string()))
@@ -5564,6 +5596,7 @@ mod tests {
             .unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let state_dir: std::path::PathBuf = releases.into();
         let api = OperatorApi {
             pool: pool.clone(),
             sessions: sessions.clone(),
@@ -5573,7 +5606,8 @@ mod tests {
             webhook_allow_private,
             public_url: public_url.map(str::to_string),
             webhook_tls,
-            releases: agent_updates::Releases::new(releases),
+            state_dir: state_dir.clone(),
+            releases: agent_updates::Releases::new(state_dir),
             login_limiter: Default::default(),
         };
         tokio::spawn(serve(
@@ -5991,6 +6025,7 @@ mod tests {
             webhook_allow_private: false,
             public_url: None,
             webhook_tls: webhooks::client_config(),
+            state_dir: "/nonexistent".into(),
             releases: agent_updates::Releases::new("/nonexistent"),
             login_limiter: Default::default(),
         };
@@ -6058,6 +6093,7 @@ mod tests {
             webhook_allow_private: false,
             public_url: None,
             webhook_tls: webhooks::client_config(),
+            state_dir: "/nonexistent".into(),
             releases: agent_updates::Releases::new("/nonexistent"),
             login_limiter: Default::default(),
         };
@@ -8759,6 +8795,233 @@ mod tests {
             tonic::Code::PermissionDenied
         );
         assert_eq!(software_install_count(&pool).await, 0);
+    }
+
+    /// A Server holding a winget bundle in `dir`.
+    async fn start_with_bundle(
+        pool: PgPool,
+        dir: &std::path::Path,
+    ) -> (OperatorServiceClient<Channel>, PgPool, Arc<Sessions>) {
+        crate::winget_bundle::tests::store_bundle(dir);
+        start_full(pool, None, webhooks::client_config(), false, dir).await
+    }
+
+    fn bootstrap(ep: Uuid, token: &str) -> Request<BootstrapWingetRequest> {
+        authed(
+            BootstrapWingetRequest {
+                endpoint_id: ep.to_string(),
+            },
+            token,
+        )
+    }
+
+    #[sqlx::test]
+    async fn install_winget_refusals_send_nothing(pool: PgPool) {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut client, pool, sessions) = start_with_bundle(pool, dir.path()).await;
+        let token = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let eps = env_and_endpoints(&pool, &["off", "lin", "old", "busy", "installing"]).await;
+        for ep in &eps {
+            set_os_family(&pool, *ep, "windows").await;
+        }
+        set_os_family(&pool, eps[1], "linux").await;
+        let mut receivers = Vec::new();
+        for (ep, protocol) in eps[1..].iter().zip([14, 13, 14, 14]) {
+            let (tx, rx) = tokio::sync::mpsc::channel(8);
+            receivers.push((rx, sessions.register(*ep, tx, protocol)));
+        }
+        sqlx::query(
+            "INSERT INTO update_installs (id, endpoint_id, endpoint_hostname, operator_username,
+                                          selection, reboot, status)
+             VALUES ($1, $2, 'busy', 'x', 1, 1, 2)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(eps[3])
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO software_installs (id, endpoint_id, endpoint_hostname, operator_username,
+                                            status)
+             VALUES ($1, $2, 'installing', 'x', $3)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(eps[4])
+        .bind(SoftwareInstallStatus::Running as i16)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        for (ep, expected) in [
+            (eps[0], SoftwareInstallStatus::SkippedOffline),
+            (eps[1], SoftwareInstallStatus::NotAvailable),
+            (eps[3], SoftwareInstallStatus::RejectedBusy),
+            (eps[4], SoftwareInstallStatus::RejectedBusy),
+        ] {
+            let r = client
+                .bootstrap_winget(bootstrap(ep, &token))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(r.status, expected as i32);
+            assert_eq!(r.ids, ["winget"]);
+        }
+        let old = client
+            .bootstrap_winget(bootstrap(eps[2], &token))
+            .await
+            .unwrap_err();
+        assert_eq!(old.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(old.message(), "Agent too old for Install winget");
+        // The same Agent, at protocol 13, is still sent a catalog search.
+        windows_with_software_updates(&pool, eps[2], &[]).await;
+        let search = tokio::spawn({
+            let mut client = client.clone();
+            let ask = catalog_ask(eps[2], "git", &token);
+            async move { client.search_software_catalog(ask).await }
+        });
+        let sent = tokio::time::timeout(std::time::Duration::from_secs(10), receivers[1].0.recv())
+            .await
+            .expect("a search")
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            sent.message,
+            Some(server_message::Message::CatalogSearchRequest(_))
+        ));
+        search.abort();
+
+        std::fs::remove_dir_all(dir.path().join("winget-bundle")).unwrap();
+        let none = client
+            .bootstrap_winget(bootstrap(eps[1], &token))
+            .await
+            .unwrap_err();
+        assert_eq!(none.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(
+            none.message(),
+            "no winget bundle on the Server; see doc/deploy.md"
+        );
+        assert_eq!(software_install_count(&pool).await, 5);
+        assert_eq!(software_install_audits(&pool).await, 0);
+        for (rx, _) in &mut receivers {
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[sqlx::test]
+    async fn install_winget_sends_the_bundle_and_leaves_no_hold_or_alert(pool: PgPool) {
+        use valencermm_proto::common::v1::{
+            SoftwareInstallOutcome, SoftwareInstallResult, SoftwareInstallResultKind,
+            SoftwareUpdates,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (mut client, pool, sessions) = start_with_bundle(pool, dir.path()).await;
+        let token = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let eps = env_and_endpoints(&pool, &["w"]).await;
+        // No winget: the Software updates are not available.
+        set_os_family(&pool, eps[0], "windows").await;
+        sqlx::query("UPDATE endpoints SET software_updates_state = 1 WHERE id = $1")
+            .bind(eps[0])
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let _online = sessions.register(eps[0], tx, 14);
+
+        operators::add_operator(&pool, "bob", PASSWORD, "bob@example.com")
+            .await
+            .unwrap();
+        let bob = login(&mut client, "bob", PASSWORD).await.unwrap();
+        assert_eq!(
+            code(client.bootstrap_winget(bootstrap(eps[0], &bob)).await),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(software_install_count(&pool).await, 0);
+
+        let record = client
+            .bootstrap_winget(bootstrap(eps[0], &token))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(record.status, SoftwareInstallStatus::Running as i32);
+        assert_eq!(record.action, SoftwareInstallAction::BootstrapWinget as i32);
+        let Some(server_message::Message::SoftwareInstall(sent)) =
+            rx.try_recv().unwrap().unwrap().message
+        else {
+            panic!("expected SoftwareInstall");
+        };
+        assert_eq!(sent.action(), SoftwareInstallAction::BootstrapWinget);
+        assert_eq!(sent.ids, ["winget"]);
+        assert_eq!(sent.bundle.len(), 4);
+        assert!(sent
+            .bundle
+            .iter()
+            .all(|f| f.size == f.name.len() as u64 && f.sha256.len() == 64));
+        let detail: serde_json::Value =
+            sqlx::query_scalar("SELECT detail FROM audit_log WHERE action = 'install_software'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(detail["action"], "bootstrap_winget");
+        assert_eq!(detail["winget_release"], "v1.30.320");
+
+        // An open application removed Alert of that name stays untouched.
+        let outcome = SoftwareInstallOutcome {
+            id: record.id.clone(),
+            results: vec![SoftwareInstallResult {
+                winget_id: "winget".into(),
+                kind: SoftwareInstallResultKind::Installed as i32,
+                ..Default::default()
+            }],
+            finished_at: Some(ts(Utc::now())),
+            updates: Some(SoftwareUpdates {
+                state: SoftwareUpdatesState::Known as i32,
+                collected_at: Some(ts(Utc::now())),
+                items: Vec::new(),
+            }),
+            ..Default::default()
+        };
+        software_installs::record_outcome(&pool, eps[0], &outcome)
+            .await
+            .unwrap();
+        let (status, kind, removed, reinstalled, state): (i16, i32, Vec<String>, Vec<String>, i32) =
+            sqlx::query_as(
+                "SELECT s.status, (s.results->0->>'kind')::int, s.removed_ids, s.reinstalled_ids,
+                        e.software_updates_state
+                 FROM software_installs s JOIN endpoints e ON e.id = s.endpoint_id",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(status, SoftwareInstallStatus::Finished as i16);
+        assert_eq!(kind, SoftwareInstallResultKind::Installed as i32);
+        assert!(removed.is_empty() && reinstalled.is_empty());
+        assert_eq!(state, SoftwareUpdatesState::Known as i32);
+        let others: i64 = sqlx::query_scalar(
+            "SELECT (SELECT count(*) FROM holds) + (SELECT count(*) FROM software_install_holds)
+                    + (SELECT count(*) FROM alerts)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(others, 0);
+
+        // Action 3 is an install anywhere else.
+        let env = env_of(&pool, eps[0]).await;
+        windows_with_software_updates(&pool, eps[0], &["A.A"]).await;
+        let r = client
+            .install_software_on_environment(authed(
+                InstallSoftwareOnEnvironmentRequest {
+                    environment_id: env.to_string(),
+                    ids: vec!["A.A".into()],
+                    action: SoftwareInstallAction::BootstrapWinget as i32,
+                    ..Default::default()
+                },
+                &token,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(r.installs[0].action, SoftwareInstallAction::Install as i32);
     }
 
     #[sqlx::test]

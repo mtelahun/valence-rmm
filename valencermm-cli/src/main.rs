@@ -202,6 +202,16 @@ enum AlertCmd {
 
 #[derive(Subcommand)]
 enum SoftwareCmd {
+    /// Install winget on one Windows Endpoint from the release the Server holds (`valencermm-server
+    /// winget-bundle fetch`). Windows 10 1809 or later, and Windows Server 2022 or later with a
+    /// desktop. A winget at 1.11.510 or later is left as it is. Never reboots.
+    BootstrapWinget {
+        /// Endpoint id or hostname.
+        endpoint: String,
+        /// Wait for the result; exit 0 only when winget was installed or is already there.
+        #[arg(long)]
+        wait: bool,
+    },
     /// Find Endpoints with software whose name contains this (any case).
     Search {
         name: String,
@@ -2035,6 +2045,27 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     r.id
                 );
             }
+            if !wait || !software_install_accepted(&r) {
+                println!("{}", render_software_install(&r, json));
+                return Ok(if software_install_accepted(&r) {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                });
+            }
+            return wait_for_software_install(&mut api, r.id, json).await;
+        }
+        Cmd::Software {
+            command: SoftwareCmd::BootstrapWinget { endpoint, wait },
+        } => {
+            let mut api = Api::from_saved().await?;
+            let endpoint_id = endpoint_by_ref(&mut api, &endpoint).await?.id;
+            let r = api
+                .client
+                .bootstrap_winget(api.req(BootstrapWingetRequest { endpoint_id }))
+                .await
+                .map_err(status)?
+                .into_inner();
             if !wait || !software_install_accepted(&r) {
                 println!("{}", render_software_install(&r, json));
                 return Ok(if software_install_accepted(&r) {
@@ -4397,6 +4428,20 @@ mod tests {
         assert!(!ok(&["--match", "curl*"]));
         assert!(!ok(&["--winget-id", "Foo.Bar", "--os", "apt"]));
         assert!(!ok(&["--winget-id", "Foo.Bar", "--match", "x"]));
+    }
+
+    #[test]
+    fn software_bootstrap_winget_parses_one_endpoint() {
+        let ok = |args: &[&str]| {
+            let mut v = vec!["valencermm", "software", "bootstrap-winget"];
+            v.extend(args);
+            Cli::try_parse_from(v).is_ok()
+        };
+        assert!(ok(&["web-01"]));
+        assert!(ok(&["web-01", "--wait"]));
+        assert!(!ok(&[]));
+        assert!(!ok(&["web-01", "web-02"]));
+        assert!(!ok(&["--environment", "prod"]));
     }
 
     #[test]

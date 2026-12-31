@@ -93,6 +93,18 @@ Sign-in failures are limited: 5 per username from one IP address, or 20 from one
 
 An Agent update is downloaded from the Server over the Agent's mutual-TLS connection. The Agent checks the size and SHA-256 the Server sent, and that the new binary reports the expected version, before swapping it in. The Server can only offer binaries an Admin placed in its Agent releases folder.
 
+### Install winget
+
+Anyone who may install software on an Endpoint can have Microsoft's App Installer provisioned there
+for the whole machine, as SYSTEM. The Server reaches GitHub only when an admin of the host runs
+`valencermm-server winget-bundle fetch`, and whoever runs it picks the release, only from
+`microsoft/winget-cli`. Releases other than `v1.30.320` have not been tested with ValenceRMM. The
+release is stored in the state directory, and the Server gives its files only to the Agent of an
+Endpoint with a running Install winget. The Server checks the SHA-256s published for the App
+Installer package and the dependencies, which come from the same release as the files; the license
+and the dependency list have none published. The Agent checks the files against the Server's
+SHA-256s and, before installing anything, that Microsoft signed App Installer and every dependency.
+
 ### Webhooks and email
 
 Webhook URLs must be `https`. Before each post the Server resolves the host and refuses private, loopback, link-local and similar addresses (unless started with `--webhook-allow-private-addresses`), then connects to the address it checked. `json` posts are signed with HMAC-SHA256 ([Notifications](guide/notifications.md#verifying-json-posts)). Webhook URLs and secrets are never logged. Email goes through the SMTP server you configure, over STARTTLS or TLS if you choose it.

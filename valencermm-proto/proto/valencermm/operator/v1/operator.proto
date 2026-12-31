@@ -180,6 +180,10 @@ service OperatorService {
   // available, busy, nothing to install) are returned as a record in that state. Needs the same
   // right as InstallUpdates. INVALID_ARGUMENT for a bad id list.
   rpc InstallSoftware(InstallSoftwareRequest) returns (SoftwareInstallRecord);
+  // Installs winget on one Windows Endpoint from the release the Server holds. Needs the same right
+  // as InstallSoftware. Refusals (Offline, not Windows, busy) are returned as a record in that
+  // state; FAILED_PRECONDITION without a release on the Server or for an older Agent.
+  rpc BootstrapWinget(BootstrapWingetRequest) returns (SoftwareInstallRecord);
   // Searches the winget catalog live on one Windows Endpoint; nothing is stored or audited.
   // Needs the same right as InstallSoftware. INVALID_ARGUMENT for a bad query,
   // FAILED_PRECONDITION when not Windows, without winget or with an old Agent, UNAVAILABLE when
@@ -1317,6 +1321,10 @@ message ListUpdateInstallsResponse {
 }
 
 // --- Software Installs ---
+
+message BootstrapWingetRequest {
+  string endpoint_id = 1;
+}
 
 message InstallSoftwareRequest {
   string endpoint_id = 1;
