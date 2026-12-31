@@ -5,7 +5,7 @@ import { Interpreter, RebootPolicy, RebootRequired, RequiredApplicationState, Se
 import { AgentUpdateStatus, BehindReason, CommandStatus, ComplianceState, ConsoleTakeoverState, HoldOs, PrivateDesktopState, RemoteShellState, ScheduledRunState, SoftwareInstallStatus, UpdateInstallRebootState, UpdateInstallStatus, type AgentRelease, type CommandRecord, type Endpoint, type Environment, type Hold, type ScheduledWindow, type ListPendingUpdatesResponse, type ListSoftwareUpdatesResponse, type SearchSoftwareCatalogResponse, type SoftwareInstallRecord, type UpdateInstallRecord } from "./gen/valencermm/operator/v1/operator_pb";
 import { all, api, COMPLIANCE_LABELS, message, needsLogin, PERCENT_ERROR, SCHEDULED_RUN_LABELS, THRESHOLD_ERROR, thresholdMinutes, thresholdPercent, when } from "./api";
 import { pickPackage } from "./catalog";
-import { wingetConfirmText, wingetDisabledReason, wingetFinished, wingetNote } from "./winget";
+import { wingetConfirmText, wingetDisabledReason, wingetFinished, wingetNote, wingetRefused } from "./winget";
 
 // British: "a, b and c", without a comma before the "and".
 const LIST = new Intl.ListFormat("en-GB");
@@ -1120,6 +1120,7 @@ function SoftwareUpdates({ id, linux, result, winget, idle, required, reload, in
 function WingetNote({ endpoint, text, install, softwareRunning, requested, failed }: { endpoint: Endpoint; text: string; install: boolean; softwareRunning: boolean; requested: (installId: string) => void; failed: (e: unknown) => void }) {
   const id = endpoint.id;
   const [updateUnfinished, setUpdateUnfinished] = useState(false);
+  const [refusals, setRefusals] = useState(0); // Bumped to reload the Update Installs at once.
   const [sending, setSending] = useState(false);
   const [error, setError] = useState("");
 
@@ -1132,12 +1133,11 @@ function WingetNote({ endpoint, text, install, softwareRunning, requested, faile
         .catch(failed);
     };
     load();
-    if (!updateUnfinished) return;
-    const timer = setInterval(load, 5000);
+    const timer = setInterval(load, updateUnfinished ? 5000 : 30_000); // A scheduled one can start at any time.
     return () => {
       clearInterval(timer);
     };
-  }, [id, install, updateUnfinished]);
+  }, [id, install, updateUnfinished, refusals]);
 
   async function installWinget() {
     if (!confirm(wingetConfirmText(endpoint.hostname))) return;
@@ -1146,6 +1146,10 @@ function WingetNote({ endpoint, text, install, softwareRunning, requested, faile
     try {
       const record = await api.bootstrapWinget({ endpointId: id });
       requested(record.id);
+      if (wingetRefused(record.status)) {
+        setError(SOFTWARE_INSTALL_STATE[record.status]);
+        setRefusals((n) => n + 1);
+      }
     } catch (err) {
       if (needsLogin(err)) failed(err);
       else setError(message(err));

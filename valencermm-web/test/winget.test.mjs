@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { wingetConfirmText, wingetDisabledReason, wingetFinished, wingetNote } from "../src/winget.ts";
+import { wingetConfirmText, wingetDisabledReason, wingetFinished, wingetNote, wingetRefused } from "../src/winget.ts";
 
 const [MISSING, TOO_OLD, NEW_ENOUGH] = [1, 2, 3];
 const setup = (state, supported) => ({ state, supported, version: state === MISSING ? "" : "1.10.0" });
@@ -31,6 +31,12 @@ test("the button is disabled with a reason while the Server would refuse", () =>
 
 test("the confirmation names the action and the Endpoint", () => {
   assert.equal(wingetConfirmText("PC-7"), "Install winget on PC-7?");
+});
+
+test("a record the Server refused is told from one it sent", () => {
+  const [RUNNING, FINISHED, SKIPPED_OFFLINE, NOT_AVAILABLE, REJECTED_BUSY] = [1, 2, 3, 4, 5];
+  for (const status of [SKIPPED_OFFLINE, NOT_AVAILABLE, REJECTED_BUSY]) assert.equal(wingetRefused(status), true);
+  for (const status of [RUNNING, FINISHED]) assert.equal(wingetRefused(status), false);
 });
 
 test("an Install winget finishing is noticed once, also when first seen finished", () => {
