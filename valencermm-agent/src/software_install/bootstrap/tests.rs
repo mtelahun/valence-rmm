@@ -1,11 +1,5 @@
 use std::sync::Mutex;
 
-use prost::Message as _;
-use valencermm_proto::common::v1::{
-    SoftwareInstallAction, SoftwareInstallOutcome, SoftwareInstallRequest,
-};
-
-use super::super::{run_task, SoftwareInstaller};
 use super::*;
 
 /// The release's own file.
@@ -15,8 +9,6 @@ const MSIXBUNDLE: &str = "Microsoft.DesktopAppInstaller_8wekyb3d8bbwe.msixbundle
 /// As `Get-AuthenticodeSignature` reported it.
 const SUBJECT: &str =
     "CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US";
-const ID: &str = "0198c0de-0000-7000-8000-000000000001";
-
 struct Fake {
     installation: (&'static str, u32),
     /// What `winget --version` says, one per call.
@@ -303,57 +295,69 @@ async fn failure_timeout_and_cancel_have_their_kinds() {
     assert!(!fake.provisioned());
 }
 
-fn outcome(dir: &Path) -> SoftwareInstallOutcome {
-    let bytes = std::fs::read(dir.join("outcome.bin")).unwrap();
-    SoftwareInstallOutcome::decode(bytes.as_slice()).unwrap()
-}
-
-/// Off Windows there is no PowerShell to unpack with: the task fails, and leaves no files.
+/// The whole task and request, where nothing of Windows can run.
 #[cfg(not(windows))]
-#[tokio::test]
-async fn the_task_removes_the_files_after_it() {
-    let state = tempfile::tempdir().unwrap();
-    let task = state.path().join(format!("software-install-{ID}"));
-    downloaded(&task, JSON);
-    let request = serde_json::json!({"id": ID, "ids": ["winget"], "bootstrap": true});
-    std::fs::write(task.join("request.json"), request.to_string()).unwrap();
-    for (cancelled, kind) in [(false, Kind::Failed), (true, Kind::Cancelled)] {
+mod off_windows {
+    use prost::Message as _;
+    use valencermm_proto::common::v1::{
+        SoftwareInstallAction, SoftwareInstallOutcome, SoftwareInstallRequest,
+    };
+
+    use super::super::super::{run_task, SoftwareInstaller};
+    use super::*;
+
+    const ID: &str = "0198c0de-0000-7000-8000-000000000001";
+
+    fn outcome(dir: &Path) -> SoftwareInstallOutcome {
+        let bytes = std::fs::read(dir.join("outcome.bin")).unwrap();
+        SoftwareInstallOutcome::decode(bytes.as_slice()).unwrap()
+    }
+
+    /// There is no PowerShell to unpack with: the task fails, and leaves no files.
+    #[tokio::test]
+    async fn the_task_removes_the_files_after_it() {
+        let state = tempfile::tempdir().unwrap();
+        let task = state.path().join(format!("software-install-{ID}"));
         downloaded(&task, JSON);
-        let _ = std::fs::remove_file(task.join("outcome.bin"));
-        let _ = std::fs::remove_file(task.join("results.jsonl"));
-        if cancelled {
-            std::fs::write(cancel_marker(&task), "").unwrap();
+        let request = serde_json::json!({"id": ID, "ids": ["winget"], "bootstrap": true});
+        std::fs::write(task.join("request.json"), request.to_string()).unwrap();
+        for (cancelled, kind) in [(false, Kind::Failed), (true, Kind::Cancelled)] {
+            downloaded(&task, JSON);
+            let _ = std::fs::remove_file(task.join("outcome.bin"));
+            let _ = std::fs::remove_file(task.join("results.jsonl"));
+            if cancelled {
+                std::fs::write(cancel_marker(&task), "").unwrap();
+            }
+            run_task(state.path(), ID).await.unwrap();
+            let results = outcome(&task).results;
+            assert_eq!(results[0].winget_id, "winget");
+            assert_eq!(results[0].kind(), kind);
+            assert!(!files_dir(&task).exists());
         }
-        run_task(state.path(), ID).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn another_os_fails_a_bootstrap_without_running_anything() {
+        let state = tempfile::tempdir().unwrap();
+        let installer = SoftwareInstaller::new(state.path());
+        let channel = Channel::from_static("http://[::1]:1").connect_lazy();
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        let request = SoftwareInstallRequest {
+            id: ID.into(),
+            ids: vec!["winget".into()],
+            action: SoftwareInstallAction::BootstrapWinget as i32,
+            version: None,
+            bundle: release(),
+        };
+        installer.accept(ID);
+        installer
+            .clone()
+            .bootstrap(request, tx, AgentServiceClient::new(channel))
+            .await;
+        let task = state.path().join(format!("software-install-{ID}"));
         let results = outcome(&task).results;
-        assert_eq!(results[0].winget_id, "winget");
-        assert_eq!(results[0].kind(), kind);
+        assert_eq!(results[0].kind(), Kind::Failed);
+        assert!(results[0].error_tail.contains("Windows"));
         assert!(!files_dir(&task).exists());
     }
-}
-
-#[cfg(not(windows))]
-#[tokio::test]
-async fn another_os_fails_a_bootstrap_without_running_anything() {
-    let state = tempfile::tempdir().unwrap();
-    let installer = SoftwareInstaller::new(state.path());
-    let channel = Channel::from_static("http://[::1]:1").connect_lazy();
-    let (tx, _rx) = tokio::sync::mpsc::channel(4);
-    let request = SoftwareInstallRequest {
-        id: ID.into(),
-        ids: vec!["winget".into()],
-        action: SoftwareInstallAction::BootstrapWinget as i32,
-        version: None,
-        bundle: release(),
-    };
-    installer.accept(ID);
-    installer
-        .clone()
-        .bootstrap(request, tx, AgentServiceClient::new(channel))
-        .await;
-    let task = state.path().join(format!("software-install-{ID}"));
-    let results = outcome(&task).results;
-    assert_eq!(results[0].kind(), Kind::Failed);
-    assert!(results[0].error_tail.contains("Windows"));
-    assert!(!files_dir(&task).exists());
 }

@@ -5,7 +5,7 @@ use super::*;
 
 const LICENSE: &str = "e53e159d00e04f729cc2180cffd1c02e_License1.xml";
 const OTHER_LICENSE: &str = "4df037184d634a28b13051a797a25a16_License1.xml";
-/// The release's own file.
+/// What the release's own file lists.
 const JSON: &str = r#"{"Dependencies":[{"Name":"Microsoft.VCLibs.140.00","Version":"14.0.33519.0"},{"Name":"Microsoft.VCLibs.140.00.UWPDesktop","Version":"14.0.33728.0"},{"Name":"Microsoft.WindowsAppRuntime.1.8","Version":"8000.616.304.0"}]}"#;
 
 /// Releases held in memory, keeping what was asked of them.
