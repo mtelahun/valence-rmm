@@ -369,6 +369,9 @@ async fn run_session(
             Some(agent_message::Message::ProcessList(list)) => {
                 sessions.complete_process_list(endpoint_id, list)
             }
+            Some(agent_message::Message::CatalogSearch(reply)) => {
+                sessions.complete_catalog_search(endpoint_id, reply)
+            }
             Some(agent_message::Message::CheckUpdatesDone(done)) => {
                 sessions.complete_check_updates(endpoint_id, done)
             }

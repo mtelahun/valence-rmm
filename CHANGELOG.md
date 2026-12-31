@@ -13,6 +13,9 @@
 
 ### Added
 
+- Search the winget catalog live on a Windows Endpoint, from **Search catalog** on its Software tab
+  or `valencermm software catalog`, and pick the id to install. It needs the Agent at this version.
+  See [the guide](doc/guide/software.md#search-catalog).
 - A Prompt before a Remote Shell starts: someone signed in must agree within 30 seconds. Off by
   default. Admins turn it on per Environment, and any Operator per Endpoint, which only an Admin
   can turn off again. Linux Endpoints cannot ask yet, so there a required Prompt refuses the shell

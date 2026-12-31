@@ -180,6 +180,11 @@ service OperatorService {
   // available, busy, nothing to install) are returned as a record in that state. Needs the same
   // right as InstallUpdates. INVALID_ARGUMENT for a bad id list.
   rpc InstallSoftware(InstallSoftwareRequest) returns (SoftwareInstallRecord);
+  // Searches the winget catalog live on one Windows Endpoint; nothing is stored or audited.
+  // Needs the same right as InstallSoftware. INVALID_ARGUMENT for a bad query,
+  // FAILED_PRECONDITION when not Windows, without winget or with an old Agent, UNAVAILABLE when
+  // Offline or winget failed, DEADLINE_EXCEEDED when the search timed out.
+  rpc SearchSoftwareCatalog(SearchSoftwareCatalogRequest) returns (SearchSoftwareCatalogResponse);
   // Runs one Software install (or uninstall, with `action`) per Endpoint of an Environment,
   // ordered by hostname then id. Each returned record's status is that Endpoint's outcome
   // (refusals are not errors). The ids are checked once before any Endpoint is touched:
@@ -1120,6 +1125,17 @@ message GetProcessListRequest {
 message GetProcessListResponse {
   repeated valencermm.common.v1.ProcessInfo processes = 1;
   google.protobuf.Timestamp received_at = 2;
+}
+
+message SearchSoftwareCatalogRequest {
+  string endpoint_id = 1;
+  // 2 to 64 characters of ASCII letters, digits, space and . - _ +, not starting with -.
+  string query = 2;
+}
+
+message SearchSoftwareCatalogResponse {
+  repeated valencermm.common.v1.CatalogPackage packages = 1;
+  bool more = 2;
 }
 
 message CheckUpdatesRequest {
