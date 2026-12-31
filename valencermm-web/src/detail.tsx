@@ -2,8 +2,9 @@ import { Fragment } from "preact";
 import { useEffect, useState } from "preact/hooks";
 import { timestampDate, timestampFromDate, type Timestamp } from "@bufbuild/protobuf/wkt";
 import { Interpreter, RebootPolicy, RebootRequired, RequiredApplicationState, ServiceStatus, SoftwareInstallAction, SoftwareInstallResultKind, SoftwareUpdatesState, UpdateResultStatus, UpdateSelection, type ProcessInfo, type Sample, type SoftwareInstallResult, type SoftwareItem } from "./gen/valencermm/common/v1/common_pb";
-import { AgentUpdateStatus, BehindReason, CommandStatus, ComplianceState, ConsoleTakeoverState, HoldOs, PrivateDesktopState, RemoteShellState, ScheduledRunState, SoftwareInstallStatus, UpdateInstallRebootState, UpdateInstallStatus, type AgentRelease, type CommandRecord, type Endpoint, type Environment, type Hold, type ScheduledWindow, type ListPendingUpdatesResponse, type ListSoftwareUpdatesResponse, type SoftwareInstallRecord, type UpdateInstallRecord } from "./gen/valencermm/operator/v1/operator_pb";
+import { AgentUpdateStatus, BehindReason, CommandStatus, ComplianceState, ConsoleTakeoverState, HoldOs, PrivateDesktopState, RemoteShellState, ScheduledRunState, SoftwareInstallStatus, UpdateInstallRebootState, UpdateInstallStatus, type AgentRelease, type CommandRecord, type Endpoint, type Environment, type Hold, type ScheduledWindow, type ListPendingUpdatesResponse, type ListSoftwareUpdatesResponse, type SearchSoftwareCatalogResponse, type SoftwareInstallRecord, type UpdateInstallRecord } from "./gen/valencermm/operator/v1/operator_pb";
 import { all, api, COMPLIANCE_LABELS, message, needsLogin, PERCENT_ERROR, SCHEDULED_RUN_LABELS, THRESHOLD_ERROR, thresholdMinutes, thresholdPercent, when } from "./api";
+import { pickPackage } from "./catalog";
 
 // British: "a, b and c", without a comma before the "and".
 const LIST = new Intl.ListFormat("en-GB");
@@ -934,6 +935,7 @@ function SoftwareUpdates({ id, linux, result, idle, required, reload, installed,
   const [checking, setChecking] = useState(false);
   const [checked, setChecked] = useState("");
   const [error, setError] = useState("");
+  const [searching, setSearching] = useState(false);
 
   async function request(req: { ids?: string[]; all?: boolean; action?: SoftwareInstallAction; version?: string; hold?: boolean }, done?: () => void) {
     setBusy(true);
@@ -1067,6 +1069,9 @@ function SoftwareUpdates({ id, linux, result, idle, required, reload, installed,
           </label>
           {!linux && (
             <>
+              <button type="button" class="link" aria-expanded={searching} onClick={() => setSearching(!searching)}>
+                Search catalog
+              </button>
               <label>
                 Version (optional){" "}
                 <input value={version} placeholder="install exactly this version" onInput={(e) => {
@@ -1083,6 +1088,18 @@ function SoftwareUpdates({ id, linux, result, idle, required, reload, installed,
           <button type="submit" disabled={busy || appIds.length === 0 || !!pinError}>{busy && !removing ? "Installing…" : "Install"}</button>
         </form>
       )}
+      {!linux && known && searching && (
+        <CatalogSearch
+          id={id}
+          failed={failed}
+          pick={(picked) => {
+            const form = pickPackage({ apps, version, hold }, picked);
+            setApps(form.apps);
+            setVersion(form.version);
+            setHold(form.hold);
+          }}
+        />
+      )}
       {known && (
         <form class="stack" onSubmit={submitRemovals}>
           <label>
@@ -1094,6 +1111,74 @@ function SoftwareUpdates({ id, linux, result, idle, required, reload, installed,
       )}
       {known && checked && <p class="muted">{checked}</p>}
       {known && error && <p class="error" role="alert">{error}</p>}
+    </>
+  );
+}
+
+/** A live search of the winget catalog on one Windows Endpoint; `pick` takes the chosen id. */
+function CatalogSearch({ id, pick, failed }: { id: string; pick: (id: string) => void; failed: (e: unknown) => void }) {
+  const [query, setQuery] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [found, setFound] = useState<SearchSoftwareCatalogResponse>();
+  const [error, setError] = useState("");
+
+  async function search(e: Event) {
+    e.preventDefault();
+    setBusy(true);
+    setError("");
+    setFound(undefined);
+    try {
+      setFound(await api.searchSoftwareCatalog({ endpointId: id, query }));
+    } catch (err) {
+      if (needsLogin(err)) failed(err);
+      else setError(message(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <>
+      <form class="stack" onSubmit={search}>
+        <label>
+          Search the winget catalog{" "}
+          <input type="search" value={query} maxLength={64} placeholder="name or id" onInput={(e) => setQuery(e.currentTarget.value)} />
+        </label>
+        <button type="submit" disabled={busy || !query}>Search</button>
+      </form>
+      <p class="muted" role="status">
+        {busy ? "Searching…" : found && found.packages.length === 0 ? "no results" : ""}
+        {found?.more && " more results, refine your search"}
+      </p>
+      {error && <p class="error" role="alert">{error}</p>}
+      {found && found.packages.length > 0 && (
+        <div class="scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>winget id</th>
+                <th>Name</th>
+                <th>Version</th>
+                <th>Source</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody>
+              {found.packages.map((p) => (
+                <tr key={p.id}>
+                  <td>{p.id}</td>
+                  <td>{p.name}</td>
+                  <td>{p.version}</td>
+                  <td>{p.source}</td>
+                  <td>
+                    <button type="button" aria-label={`Use ${p.id}`} onClick={() => pick(p.id)}>Use</button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
     </>
   );
 }
