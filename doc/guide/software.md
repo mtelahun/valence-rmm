@@ -148,7 +148,7 @@ The result is one of:
 - **not supported on this Windows version**: nothing was downloaded or changed.
 - **failed**, with the last error lines, or **timed out** (provisioning takes at most 10 minutes,
   the download at most 30).
-- **cancelled**: cancelled before provisioning started.
+- **cancelled**: cancelled before provisioning started. A download in progress stops at once.
 
 With `--wait` it exits 0 only for installed and already available.
 

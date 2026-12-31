@@ -173,11 +173,22 @@ pub(super) async fn prepare(
         return Some(result(Kind::AlreadyAvailable, String::new()));
     }
     let dir = files_dir(task_dir);
-    let download = download(source, &dir, bundle);
-    match tokio::time::timeout(DOWNLOAD_LIMIT, download).await {
-        Ok(Ok(())) => None,
-        Ok(Err(e)) => Some(failed(format!("{e:#}"))),
-        Err(_) => Some(failed("the download did not finish within 30 minutes")),
+    let download = tokio::time::timeout(DOWNLOAD_LIMIT, download(source, &dir, bundle));
+    // A cancel drops the download where it is.
+    tokio::select! {
+        done = download => match done {
+            Ok(Ok(())) => None,
+            Ok(Err(e)) => Some(failed(format!("{e:#}"))),
+            Err(_) => Some(failed("the download did not finish within 30 minutes")),
+        },
+        () = cancelled(task_dir) => Some(result(Kind::Cancelled, String::new())),
+    }
+}
+
+/// Returns once an Operator's cancel is written.
+async fn cancelled(task_dir: &Path) {
+    while !cancel_marker(task_dir).exists() {
+        tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
 

@@ -245,6 +245,33 @@ async fn a_release_with_two_licenses_or_none_is_not_provisioned() {
     }
 }
 
+/// A download that never ends.
+struct Stalled;
+
+impl Source for Stalled {
+    async fn fetch(&mut self, name: &str, _: u64, dest: &Path) -> anyhow::Result<()> {
+        std::fs::write(dest, name)?;
+        std::future::pending().await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cancel_stops_the_download_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake {
+        versions: Mutex::new(vec![None]),
+        ..Fake::new()
+    };
+    let started = Instant::now();
+    let (release, mut source) = (release(), Stalled);
+    let (done, ()) = tokio::join!(prepare(&fake, &mut source, dir.path(), &release), async {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        std::fs::write(cancel_marker(dir.path()), "").unwrap();
+    });
+    assert_eq!(done.unwrap().kind(), Kind::Cancelled);
+    assert!(started.elapsed() < Duration::from_secs(62));
+}
+
 /// Provisioning that never ends.
 struct Slow(Fake);
 
