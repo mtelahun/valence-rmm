@@ -28,7 +28,7 @@ The page has tabs:
 | **Scheduled patching** | The next Update window and the last scheduled run ([Patching](patching.md)) |
 | **Updates** | Pending Updates, Install, and the Update Install history |
 | **Alerts** | Alerts on or off, and this Endpoint's offline, CPU, memory and disk thresholds (empty uses the Environment's); see [Monitoring and alerts](monitoring-and-alerts.md) |
-| **Software** | Installed software, with a filter, and on Windows the Software updates ([Software](software.md)) |
+| **Software** | Installed software, with a filter, and on Windows and macOS the Software updates ([Software](software.md)) |
 
 Above the tabs, **Remote shell**, **Take over screen** ([Console Takeover](console-takeover.md)) and **Private desktop** open in a new tab. **Always ask the person first**, on Overview, makes all of them ask on this Endpoint; the Environment has [its own setting for takeovers](console-takeover.md#settings).
 
