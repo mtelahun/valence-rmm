@@ -1,6 +1,6 @@
 # Software
 
-What is installed on an Endpoint, and on Windows which of it has a newer version available, and installing or upgrading winget applications.
+What is installed on an Endpoint, on Windows and macOS which of it has a newer version available, and installing or upgrading winget applications.
 
 ## Installed software
 
@@ -23,7 +23,7 @@ The search matches any part of the name, in any case. Admins search every Enviro
 
 On Windows Endpoints the Agent asks winget (the Windows Package Manager) which installed applications have a newer version in the winget source, and reports the list: winget id, name, installed and available version. It checks every hour and sends the list when it changes. **Check now** on the Updates tab, or `valencermm updates check`, also re-checks it ([Patching](patching.md)).
 
-Only machine-wide applications from the winget source are listed. Applications pending longer than `software_behind_days` make the Endpoint Behind ([Compliance](patching.md#compliance)), and an application removed by an automatic install opens an [Alert](monitoring-and-alerts.md). To install or upgrade them, see below. Linux and macOS Endpoints have no Software updates.
+Only machine-wide applications from the winget source are listed. Applications pending longer than `software_behind_days` make the Endpoint Behind ([Compliance](patching.md#compliance)), and an application removed by an automatic install opens an [Alert](monitoring-and-alerts.md). To install or upgrade them, see below. Linux Endpoints have no Software updates; macOS Endpoints report Homebrew's, [below](#software-updates-on-macos).
 
 **Web UI:** the Endpoint's **Software** tab, above **Installed software**. It shows nothing until the Agent has reported. If the Endpoint has no winget, it says "winget not available on this Endpoint". **Check now** there re-checks the list.
 
@@ -35,11 +35,22 @@ valencermm software updates web-01
 
 It prints the winget id, name, installed and available version. If winget is not available it says so, and if nothing needs updating it prints "No Software updates.".
 
+### Software updates on macOS
+
+On a macOS Endpoint with [Homebrew](https://brew.sh), the Agent reports the outdated formulae and casks: id, name, installed and available version. It checks every hour and sends the list when it changes, and **Check now** re-checks it. At most once a day it first runs `brew update`; otherwise it works from what Homebrew already has. It runs `brew` as the account that owns Homebrew's files, never as root ([Security](../security.md#software-updates-on-macos)), and never installs Homebrew.
+
+- Homebrew must be where it installs itself: `/opt/homebrew` on Apple silicon, `/usr/local` on Intel. Without it, or if root owns it, the Software tab says "Homebrew not available on this Endpoint" (`valencermm software updates` says the same).
+- A failed check (`brew` busy, an error, or more than 5 minutes) keeps the last list.
+- Left out: casks that update themselves, and pinned formulae and casks.
+- A formula from a third-party tap is listed by its full name, such as `azure/bicep/bicep`. If an outdated formula and an outdated cask share a name, the cask is listed with its tap in front, such as `homebrew/cask/docker`.
+
+The list is only reported: there is no installing, upgrading, uninstalling or holding of Homebrew software yet, no **Upgrade on these Endpoints**, and nothing on it makes an Endpoint Behind.
+
 ### Search Software updates across Endpoints
 
 Find which Endpoints have an update for an application, from the lists the Agents last reported. Nothing is sent to the Endpoints.
 
-**Web UI:** **Software** in the top bar, then **Software updates** (the other choice is **Installed software**). Type part of a winget id or name, in any case, or leave it empty for every application. Optionally pick an Environment. Tick **Group by application** for one row per application with the number of Endpoints and the newest available version, newest first; otherwise there is one row per Endpoint and application. **Load more** shows further rows.
+**Web UI:** **Software** in the top bar, then **Software updates** (the other choice is **Installed software**). Type part of an id or name, in any case, or leave it empty for every application. Optionally pick an Environment. Tick **Group by application** for one row per application with the number of Endpoints and the newest available version, newest first; otherwise there is one row per Endpoint and application. **Load more** shows further rows.
 
 With **Group by application**, each row has an **Upgrade on these Endpoints** button. It asks first, for example "Upgrade Git.Git on 37 Endpoints?", then starts one Software install of that id on exactly the Endpoints the search found, without searching again, and lists each Endpoint with its outcome. **Back to results** returns to the search. The outcomes are explained in [Upgrade an application everywhere it is behind](#upgrade-an-application-everywhere-it-is-behind).
 
@@ -53,9 +64,9 @@ valencermm software search git --updates --by-application     # one row per appl
 valencermm software search "" --updates --environment lab    # empty text matches everything
 ```
 
-The table shows hostname, Environment, winget id, name, installed -> available version and when the Endpoint reported. Grouped, it shows winget id, name, Endpoints and the newest available version. Admins search every Environment; other Operators only their own.
+The table shows hostname, Environment, id, name, installed -> available version and when the Endpoint reported. Grouped, it shows id, name, Endpoints and the newest available version; winget and Homebrew software are never grouped together. Admins search every Environment; other Operators only their own.
 
-The last line says how many Endpoints were left out because they have no known list: not Windows, no winget, or never reported. An Endpoint that reported an empty list is not counted. The count ignores the search text.
+The last line says how many Endpoints were left out because they have no known list: no winget or Homebrew, or never reported. An Endpoint that reported an empty list is not counted. The count ignores the search text.
 
 ## Install or upgrade software
 
@@ -299,7 +310,7 @@ valencermm software install --upgrade Git.Git --environment prod   # in one Envi
 valencermm software install --upgrade Git.Git --everywhere         # in every Environment you can access
 ```
 
-`--upgrade` takes one exact winget id (upper and lower case matter) and either `--environment` or `--everywhere`. It picks the Endpoints whose last reported list has that id, and starts without asking. It cannot be combined with other ids, `--all` or `--wait`. If no Endpoint you can access lists the id, it says so. A Server too old for `--upgrade` refuses and starts nothing.
+`--upgrade` takes one exact winget id (upper and lower case matter) and either `--environment` or `--everywhere`. It picks the Endpoints whose last reported winget list has that id, and starts without asking. It cannot be combined with other ids, `--all` or `--wait`. If no Endpoint you can access lists the id, it says so. A Server too old for `--upgrade` refuses and starts nothing.
 
 The outcomes are the same as for [Install across an Environment](#install-across-an-environment), with the same table and exit code, and:
 

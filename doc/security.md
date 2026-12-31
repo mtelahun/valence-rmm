@@ -32,6 +32,10 @@ After Hello, an Agent at protocol 7 or later sends one install report per Sessio
 
 The Server never waits for an Agent to take a Command, a process list request, an update check request, an install, a cancel or an Agent update: when the connection has no room for the message, it is handled as if the Endpoint were Offline. Outcome acknowledgements are never waited for either: one that does not fit is dropped and sent again on the Agent's resend. A Session whose connection stays full for longer than the silence limit is ended, like a silent one, also when the Agent keeps sending. One Agent that stays connected but stops reading cannot hold up work for the others.
 
+### Software updates on macOS
+
+To list [Homebrew Software updates](guide/software.md#software-updates-on-macos), the Agent, which runs as root, runs `brew` through `sudo` as the account that owns the Homebrew repository (`/opt/homebrew` on Apple silicon, `/usr/local/Homebrew` on Intel), about once an hour and on Check now. It runs no Homebrew file as root, gives no password and does not run `brew` at all if root owns the repository. Whoever can write those files (normally the person who installed Homebrew) decides what runs as that account. What `brew` prints is only reported: none of it becomes a command or an argument.
+
 ### Remote Shells
 
 A Remote Shell is an interactive shell as root or SYSTEM, opened from the web UI by an Operator who may run Commands on the Endpoint. Nothing on the Endpoint listens for it: the Server asks over the open connection, and the Agent opens a second one, which the Server accepts only with that Endpoint's certificate.

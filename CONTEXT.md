@@ -147,7 +147,7 @@ The packages (dpkg, rpm) or applications (Windows uninstall registry, macOS Appl
 _Avoid_: Programs, apps (as the general term)
 
 **Software update**:
-A newer version of an installed application that a package source (winget) offers for an Endpoint, known by its winget id; only machine-wide applications from the winget source count. Not an Update: Updates are the operating system's own. Kept apart from Installed software, without matching the two; the Server keeps only the latest list.
+A newer version of an installed application that a package manager offers for an Endpoint: on Windows winget, by winget id and only for machine-wide applications from the winget source; on macOS Homebrew, by formula or cask name, reported only. Not an Update: Updates are the operating system's own. Kept apart from Installed software, without matching the two; the Server keeps only the latest list.
 _Avoid_: Update (alone), patch, package
 
 **Required application**:
