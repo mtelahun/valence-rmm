@@ -26,6 +26,8 @@ use crate::sessions::Sessions;
 use crate::update_installs::busy_with_update_install;
 use crate::winget_bundle;
 
+/// The first Agent protocol version that answers a winget catalog search.
+pub const CATALOG_SEARCH_PROTOCOL_VERSION: u32 = 13;
 /// The first Agent protocol version that can cancel a Software install.
 pub const CANCEL_PROTOCOL_VERSION: u32 = 5;
 /// The first Agent protocol version that knows uninstall; an older one would install the ids.
@@ -37,7 +39,7 @@ pub const LINUX_INSTALL_PROTOCOL_VERSION: u32 = 9;
 /// version and install whatever winget picks.
 pub const PINNED_PROTOCOL_VERSION: u32 = 8;
 /// The first that knows Install winget; an older one would run `winget install winget`.
-pub const BOOTSTRAP_WINGET_PROTOCOL_VERSION: u32 = 13;
+pub const BOOTSTRAP_WINGET_PROTOCOL_VERSION: u32 = 14;
 const MAX_IDS: usize = 50;
 const MAX_VERSION_LEN: usize = 64;
 const MAX_ID_LEN: usize = 128;

@@ -83,6 +83,7 @@ message AgentMessage {
     // The latest check of the Environment's Required applications (winget); sent with each
     // Inventory check and on Check now, only when the list is not empty.
     valencermm.common.v1.RequiredApplications required_applications = 18;
+    CatalogSearchReply catalog_search = 19;
   }
 }
 
@@ -117,6 +118,24 @@ message ProcessList {
   repeated valencermm.common.v1.ProcessInfo processes = 2;
 }
 
+message CatalogSearchReply {
+  string request_id = 1;
+  repeated valencermm.common.v1.CatalogPackage rows = 2;
+  // The source had more matches than these.
+  bool more = 3;
+  CatalogSearchOutcome outcome = 4;
+  // Why it failed; empty for the other outcomes.
+  string reason = 5;
+}
+
+enum CatalogSearchOutcome {
+  CATALOG_SEARCH_OUTCOME_UNSPECIFIED = 0;
+  CATALOG_SEARCH_OUTCOME_OK = 1;
+  CATALOG_SEARCH_OUTCOME_TIMED_OUT = 2;
+  CATALOG_SEARCH_OUTCOME_FAILED = 3;
+  CATALOG_SEARCH_OUTCOME_NOT_AVAILABLE = 4;
+}
+
 // The Update Install's package manager unit has started.
 message UpdateInstallStarted {
   string id = 1;
@@ -141,6 +160,7 @@ message ServerMessage {
     SoftwareInstallCancel software_install_cancel = 10;
     RemoteShellRequest remote_shell = 11;
     RemoteDesktopRequest remote_desktop = 12;
+    CatalogSearchRequest catalog_search_request = 13;
   }
 }
 
@@ -324,6 +344,12 @@ message HelloAck {
 
 message ProcessListRequest {
   string request_id = 1;
+}
+
+// Search the winget catalog. The Agent answers with a CatalogSearchReply.
+message CatalogSearchRequest {
+  string request_id = 1;
+  string query = 2;
 }
 
 // Check now: refresh package metadata and re-check. The Agent answers with Inventory and

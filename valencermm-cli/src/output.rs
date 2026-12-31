@@ -5,9 +5,9 @@ use valencermm_proto::common::v1::{
 };
 use valencermm_proto::operator::v1::{
     Alert, Endpoint, Environment, InstalledSoftwareMatch, ListInstalledSoftwareResponse,
-    ListPendingUpdatesResponse, ListSoftwareUpdatesResponse, Notification, SoftwareInstallRecord,
-    SoftwareInstallStatus, SoftwareUpdateGroup, SoftwareUpdateMatch, UpgradeSoftwareResponse,
-    VersionCount,
+    ListPendingUpdatesResponse, ListSoftwareUpdatesResponse, Notification,
+    SearchSoftwareCatalogResponse, SoftwareInstallRecord, SoftwareInstallStatus,
+    SoftwareUpdateGroup, SoftwareUpdateMatch, UpgradeSoftwareResponse, VersionCount,
 };
 
 pub struct Table {
@@ -380,6 +380,33 @@ pub fn left_out_line(n: u32) -> String {
     format!("{n} Endpoint(s) left out: no known Software updates list (not Windows, no winget, or never reported).")
 }
 
+/// What a winget catalog search found on an Endpoint.
+pub fn render_catalog(r: &SearchSoftwareCatalogResponse, json: bool) -> String {
+    let mut t = Table::new(&["id", "name", "version", "source"]);
+    for p in &r.packages {
+        t.row(vec![
+            safe(&p.id),
+            safe(&p.name),
+            safe(&p.version),
+            safe(&p.source),
+        ]);
+    }
+    if json {
+        let packages: Value = serde_json::from_str(&t.render(true)).expect("rendered JSON parses");
+        let out = serde_json::json!({ "packages": packages, "more": r.more });
+        return serde_json::to_string_pretty(&out).expect("values serialize");
+    }
+    let mut out = if r.packages.is_empty() {
+        "no results".to_owned()
+    } else {
+        t.render(false)
+    };
+    if r.more {
+        out.push_str("\nmore results, refine your search");
+    }
+    out
+}
+
 /// The Software updates winget reported; a never-reported list or an Endpoint without winget
 /// says so.
 pub fn render_software_updates(r: &ListSoftwareUpdatesResponse, json: bool) -> String {
@@ -728,6 +755,24 @@ mod tests {
         assert_eq!(t.render(false), "name    last seen\nweb-01  now\ndb      -");
         let json: Value = serde_json::from_str(&t.render(true)).unwrap();
         assert_eq!(json[0]["last_seen"], "now");
+    }
+
+    #[test]
+    fn catalog_rows_are_printed_without_control_characters() {
+        let mut r = SearchSoftwareCatalogResponse::default();
+        assert_eq!(render_catalog(&r, false), "no results");
+        r.packages
+            .push(valencermm_proto::common::v1::CatalogPackage {
+                id: "Git.Git".into(),
+                name: "G\x1bit".into(),
+                version: "2.0".into(),
+                source: "winget".into(),
+            });
+        r.more = true;
+        let text = render_catalog(&r, false);
+        assert!(!text.contains('\x1b'));
+        assert!(text.contains("Git.Git  Git   2.0      winget"), "{text}");
+        assert!(text.ends_with("\nmore results, refine your search"));
     }
 
     #[test]

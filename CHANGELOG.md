@@ -13,9 +13,12 @@
 
 ### Added
 
+- Search the winget catalog live on a Windows Endpoint, from **Search catalog** on its Software tab
+  or `valencermm software catalog`, and pick the id to install. It needs the Agent at this version.
+  See [the guide](doc/guide/software.md#search-catalog).
 - Install winget on a Windows Endpoint that lacks it, with `valencermm software
   bootstrap-winget`, from a release that `valencermm-server winget-bundle fetch` keeps on the
-  Server. Needs the Agent at this version. Agent protocol 13. See
+  Server. Needs the Agent at this version. Agent protocol 14. See
   [the guide](doc/guide/software.md#install-winget).
 - A Prompt before a Remote Shell starts: someone signed in must agree within 30 seconds. Off by
   default. Admins turn it on per Environment, and any Operator per Endpoint, which only an Admin

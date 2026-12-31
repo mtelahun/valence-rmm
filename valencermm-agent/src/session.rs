@@ -28,6 +28,7 @@ use crate::software_install::SoftwareInstaller;
 use crate::state::Paired;
 use crate::telemetry;
 use crate::update_install::{self, Installer};
+use crate::winget;
 
 /// Sent in Hello; the Server refuses Agents below its minimum.
 /// 3: says its target in Hello and can update itself.
@@ -40,8 +41,9 @@ use crate::update_install::{self, Installer};
 /// 10: can run a Remote Shell, if its Hello says so.
 /// 11: can ask before remote control, and do a Console Takeover, if its Hello says so.
 /// 12: knows Private Desktop requests; does them if its Hello says so.
-/// 13: can install winget from the release the Server holds.
-pub const PROTOCOL_VERSION: u32 = 13;
+/// 13: can search the winget catalog.
+/// 14: can install winget from the release the Server holds.
+pub const PROTOCOL_VERSION: u32 = 14;
 /// Renew the certificate when it expires within this window.
 pub const RENEW_WITHIN: Duration = Duration::from_secs(30 * 86_400);
 const RENEW_CHECK_EVERY: Duration = Duration::from_secs(86_400);
@@ -247,6 +249,15 @@ pub async fn session_once(
                             };
                             let list = ProcessList { request_id: req.request_id, processes };
                             let _ = tx.send(message(agent_message::Message::ProcessList(list))).await;
+                        });
+                    }
+                    // Runs apart from the installs, which it neither waits for nor delays.
+                    Some(server_message::Message::CatalogSearchRequest(req)) => {
+                        let tx = tx.clone();
+                        tokio::spawn(async move {
+                            let mut reply = winget::search(winget::locate().as_deref(), &req.query, winget::SEARCH_TIMEOUT).await;
+                            reply.request_id = req.request_id;
+                            let _ = tx.send(message(agent_message::Message::CatalogSearch(reply))).await;
                         });
                     }
                     Some(server_message::Message::CheckUpdatesRequest(req)) => {

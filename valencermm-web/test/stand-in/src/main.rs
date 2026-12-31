@@ -155,6 +155,13 @@ async fn rpc(
             id: "endpoint".into(),
             environment_id: "environment".into(),
             hostname: "WS-01".into(),
+            inventory: flag("windows", false).then(|| valencermm_proto::common::v1::Inventory {
+                os: Some(valencermm_proto::common::v1::OsInfo {
+                    family: "windows".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
             private_desktop: number(
                 "privateDesktop",
                 proto::PrivateDesktopState::Available.into(),
@@ -177,6 +184,36 @@ async fn rpc(
                 prompt_remote_shell: true,
                 ..Default::default()
             }],
+            ..Default::default()
+        }
+        .encode_to_vec(),
+        "ListSoftwareUpdates" => proto::ListSoftwareUpdatesResponse {
+            state: valencermm_proto::common::v1::SoftwareUpdatesState::Known.into(),
+            // Enough rows that what is under the install form starts below the fold.
+            items: (1..=6)
+                .map(|n| valencermm_proto::common::v1::SoftwareUpdate {
+                    id: format!("Vendor.App{n}"),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }
+        .encode_to_vec(),
+        "SearchSoftwareCatalog" => proto::SearchSoftwareCatalogResponse {
+            packages: [
+                ("Git.Git", "Git"),
+                (
+                    "Contoso.An.Extremely.Long.Package.Identifier.Used.To.Test.Phone.Overflow",
+                    "Contoso Package With A Long Display Name",
+                ),
+            ]
+            .map(|(id, name)| valencermm_proto::common::v1::CatalogPackage {
+                id: id.into(),
+                name: name.into(),
+                version: "4.66.266.6965".into(),
+                source: "winget".into(),
+            })
+            .into(),
             ..Default::default()
         }
         .encode_to_vec(),

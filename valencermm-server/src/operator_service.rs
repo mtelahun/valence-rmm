@@ -11,10 +11,11 @@ use sqlx::PgPool;
 use tonic::metadata::MetadataValue;
 use tonic::{Request, Response, Status};
 use uuid::Uuid;
+use valencermm_proto::agent::v1::{CatalogSearchOutcome, CatalogSearchReply};
 use valencermm_proto::common::v1::{
-    CommandResult, DiskSample, InterfaceSample, Interpreter, Inventory, RebootPolicy,
-    RequiredApplication, Sample, ServiceState, SoftwareInstallAction, SoftwareItem, SoftwareUpdate,
-    UpdateResult, UpdateSelection, UpdateStatus,
+    CatalogPackage, CommandResult, DiskSample, InterfaceSample, Interpreter, Inventory,
+    RebootPolicy, RequiredApplication, Sample, ServiceState, SoftwareInstallAction, SoftwareItem,
+    SoftwareUpdate, UpdateResult, UpdateSelection, UpdateStatus,
 };
 use valencermm_proto::operator::v1::operator_service_server::OperatorService;
 use valencermm_proto::operator::v1::*;
@@ -41,6 +42,8 @@ use crate::winget_bundle;
 
 pub const DEFAULT_PAIRING_TOKEN_TTL: chrono::Duration = chrono::Duration::days(7);
 const DEFAULT_PAGE_SIZE: u32 = 100;
+/// Longer than the Agent's own 30 seconds, so that it is the Agent that reports a timeout.
+const CATALOG_SEARCH_WAIT: Duration = Duration::from_secs(40);
 const MAX_PAGE_SIZE: u32 = 1000;
 /// Why a batch stopped sending; also the label the web UI shows.
 const ACCESS_LOST: &str = "access to the Environment was lost";
@@ -1820,6 +1823,57 @@ impl OperatorService for OperatorApi {
             })),
             Err(e) => Err(self.live_error(id, e).await),
         }
+    }
+
+    async fn search_software_catalog(
+        &self,
+        req: Request<SearchSoftwareCatalogRequest>,
+    ) -> Result<Response<SearchSoftwareCatalogResponse>, Status> {
+        let operator = authenticate(&self.pool, &req).await?;
+        let req = req.into_inner();
+        let id = parse_id(&req.endpoint_id, "endpoint_id")?;
+        self.require_endpoint(&operator, id).await?;
+        // Looked up before the query is checked: an Admin passes `require_endpoint` for any id.
+        let inventory: Option<Vec<u8>> = sqlx::query_scalar(
+            "SELECT (SELECT inventory FROM inventories WHERE endpoint_id = e.id
+                     ORDER BY received_at DESC, id DESC LIMIT 1)
+             FROM endpoints e WHERE e.id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(internal)?
+        .ok_or_else(no_endpoint)?;
+        if !valencermm_proto::valid_catalog_query(&req.query) {
+            return Err(Status::invalid_argument(
+                "a search must be 2 to 64 characters of letters, digits, space and . - _ +, not starting with -",
+            ));
+        }
+        let windows = inventory
+            .and_then(|b| Inventory::decode(b.as_slice()).ok())
+            .and_then(|i| i.os)
+            .is_some_and(|os| os.family == "windows");
+        if !windows {
+            return Err(Status::failed_precondition(
+                "catalog search is only for Windows Endpoints",
+            ));
+        }
+        let offline = || Status::unavailable("Endpoint offline");
+        let protocol = self.sessions.protocol_version(id).ok_or_else(offline)?;
+        if protocol < software_installs::CATALOG_SEARCH_PROTOCOL_VERSION {
+            return Err(Status::failed_precondition(
+                "Agent too old for catalog search",
+            ));
+        }
+        let reply = self
+            .sessions
+            .request_catalog_search(id, req.query, CATALOG_SEARCH_WAIT)
+            .await
+            .map_err(|e| match e {
+                LiveError::Offline => offline(),
+                LiveError::Timeout => Status::deadline_exceeded("search timed out"),
+            })?;
+        catalog_response(reply).map(Response::new)
     }
 
     async fn check_updates(
@@ -5394,6 +5448,46 @@ async fn serve_connection(
     }
 }
 
+/// An Agent's search reply as the Operator gets it. The rows and the reason are text from the
+/// catalog and the Endpoint, so neither is passed on as it came.
+fn catalog_response(reply: CatalogSearchReply) -> Result<SearchSoftwareCatalogResponse, Status> {
+    let clean = |s: &str| -> String {
+        s.chars()
+            .filter(|&c| !valencermm_proto::is_invisible(c))
+            .take(256)
+            .collect()
+    };
+    match reply.outcome() {
+        CatalogSearchOutcome::Ok => {}
+        CatalogSearchOutcome::TimedOut => {
+            return Err(Status::deadline_exceeded("search timed out"))
+        }
+        CatalogSearchOutcome::NotAvailable => {
+            return Err(Status::failed_precondition("winget not available"))
+        }
+        CatalogSearchOutcome::Failed | CatalogSearchOutcome::Unspecified => {
+            return Err(Status::unavailable(format!(
+                "search failed: {}",
+                clean(&reply.reason)
+            )))
+        }
+    }
+    let mut packages: Vec<CatalogPackage> = reply
+        .rows
+        .into_iter()
+        .filter(|r| software_installs::valid_id(&r.id))
+        .map(|r| CatalogPackage {
+            name: clean(&r.name),
+            version: clean(&r.version),
+            source: "winget".into(),
+            id: r.id,
+        })
+        .collect();
+    let more = reply.more || packages.len() > 50;
+    packages.truncate(50);
+    Ok(SearchSoftwareCatalogResponse { packages, more })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8720,7 +8814,7 @@ mod tests {
         }
         set_os_family(&pool, eps[1], "linux").await;
         let mut receivers = Vec::new();
-        for (ep, protocol) in eps[1..].iter().zip([13, 12, 13, 13]) {
+        for (ep, protocol) in eps[1..].iter().zip([14, 13, 14, 14]) {
             let (tx, rx) = tokio::sync::mpsc::channel(8);
             receivers.push((rx, sessions.register(*ep, tx, protocol)));
         }
@@ -8766,6 +8860,23 @@ mod tests {
             .unwrap_err();
         assert_eq!(old.code(), tonic::Code::FailedPrecondition);
         assert_eq!(old.message(), "Agent too old for Install winget");
+        // The same Agent, at protocol 13, is still sent a catalog search.
+        windows_with_software_updates(&pool, eps[2], &[]).await;
+        let search = tokio::spawn({
+            let mut client = client.clone();
+            let ask = catalog_ask(eps[2], "git", &token);
+            async move { client.search_software_catalog(ask).await }
+        });
+        let sent = tokio::time::timeout(std::time::Duration::from_secs(10), receivers[1].0.recv())
+            .await
+            .expect("a search")
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            sent.message,
+            Some(server_message::Message::CatalogSearchRequest(_))
+        ));
+        search.abort();
 
         std::fs::remove_dir_all(dir.path().join("winget-bundle")).unwrap();
         let none = client
@@ -8802,7 +8913,7 @@ mod tests {
             .await
             .unwrap();
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
-        let _online = sessions.register(eps[0], tx, 13);
+        let _online = sessions.register(eps[0], tx, 14);
 
         operators::add_operator(&pool, "bob", PASSWORD, "bob@example.com")
             .await
@@ -9644,6 +9755,262 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.as_database_error().unwrap().is_unique_violation());
+    }
+
+    fn catalog_ask(ep: Uuid, query: &str, token: &str) -> Request<SearchSoftwareCatalogRequest> {
+        authed(
+            SearchSoftwareCatalogRequest {
+                endpoint_id: ep.to_string(),
+                query: query.into(),
+            },
+            token,
+        )
+    }
+
+    type AgentInbox =
+        tokio::sync::mpsc::Receiver<Result<valencermm_proto::agent::v1::ServerMessage, Status>>;
+
+    /// Answers the next catalog search with `reply`, passing over anything else sent first.
+    fn answer_search(
+        sessions: Arc<Sessions>,
+        ep: Uuid,
+        mut rx: AgentInbox,
+        reply: CatalogSearchReply,
+    ) -> tokio::task::JoinHandle<AgentInbox> {
+        tokio::spawn(async move {
+            loop {
+                if let Some(server_message::Message::CatalogSearchRequest(req)) =
+                    rx.recv().await.unwrap().unwrap().message
+                {
+                    assert_eq!(req.query, "git");
+                    sessions.complete_catalog_search(
+                        ep,
+                        CatalogSearchReply {
+                            request_id: req.request_id,
+                            ..reply
+                        },
+                    );
+                    return rx;
+                }
+            }
+        })
+    }
+
+    #[sqlx::test]
+    async fn catalog_search_returns_cleaned_rows_and_says_why_it_cannot(pool: PgPool) {
+        let (mut client, pool, sessions) = start_with_sessions(pool).await;
+        let token = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let ep = env_and_endpoints(&pool, &["a"]).await[0];
+        let refused = |r: Result<Response<SearchSoftwareCatalogResponse>, Status>| {
+            let e = r.unwrap_err();
+            (e.code(), e.message().to_owned())
+        };
+        let says = |code, message: &str| (code, message.to_owned());
+        use tonic::Code;
+
+        assert_eq!(
+            refused(
+                client
+                    .search_software_catalog(catalog_ask(Uuid::now_v7(), "-", &token))
+                    .await
+            )
+            .0,
+            Code::NotFound
+        );
+        let long = "a".repeat(65);
+        for bad in ["a", &long, "-h", "a;b", "a\"b", "a\nb", "café"] {
+            assert_eq!(
+                refused(
+                    client
+                        .search_software_catalog(catalog_ask(ep, bad, &token))
+                        .await
+                )
+                .0,
+                Code::InvalidArgument,
+                "{bad:?}"
+            );
+        }
+        // Good queries get as far as the next check.
+        for good in ["ab", "notepad++", "visual studio"] {
+            assert_eq!(
+                refused(
+                    client
+                        .search_software_catalog(catalog_ask(ep, good, &token))
+                        .await
+                ),
+                says(
+                    Code::FailedPrecondition,
+                    "catalog search is only for Windows Endpoints"
+                )
+            );
+        }
+        set_os_family(&pool, ep, "windows").await;
+        assert_eq!(
+            refused(
+                client
+                    .search_software_catalog(catalog_ask(ep, "git", &token))
+                    .await
+            ),
+            says(Code::Unavailable, "Endpoint offline")
+        );
+        {
+            let (tx, _rx) = tokio::sync::mpsc::channel(8);
+            let _reg = sessions.register(ep, tx, 12);
+            assert_eq!(
+                refused(
+                    client
+                        .search_software_catalog(catalog_ask(ep, "git", &token))
+                        .await
+                ),
+                says(Code::FailedPrecondition, "Agent too old for catalog search")
+            );
+        }
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let _reg = sessions.register(ep, tx, software_installs::CATALOG_SEARCH_PROTOCOL_VERSION);
+        for (outcome, reason, code, message) in [
+            (
+                CatalogSearchOutcome::TimedOut,
+                "",
+                Code::DeadlineExceeded,
+                "search timed out",
+            ),
+            (
+                CatalogSearchOutcome::Failed,
+                "could not \u{202e}run winget",
+                Code::Unavailable,
+                "search failed: could not run winget",
+            ),
+            (
+                CatalogSearchOutcome::NotAvailable,
+                "",
+                Code::FailedPrecondition,
+                "winget not available",
+            ),
+        ] {
+            let reply = CatalogSearchReply {
+                outcome: outcome as i32,
+                reason: reason.into(),
+                ..Default::default()
+            };
+            let agent = answer_search(sessions.clone(), ep, rx, reply);
+            assert_eq!(
+                refused(
+                    client
+                        .search_software_catalog(catalog_ask(ep, "git", &token))
+                        .await
+                ),
+                says(code, message)
+            );
+            rx = agent.await.unwrap();
+        }
+
+        let row = |id: &str, name: &str| CatalogPackage {
+            id: id.into(),
+            name: name.into(),
+            version: "2\u{200b}.0".into(),
+            source: "elsewhere".into(),
+        };
+        let reply = CatalogSearchReply {
+            outcome: CatalogSearchOutcome::Ok as i32,
+            rows: vec![
+                row("Git.Git", "G\u{202e}it\u{1b}"),
+                row("-bad", "flag"),
+                row("Long.Name", &"n".repeat(300)),
+            ],
+            more: true,
+            ..Default::default()
+        };
+        let agent = answer_search(sessions.clone(), ep, rx, reply);
+        let found = client
+            .search_software_catalog(catalog_ask(ep, "git", &token))
+            .await
+            .unwrap()
+            .into_inner();
+        agent.await.unwrap();
+        assert!(found.more);
+        assert_eq!(found.packages.len(), 2);
+        assert_eq!(
+            found.packages[0],
+            CatalogPackage {
+                id: "Git.Git".into(),
+                name: "Git".into(),
+                version: "2.0".into(),
+                source: "winget".into(),
+            }
+        );
+        assert_eq!(found.packages[1].name.len(), 256);
+    }
+
+    #[sqlx::test]
+    async fn catalog_search_needs_access_is_not_audited_and_runs_beside_an_install(pool: PgPool) {
+        let (mut client, pool, sessions) = start_with_sessions(pool).await;
+        let admin = login(&mut client, "admin", PASSWORD).await.unwrap();
+        add_user(&mut client, &admin, "bob").await;
+        add_user(&mut client, &admin, "eve").await;
+        let ep = env_and_endpoints(&pool, &["a"]).await[0];
+        windows_with_software_updates(&pool, ep, &[]).await;
+        let env: Uuid = sqlx::query_scalar("SELECT environment_id FROM endpoints WHERE id = $1")
+            .bind(ep)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        client
+            .add_environment_member(authed(
+                EnvironmentMemberRequest {
+                    environment_id: env.to_string(),
+                    username: "bob".into(),
+                },
+                &admin,
+            ))
+            .await
+            .unwrap();
+        let bob = login(&mut client, "bob", PASSWORD).await.unwrap();
+        let eve = login(&mut client, "eve", PASSWORD).await.unwrap();
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        let _reg = sessions.register(ep, tx, software_installs::CATALOG_SEARCH_PROTOCOL_VERSION);
+        let install = client
+            .install_software(authed(
+                InstallSoftwareRequest {
+                    endpoint_id: ep.to_string(),
+                    ids: vec!["Git.Git".into()],
+                    ..Default::default()
+                },
+                &bob,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(install.status(), SoftwareInstallStatus::Running);
+
+        assert_eq!(
+            code(
+                client
+                    .search_software_catalog(catalog_ask(ep, "git", &eve))
+                    .await
+            ),
+            tonic::Code::PermissionDenied
+        );
+        let audited = |pool: PgPool| async move {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM audit_log")
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        };
+        let before = audited(pool.clone()).await;
+        let reply = CatalogSearchReply {
+            outcome: CatalogSearchOutcome::Ok as i32,
+            ..Default::default()
+        };
+        let agent = answer_search(sessions.clone(), ep, rx, reply);
+        let found = client
+            .search_software_catalog(catalog_ask(ep, "git", &bob))
+            .await
+            .unwrap()
+            .into_inner();
+        agent.await.unwrap();
+        assert!(found.packages.is_empty() && !found.more);
+        assert_eq!(audited(pool.clone()).await, before);
     }
 
     #[sqlx::test]

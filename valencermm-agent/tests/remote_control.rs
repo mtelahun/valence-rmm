@@ -1812,7 +1812,7 @@ async fn only_the_login_given_a_ticket_can_give_it_up(pool: PgPool) {
 
 #[sqlx::test(migrations = "../valencermm-server/migrations")]
 async fn a_real_agent_refuses_a_private_desktop(pool: PgPool) {
-    assert_eq!(session::PROTOCOL_VERSION, 13);
+    assert_eq!(session::PROTOCOL_VERSION, 14);
     let rig = start(pool).await;
     let admin = rig.login("admin").await;
     let msg = SetEnvironmentPromptsRequest {

@@ -118,6 +118,15 @@ enum SoftwareUpdatesState {
   SOFTWARE_UPDATES_STATE_KNOWN = 2;
 }
 
+// One application found by a search of a package catalog.
+message CatalogPackage {
+  string id = 1;
+  string name = 2;
+  // The latest version in the source.
+  string version = 3;
+  string source = 4;
+}
+
 // One application with a newer version in a package source.
 message SoftwareUpdate {
   // The package id in the source, such as Microsoft.VisualStudio.2022.Community.
@@ -279,7 +288,7 @@ message SoftwareInstallRequest {
   SoftwareInstallAction action = 3;
   // A pinned install: the one version of the one id to install. Absent for every other request.
   optional string version = 4;
-  // Install winget only (from protocol version 13): the files to download with
+  // Install winget only (from protocol version 14): the files to download with
   // DownloadWingetBundle.
   repeated WingetBundleFile bundle = 5;
 }
