@@ -13,7 +13,7 @@ use valencermm_proto::agent::v1::{
 };
 use valencermm_proto::common::v1::{
     Inventory, SoftwareInstallAction, SoftwareInstallOutcome, SoftwareInstallRequest,
-    SoftwareInstallResult, SoftwareInstallResultKind, SoftwareUpdatesState,
+    SoftwareInstallResult, SoftwareInstallResultKind, SoftwareUpdatesState, WingetBundleFile,
 };
 use valencermm_proto::operator::v1::{HoldOs, SoftwareInstallRecord, SoftwareInstallStatus};
 
@@ -24,6 +24,7 @@ use crate::holds::matching_winget_hold;
 use crate::operator_service::{holds_for, operator_has_access, ts};
 use crate::sessions::Sessions;
 use crate::update_installs::busy_with_update_install;
+use crate::winget_bundle;
 
 /// The first Agent protocol version that answers a winget catalog search.
 pub const CATALOG_SEARCH_PROTOCOL_VERSION: u32 = 13;
@@ -37,6 +38,8 @@ pub const LINUX_INSTALL_PROTOCOL_VERSION: u32 = 9;
 /// The first Agent protocol version that knows pinned installs; an older one would ignore the
 /// version and install whatever winget picks.
 pub const PINNED_PROTOCOL_VERSION: u32 = 8;
+/// The first that knows Install winget; an older one would run `winget install winget`.
+pub const BOOTSTRAP_WINGET_PROTOCOL_VERSION: u32 = 14;
 const MAX_IDS: usize = 50;
 const MAX_VERSION_LEN: usize = 64;
 const MAX_ID_LEN: usize = 128;
@@ -71,6 +74,8 @@ pub enum RequestError {
     Invalid(&'static str),
     #[error("Agent too old for pinned installs")]
     AgentTooOld,
+    #[error("Agent too old for Install winget")]
+    AgentTooOldForWinget,
     #[error(transparent)]
     Db(#[from] sqlx::Error),
 }
@@ -278,7 +283,7 @@ pub async fn request(
     let id = Uuid::now_v7();
     let (n, h, e) = (&new, &hostname, &explicit);
     let refuse = |status| async move {
-        insert(pool, id, n, h, e, &[], status, None, None).await?;
+        insert(pool, id, n, h, e, &[], status, None, None, None).await?;
         Ok::<_, RequestError>(id)
     };
 
@@ -356,6 +361,7 @@ pub async fn request(
         status,
         Some(environment_id),
         Some(token),
+        None,
     )
     .await
     {
@@ -376,6 +382,7 @@ pub async fn request(
                 ids: sent,
                 action: new.action as i32,
                 version: new.version.clone(),
+                bundle: Vec::new(),
             },
         )),
     };
@@ -392,6 +399,127 @@ pub async fn request(
     Ok(id)
 }
 
+/// Install winget on one Endpoint from the stored `bundle`. Refusals are stored like `request`'s,
+/// except an Agent too old, which is an error. The Software updates need not be known: an Endpoint
+/// without winget has none.
+pub async fn bootstrap_winget(
+    pool: &PgPool,
+    sessions: &Sessions,
+    endpoint_id: Uuid,
+    operator_username: String,
+    bundle: &winget_bundle::Manifest,
+) -> Result<Uuid, RequestError> {
+    let (environment_id, hostname, inventory): (Uuid, String, Option<Vec<u8>>) = sqlx::query_as(
+        "SELECT e.environment_id, e.hostname,
+                (SELECT inventory FROM inventories WHERE endpoint_id = e.id
+                 ORDER BY received_at DESC, id DESC LIMIT 1)
+         FROM endpoints e WHERE e.id = $1",
+    )
+    .bind(endpoint_id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or(RequestError::NotFound)?;
+    let windows = inventory
+        .and_then(|b| Inventory::decode(b.as_slice()).ok())
+        .and_then(|i| i.os)
+        .is_some_and(|os| os.family == "windows");
+    let new = NewSoftwareInstall {
+        endpoint_id,
+        operator_username,
+        ids: vec!["winget".into()],
+        all: false,
+        required: false,
+        action: SoftwareInstallAction::BootstrapWinget,
+        allow_linux: false,
+        fan_out: false,
+        version: None,
+        hold: HoldAfter::No,
+    };
+    let id = Uuid::now_v7();
+    let (n, h) = (&new, &hostname);
+    let refuse = |status| async move {
+        insert(pool, id, n, h, &n.ids, &[], status, None, None, None).await?;
+        Ok::<_, RequestError>(id)
+    };
+    let Some((outbound, token)) = sessions.sender_with_token(endpoint_id) else {
+        return refuse(SoftwareInstallStatus::SkippedOffline).await;
+    };
+    if !windows {
+        return refuse(SoftwareInstallStatus::NotAvailable).await;
+    }
+    if sessions
+        .protocol_version(endpoint_id)
+        .is_none_or(|v| v < BOOTSTRAP_WINGET_PROTOCOL_VERSION)
+    {
+        return Err(RequestError::AgentTooOldForWinget);
+    }
+    if busy_with_update_install(pool, endpoint_id).await? {
+        return refuse(SoftwareInstallStatus::RejectedBusy).await;
+    }
+    match insert(
+        pool,
+        id,
+        &new,
+        &hostname,
+        &new.ids,
+        &[],
+        SoftwareInstallStatus::Running,
+        Some(environment_id),
+        Some(token),
+        Some(&bundle.tag),
+    )
+    .await
+    {
+        Ok(()) => {}
+        Err(sqlx::Error::Database(db)) if db.is_unique_violation() => {
+            return refuse(SoftwareInstallStatus::RejectedBusy).await;
+        }
+        Err(e) => return Err(e.into()),
+    }
+    let message = ServerMessage {
+        message: Some(server_message::Message::SoftwareInstall(
+            SoftwareInstallRequest {
+                id: id.to_string(),
+                ids: new.ids,
+                action: new.action as i32,
+                version: None,
+                bundle: bundle
+                    .files
+                    .iter()
+                    .map(|f| WingetBundleFile {
+                        name: f.name.clone(),
+                        size: f.size,
+                        sha256: f.sha256.clone(),
+                    })
+                    .collect(),
+            },
+        )),
+    };
+    if outbound.try_send(Ok(message)).is_err() {
+        // As in `request`: it never reached the Agent.
+        sqlx::query("UPDATE software_installs SET status = $2 WHERE id = $1")
+            .bind(id)
+            .bind(SoftwareInstallStatus::SkippedOffline as i16)
+            .execute(pool)
+            .await?;
+    }
+    Ok(id)
+}
+
+/// Whether `id` is a Running Install winget of this Endpoint.
+pub async fn bootstrapping(pool: &PgPool, endpoint_id: Uuid, id: Uuid) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM software_installs
+                        WHERE id = $1 AND endpoint_id = $2 AND status = $3 AND action = $4)",
+    )
+    .bind(id)
+    .bind(endpoint_id)
+    .bind(SoftwareInstallStatus::Running as i16)
+    .bind(SoftwareInstallAction::BootstrapWinget as i16)
+    .fetch_one(pool)
+    .await
+}
+
 /// Stores the record; with an `environment_id` (an accepted request) also its audit entry, in
 /// one transaction.
 #[allow(clippy::too_many_arguments)]
@@ -405,6 +533,7 @@ async fn insert(
     status: SoftwareInstallStatus,
     environment_id: Option<Uuid>,
     session_token: Option<Uuid>,
+    winget_release: Option<&str>,
 ) -> sqlx::Result<()> {
     // Everything held: nothing runs, so the record is done now.
     let finished = status == SoftwareInstallStatus::Finished;
@@ -456,6 +585,20 @@ async fn insert(
     .execute(&mut *tx)
     .await?;
     if environment_id.is_some() {
+        let mut detail = json!({
+            "software_install_id": id.to_string(),
+            "ids": ids,
+            "held_ids": held,
+            "version": new.version,
+            "action": match new.action {
+                SoftwareInstallAction::Uninstall => "uninstall",
+                SoftwareInstallAction::BootstrapWinget => "bootstrap_winget",
+                _ => "install",
+            },
+        });
+        if let Some(release) = winget_release {
+            detail["winget_release"] = release.into();
+        }
         audit::record(
             &mut *tx,
             audit::Entry {
@@ -464,17 +607,7 @@ async fn insert(
                 environment_id,
                 target_id: Some(new.endpoint_id),
                 target_name: hostname,
-                detail: json!({
-                    "software_install_id": id.to_string(),
-                    "ids": ids,
-                    "held_ids": held,
-                    "version": new.version,
-                    "action": if new.action == SoftwareInstallAction::Uninstall {
-                        "uninstall"
-                    } else {
-                        "install"
-                    },
-                }),
+                detail,
             },
         )
         .await?;
@@ -809,8 +942,8 @@ pub async fn record_outcome(
                    "reboot_required": r.reboot_required, "error_tail": clean_tail(&r.error_tail)})
         })
         .collect();
-    let Some((ids, held)): Option<(Vec<String>, Vec<String>)> = sqlx::query_as(
-        "SELECT ids, held_ids FROM software_installs
+    let Some((ids, held, action)): Option<(Vec<String>, Vec<String>, i16)> = sqlx::query_as(
+        "SELECT ids, held_ids, action FROM software_installs
          WHERE id = $1 AND endpoint_id = $2 AND status IN ($3, $4)",
     )
     .bind(id)
@@ -832,7 +965,9 @@ pub async fn record_outcome(
         .as_deref()
         .filter(|m| matches!(*m, "apt" | "dnf"));
     let linux = package_manager.is_some();
-    let (removed, reinstalled) = if linux {
+    // Nor does Install winget touch the Alerts: `winget` is not an application.
+    let winget = action == SoftwareInstallAction::BootstrapWinget as i16;
+    let (removed, reinstalled) = if linux || winget {
         (Vec::new(), Vec::new())
     } else {
         alert_ids(pool, endpoint_id, finished, (&ids, &held), &reported).await?
@@ -1244,9 +1379,20 @@ mod tests {
             hold: HoldAfter::No,
         };
         let (id, held) = (Uuid::now_v7(), ["git".to_string()]);
-        insert(&pool, id, &new, "a", &held, &held, S::Finished, None, None)
-            .await
-            .unwrap();
+        insert(
+            &pool,
+            id,
+            &new,
+            "a",
+            &held,
+            &held,
+            S::Finished,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
         let r = requested(id).await;
         assert_eq!(r.status(), S::Finished);
         assert_eq!(r.results[0].kind(), K::Held);

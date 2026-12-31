@@ -1305,6 +1305,8 @@ const RESULT_KIND: Record<number, string> = {
   [SoftwareInstallResultKind.BUSY]: "busy",
   [SoftwareInstallResultKind.REFUSED_PROTECTED]: "refused: protected",
   [SoftwareInstallResultKind.REFUSED_DEPENDENTS]: "refused: would change other packages",
+  [SoftwareInstallResultKind.NOT_SUPPORTED]: "not supported on this Windows version",
+  [SoftwareInstallResultKind.ALREADY_AVAILABLE]: "already available",
 };
 
 function SoftwareInstalls({ id, reloads, installed, failed }: { id: string; reloads: number; installed: () => void; failed: (e: unknown) => void }) {
@@ -1366,7 +1368,8 @@ function SoftwareInstalls({ id, reloads, installed, failed }: { id: string; relo
       r.kind === SoftwareInstallResultKind.NOT_FOUND ||
       r.kind === SoftwareInstallResultKind.BUSY ||
       r.kind === SoftwareInstallResultKind.REFUSED_PROTECTED ||
-      r.kind === SoftwareInstallResultKind.REFUSED_DEPENDENTS;
+      r.kind === SoftwareInstallResultKind.REFUSED_DEPENDENTS ||
+      r.kind === SoftwareInstallResultKind.NOT_SUPPORTED;
     const bad = r.kind === SoftwareInstallResultKind.FAILED || r.kind === SoftwareInstallResultKind.REMOVED;
     return (
       <>
@@ -1405,7 +1408,7 @@ function SoftwareInstalls({ id, reloads, installed, failed }: { id: string; relo
                   <tr key={i.id}>
                     <td>{i.operatorUsername}</td>
                     <td>{when(i.createdAt)}</td>
-                    <td>{i.action === SoftwareInstallAction.UNINSTALL ? "Uninstall" : "Install"}</td>
+                    <td>{i.action === SoftwareInstallAction.UNINSTALL ? "Uninstall" : i.action === SoftwareInstallAction.BOOTSTRAP_WINGET ? "Install winget" : "Install"}</td>
                     <td>
                       {SOFTWARE_INSTALL_STATE[i.status] ?? "Unknown"}
                       {i.cancelledBy !== undefined && (

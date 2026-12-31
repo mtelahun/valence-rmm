@@ -64,6 +64,13 @@ fn text(key: &str, name: &str) -> anyhow::Result<String> {
     Ok(String::from_utf16(&wide)?)
 }
 
+/// `InstallationType` (`Client`, `Server` or `Server Core`) and the build.
+pub fn installation() -> anyhow::Result<(String, u32)> {
+    let key = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+    let build = text(key, "CurrentBuildNumber")?;
+    Ok((text(key, "InstallationType")?, build.parse()?))
+}
+
 /// Whether this is a server product, and its build.
 pub fn version() -> anyhow::Result<(bool, u32)> {
     let product = text(

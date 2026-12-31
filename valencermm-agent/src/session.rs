@@ -16,6 +16,7 @@ use valencermm_proto::agent::v1::{
     agent_message, server_message, AgentMessage, Heartbeat, Hello, InstallReport, ProcessList,
     RenewCertificateRequest,
 };
+use valencermm_proto::common::v1::SoftwareInstallAction;
 
 use crate::commands::{self, Outbox};
 use crate::pairing::host;
@@ -41,7 +42,8 @@ use crate::winget;
 /// 11: can ask before remote control, and do a Console Takeover, if its Hello says so.
 /// 12: knows Private Desktop requests; does them if its Hello says so.
 /// 13: can search the winget catalog.
-pub const PROTOCOL_VERSION: u32 = 13;
+/// 14: can install winget from the release the Server holds.
+pub const PROTOCOL_VERSION: u32 = 14;
 /// Renew the certificate when it expires within this window.
 pub const RENEW_WITHIN: Duration = Duration::from_secs(30 * 86_400);
 const RENEW_CHECK_EVERY: Duration = Duration::from_secs(86_400);
@@ -275,7 +277,11 @@ pub async fn session_once(
                     // Runs apart from the Session too; the outcome is recorded and resent.
                     Some(server_message::Message::SoftwareInstall(req)) => {
                         software_installer.accept(&req.id);
-                        tokio::spawn(software_installer.clone().request(req, tx.clone()));
+                        if req.action() == SoftwareInstallAction::BootstrapWinget {
+                            tokio::spawn(software_installer.clone().bootstrap(req, tx.clone(), client.clone()));
+                        } else {
+                            tokio::spawn(software_installer.clone().request(req, tx.clone()));
+                        }
                     }
                     Some(server_message::Message::SoftwareInstallAck(ack)) => software_installer.acknowledge(&ack.id).await,
                     Some(server_message::Message::SoftwareInstallCancel(cancel)) => software_installer.cancel(&cancel.id),

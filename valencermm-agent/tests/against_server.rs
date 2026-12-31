@@ -44,6 +44,7 @@ async fn start(pool: PgPool, settings: Settings) -> Server {
                 ca,
                 sessions: sessions.clone(),
                 settings,
+                state_dir: "/nonexistent".into(),
                 releases: Releases::new(dir.path().join("agent-releases")),
             }))
             .serve_with_incoming(tonic::transport::server::TcpIncoming::from(listener)),

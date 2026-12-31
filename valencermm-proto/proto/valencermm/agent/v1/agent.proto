@@ -23,6 +23,9 @@ service AgentService {
   // The new Agent binary of a pending Agent update for the calling Endpoint, in chunks.
   // NOT_FOUND unless the update is this Endpoint's and still pending.
   rpc DownloadAgent(DownloadAgentRequest) returns (stream DownloadAgentChunk);
+  // One file of the Server's winget release, in chunks. NOT_FOUND unless the calling Endpoint has
+  // a running Install winget with this id and the release has a file of this name.
+  rpc DownloadWingetBundle(DownloadWingetBundleRequest) returns (stream DownloadWingetBundleChunk);
   // One Remote Shell, which the Agent opens on a connection of its own after a
   // RemoteShellRequest. The first message must be Attach. NOT_FOUND unless that shell is waiting
   // for the calling Endpoint. The shell ends when the call does, whichever side ends it.
@@ -394,6 +397,17 @@ message DownloadAgentRequest {
 }
 
 message DownloadAgentChunk {
+  bytes data = 1;
+}
+
+message DownloadWingetBundleRequest {
+  // The SoftwareInstallRequest's id.
+  string id = 1;
+  // One WingetBundleFile's name.
+  string name = 2;
+}
+
+message DownloadWingetBundleChunk {
   bytes data = 1;
 }
 

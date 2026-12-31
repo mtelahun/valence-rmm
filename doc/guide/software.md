@@ -150,6 +150,41 @@ Already installed and the two refusals are not failures. An Endpoint whose Agent
 
 A winget Hold (`valencermm updates hold add --winget-id <id> ...`, see [Hold packages back](patching.md#hold-packages-back)) keeps one application out of installs and upgrades on an Endpoint or a whole Environment. The Server checks the Holds when it accepts the request, by hand, with **Upgrade all** or across an Environment: a held id is not sent to the Endpoint and its result is **held**, which is not a failure. **Upgrade all** simply skips held applications. When every id is held, the request is Finished at once and nothing runs. With `--wait`, the command exits 0 when every result is a success or held. A Hold added after a request was accepted does not stop it, and Holds do not stop an uninstall.
 
+## Install winget
+
+A Windows Endpoint without winget, or with one older than 1.11.510, can be given it from the CLI:
+
+```bash
+valencermm software bootstrap-winget <endpoint> [--wait]
+```
+
+The Server must hold a winget release first (see
+[Winget release for Endpoints](../deploy.md#winget-release-for-endpoints)). It works on Windows 10
+1809 or later, Windows 11, and Windows Server 2022 or later with a desktop. It does not work on
+Server Core or on Windows Server 2019 and older. Microsoft does not officially support winget on
+Server 2022; it worked there when tested. The Agent installs Microsoft's App Installer for
+the whole machine, as SYSTEM, after checking the files and Microsoft's signature. It never reboots.
+It appears in the Software installs list as **Install winget**.
+
+An Endpoint whose winget is already 1.11.510 or later is left as it is: the release the Server
+holds never downgrades it, and fetching a newer one does not upgrade it.
+
+The result is one of:
+
+- **installed**: winget is there now.
+- **already available**: it was there; nothing was downloaded.
+- **not supported on this Windows version**: nothing was downloaded or changed.
+- **failed**, with the last error lines, or **timed out** (provisioning takes at most 10 minutes,
+  the download at most 30).
+- **cancelled**: cancelled before provisioning started. A download in progress stops at once.
+
+With `--wait` it exits 0 only for installed and already available.
+
+The request is refused, and nothing is sent, when the Server holds no release
+(`no winget bundle on the Server; see doc/deploy.md`), the Endpoint is Offline or not Windows, its
+Agent is too old (`Agent too old for Install winget`), or an Update Install or another Software
+install is running. It needs the same right as installing software.
+
 ## Linux
 
 On a Linux Endpoint with apt or dnf you can install and uninstall packages by name. Installs use the repositories the Endpoint already uses, and a package that is already installed is never upgraded (upgrades are Updates, see [Patching](patching.md)). The Endpoint must be Online and its Agent at protocol version 9 or later.

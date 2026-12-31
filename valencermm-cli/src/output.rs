@@ -484,6 +484,8 @@ pub fn software_install_result_text(r: &SoftwareInstallResult, linux: bool) -> S
         Ok(SoftwareInstallResultKind::VersionNotFound) => "version not found",
         Ok(SoftwareInstallResultKind::RefusedProtected) => "refused: protected",
         Ok(SoftwareInstallResultKind::RefusedDependents) => "refused: would change other packages",
+        Ok(SoftwareInstallResultKind::NotSupported) => "not supported on this Windows version",
+        Ok(SoftwareInstallResultKind::AlreadyAvailable) => "already available",
         _ => "unknown",
     };
     let reboot = if r.reboot_required {
@@ -518,7 +520,7 @@ pub fn not_an_uninstall(r: &SoftwareInstallRecord) -> bool {
 }
 
 /// The `--wait` exit decision: finished, and every application installed, upgraded, already up
-/// to date, uninstalled, not installed or held.
+/// to date, uninstalled, not installed, held or (Install winget) already available.
 pub fn software_install_succeeded(r: &SoftwareInstallRecord) -> bool {
     r.status == SoftwareInstallStatus::Finished as i32
         && !r.results.is_empty()
@@ -533,7 +535,8 @@ pub fn software_install_succeeded(r: &SoftwareInstallRecord) -> bool {
                     | SoftwareInstallResultKind::VersionNotComparable
                     | SoftwareInstallResultKind::Uninstalled
                     | SoftwareInstallResultKind::NotInstalled
-                    | SoftwareInstallResultKind::Held)
+                    | SoftwareInstallResultKind::Held
+                    | SoftwareInstallResultKind::AlreadyAvailable)
             )
         })
 }
@@ -640,10 +643,10 @@ pub fn render_software_installs(rs: &[SoftwareInstallRecord], json: bool) -> Str
             r.id.clone(),
             time(r.created_at.as_ref()),
             safe(&r.operator_username),
-            if r.action == SoftwareInstallAction::Uninstall as i32 {
-                "uninstall"
-            } else {
-                "install"
+            match r.action() {
+                SoftwareInstallAction::Uninstall => "uninstall",
+                SoftwareInstallAction::BootstrapWinget => "install winget",
+                _ => "install",
             }
             .into(),
             r.version.as_deref().map_or("-".into(), safe),
@@ -1055,6 +1058,41 @@ mod tests {
         assert_eq!(bytes(512), "512 B");
         assert_eq!(bytes(1536), "1.5 KiB");
         assert_eq!(bytes(16 * 1024 * 1024 * 1024), "16.0 GiB");
+    }
+
+    #[test]
+    fn install_winget_results_and_history() {
+        use valencermm_proto::common::v1::SoftwareInstallResultKind as K;
+        let record = |kind: K| SoftwareInstallRecord {
+            status: SoftwareInstallStatus::Finished as i32,
+            action: SoftwareInstallAction::BootstrapWinget as i32,
+            results: vec![SoftwareInstallResult {
+                winget_id: "winget".into(),
+                kind: kind as i32,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        for (kind, text, succeeded) in [
+            (K::Installed, "installed", true),
+            (K::AlreadyAvailable, "already available", true),
+            (
+                K::NotSupported,
+                "not supported on this Windows version",
+                false,
+            ),
+            (K::Failed, "failed", false),
+            (K::TimedOut, "timed out", false),
+            (K::Cancelled, "cancelled", false),
+        ] {
+            let r = record(kind);
+            assert_eq!(
+                software_install_result_text(&r.results[0], false),
+                format!("winget: {text}")
+            );
+            assert_eq!(software_install_succeeded(&r), succeeded, "{text}");
+        }
+        assert!(render_software_installs(&[record(K::Installed)], false).contains("install winget"));
     }
 
     #[test]
