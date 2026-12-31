@@ -7,6 +7,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use crate::software_install::winget_setup;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::time::Instant;
@@ -39,6 +40,7 @@ pub async fn check() -> Option<SoftwareUpdates> {
             state: SoftwareUpdatesState::NotAvailable as i32,
             items: Vec::new(),
             collected_at: collected_at(),
+            winget: winget_setup(false).await,
         });
     };
     let deadline = Instant::now() + TIMEOUT;
@@ -63,6 +65,7 @@ pub async fn check() -> Option<SoftwareUpdates> {
         state: SoftwareUpdatesState::Known as i32,
         items: parse_upgrade(&out)?,
         collected_at: collected_at(),
+        winget: winget_setup(true).await,
     })
 }
 

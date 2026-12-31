@@ -3,11 +3,12 @@
 use chrono::{DateTime, Utc};
 use prost::Message;
 use serde_json::json;
-use sqlx::PgPool;
+use sqlx::{Acquire, PgPool, Postgres};
 use uuid::Uuid;
 use valencermm_proto::common::v1::{
     InstalledSoftware, Inventory, PendingUpdates, RequiredApplicationState, RequiredApplications,
-    Sample, ServiceState, ServiceStatus, SoftwareUpdates, SoftwareUpdatesState,
+    Sample, ServiceState, ServiceStatus, SoftwareUpdates, SoftwareUpdatesState, WingetSetup,
+    WingetState,
 };
 use valencermm_proto::operator::v1::UpdateInstallRebootState;
 
@@ -202,11 +203,25 @@ pub async fn required_applications(
     tx.commit().await
 }
 
+/// The encoded winget setup to store, or None when the report has none worth keeping.
+fn winget_setup(winget: Option<&WingetSetup>) -> Option<Vec<u8>> {
+    let mut winget = winget
+        .filter(|w| {
+            !matches!(
+                WingetState::try_from(w.state),
+                Err(_) | Ok(WingetState::Unspecified)
+            )
+        })?
+        .clone();
+    winget.version = winget.version.chars().take(64).collect();
+    Some(winget.encode_to_vec())
+}
+
 /// Updates the Endpoint's Software updates to a known list (keeping the first-seen time of ids
 /// still listed), or clears them when winget is not
 /// available, and records the state and when the Agent collected it.
-pub async fn software_updates(
-    pool: &PgPool,
+pub async fn software_updates<'a>(
+    db: impl Acquire<'a, Database = Postgres>,
     endpoint_id: Uuid,
     list: &SoftwareUpdates,
 ) -> sqlx::Result<()> {
@@ -224,7 +239,7 @@ pub async fn software_updates(
     let installed: Vec<&str> = items.iter().map(|i| i.installed.as_str()).collect();
     let available: Vec<&str> = items.iter().map(|i| i.available.as_str()).collect();
     let sources: Vec<&str> = items.iter().map(|i| i.source.as_str()).collect();
-    let mut tx = pool.begin().await?;
+    let mut tx = db.begin().await?;
     // Ids not listed go; a listed id keeps its first_seen_at, so a returning id starts again.
     // NOT IN over the unnested list stays fast under a generic plan; the ids are never null.
     sqlx::query(
@@ -252,12 +267,14 @@ pub async fn software_updates(
     .execute(&mut *tx)
     .await?;
     sqlx::query(
-        "UPDATE endpoints SET software_updates_state = $2, software_updates_collected_at = $3
+        "UPDATE endpoints SET software_updates_state = $2, software_updates_collected_at = $3,
+             winget_setup = $4
          WHERE id = $1",
     )
     .bind(endpoint_id)
     .bind(state as i32)
     .bind(agent_time(list.collected_at.as_ref()))
+    .bind(winget_setup(list.winget.as_ref()))
     .execute(&mut *tx)
     .await?;
     tx.commit().await
@@ -679,6 +696,7 @@ mod tests {
                     source: "winget".into(),
                 })
                 .collect(),
+            winget: None,
             collected_at: Some(prost_types::Timestamp {
                 seconds: 1_700_000_000,
                 nanos: 0,

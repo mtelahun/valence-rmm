@@ -14,7 +14,8 @@ use tonic::transport::Channel;
 use valencermm_proto::agent::v1::agent_service_client::AgentServiceClient;
 use valencermm_proto::agent::v1::DownloadWingetBundleRequest;
 use valencermm_proto::common::v1::{
-    SoftwareInstallResult, SoftwareInstallResultKind as Kind, WingetBundleFile,
+    SoftwareInstallResult, SoftwareInstallResultKind as Kind, WingetBundleFile, WingetSetup,
+    WingetState,
 };
 
 use super::{cancel_marker, compare_versions, linux, unrun};
@@ -138,6 +139,34 @@ fn new_enough(out: &str) -> bool {
     let version = version.strip_prefix('v').unwrap_or(version);
     let version = version.split('-').next().unwrap_or(version);
     compare_versions(version, MIN_WINGET).is_some_and(|o| o.is_ge())
+}
+
+/// The winget setup reported with the Software updates, `found` saying whether there is a
+/// winget at all. None when Windows or the winget found cannot say.
+async fn setup<W: Windows>(windows: &W, found: bool) -> Option<WingetSetup> {
+    let (installation_type, build) = windows.installation().ok()?;
+    let mut winget = WingetSetup {
+        state: WingetState::Missing as i32,
+        version: String::new(),
+        supported: supported(&installation_type, build),
+    };
+    if found {
+        let out = windows.winget_version().await?;
+        let state = if new_enough(&out) {
+            WingetState::NewEnough
+        } else {
+            WingetState::TooOld
+        };
+        winget.state = state as i32;
+        let version = out.trim();
+        winget.version = version.strip_prefix('v').unwrap_or(version).into();
+    }
+    Some(winget)
+}
+
+/// [`setup`] for this machine.
+pub(crate) async fn system_setup(found: bool) -> Option<WingetSetup> {
+    setup(&System, found).await
 }
 
 fn result(kind: Kind, error_tail: String) -> SoftwareInstallResult {

@@ -109,6 +109,24 @@ message SoftwareUpdates {
   // Empty unless `state` is KNOWN.
   repeated SoftwareUpdate items = 2;
   google.protobuf.Timestamp collected_at = 3;
+  // Windows only. Unset means not reported.
+  WingetSetup winget = 4;
+}
+
+// Whether winget can be used on an Endpoint, and whether Install winget can set it up.
+message WingetSetup {
+  WingetState state = 1;
+  // The version winget prints, without the leading `v`; empty when missing.
+  string version = 2;
+  // Whether Install winget works on this Windows version.
+  bool supported = 3;
+}
+
+enum WingetState {
+  WINGET_STATE_UNSPECIFIED = 0;
+  WINGET_STATE_MISSING = 1;
+  WINGET_STATE_TOO_OLD = 2;
+  WINGET_STATE_NEW_ENOUGH = 3;
 }
 
 enum SoftwareUpdatesState {

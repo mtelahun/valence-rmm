@@ -120,6 +120,61 @@ fn windows_10_1809_and_server_2022_with_a_desktop_are_supported() {
 }
 
 #[tokio::test]
+async fn the_reported_setup_says_missing_too_old_or_new_enough_and_whether_supported() {
+    use WingetState::{Missing, NewEnough, TooOld};
+    for (installation, found, version, expected) in [
+        (("Client", 26100), false, None, Some((Missing, "", true))),
+        (
+            ("Server Core", 26100),
+            false,
+            None,
+            Some((Missing, "", false)),
+        ),
+        (
+            ("Client", 26100),
+            true,
+            Some("v1.10.0\r\n"),
+            Some((TooOld, "1.10.0", true)),
+        ),
+        (
+            ("Server", 17763),
+            true,
+            Some("v1.10.0"),
+            Some((TooOld, "1.10.0", false)),
+        ),
+        (
+            ("Client", 26100),
+            true,
+            Some("v1.11.510\r\n"),
+            Some((NewEnough, "1.11.510", true)),
+        ),
+        (
+            ("Server", 17763),
+            true,
+            Some("v1.30.320"),
+            Some((NewEnough, "1.30.320", false)),
+        ),
+        (("Client", 26100), true, None, None),
+    ] {
+        let fake = Fake {
+            installation,
+            versions: Mutex::new(vec![version]),
+            ..Fake::new()
+        };
+        let expected = expected.map(|(state, version, supported)| WingetSetup {
+            state: state as i32,
+            version: version.into(),
+            supported,
+        });
+        assert_eq!(
+            setup(&fake, found).await,
+            expected,
+            "{installation:?} {version:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_new_enough_winget_or_an_unsupported_windows_downloads_nothing() {
     let already = Some(Kind::AlreadyAvailable);
     let unsupported = Some(Kind::NotSupported);

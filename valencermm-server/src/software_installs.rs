@@ -1002,6 +1002,12 @@ pub async fn record_outcome(
     if let Some(intent) = intent {
         create_hold_if_due(&mut tx, intent).await?;
     }
+    // Before the commit, so whoever sees the install finished also sees these. A failure rolls
+    // back to a savepoint, keeping the result, and is returned below.
+    let updated = match &outcome.updates {
+        Some(updates) => crate::ingest::software_updates(&mut *tx, endpoint_id, updates).await,
+        None => Ok(()),
+    };
     tx.commit().await?;
     if reported.iter().any(|r| r.reboot_required) {
         sqlx::query(
@@ -1013,9 +1019,7 @@ pub async fn record_outcome(
         .execute(pool)
         .await?;
     }
-    if let Some(updates) = &outcome.updates {
-        crate::ingest::software_updates(pool, endpoint_id, updates).await?;
-    }
+    updated?;
     Ok(())
 }
 
