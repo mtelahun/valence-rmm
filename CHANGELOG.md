@@ -13,6 +13,10 @@
 
 ### Added
 
+- Install winget on a Windows Endpoint that lacks it, with `valencermm software
+  bootstrap-winget`, from a release that `valencermm-server winget-bundle fetch` keeps on the
+  Server. Needs the Agent at this version. Agent protocol 13. See
+  [the guide](doc/guide/software.md#install-winget).
 - A Prompt before a Remote Shell starts: someone signed in must agree within 30 seconds. Off by
   default. Admins turn it on per Environment, and any Operator per Endpoint, which only an Admin
   can turn off again. Linux Endpoints cannot ask yet, so there a required Prompt refuses the shell

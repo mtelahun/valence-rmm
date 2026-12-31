@@ -123,6 +123,38 @@ sudo -u valencermm sh -c 'set -a; . /etc/valencermm/server.env; exec /opt/valenc
 
 Open `https://$RMM_HOST/` and log in.
 
+## Winget release for Endpoints
+
+**Install winget** puts winget on a Windows Endpoint that lacks it, from a release of
+[microsoft/winget-cli](https://github.com/microsoft/winget-cli/releases) that the Server holds (see
+[the guide](guide/software.md#install-winget)). Fetch it on the Server host, as the Server's user:
+
+```bash
+sudo -u valencermm sh -c 'set -a; . /etc/valencermm/server.env; exec /opt/valencermm/bin/valencermm-server winget-bundle fetch'
+```
+
+With Docker Compose:
+
+```bash
+docker compose exec server /usr/local/bin/valencermm-server winget-bundle fetch
+```
+
+It downloads about 320 MB into `winget-bundle` in the state directory (`--state-dir`), so the
+backup of that directory holds it too. The running Server uses it at once. The Server needs to reach
+`api.github.com`, `github.com` and `*.githubusercontent.com` for this, and only for this.
+
+- A first fetch takes `v1.30.320`, the release ValenceRMM was tested with. Add `--release <tag>`
+  to choose another, with the tag as GitHub shows it: `v<n>.<n>.<n>`, optionally with `-preview`.
+  Pre-releases are accepted and reported as such. Nothing older than `v1.11.510` is. No Server
+  upgrade is needed to move to another release.
+- Only the release fetched last is kept and served, newer or older.
+- Without `--release` the stored release is kept. If it is intact, the command does nothing; if a
+  file is missing or altered, it downloads that release again.
+- If the command cannot tell which release is stored, it changes nothing: name one with
+  `--release`.
+- A fetch that fails leaves what was stored as it was. An Install winget running during a fetch of
+  a release may end failed.
+
 ## 8. Backups
 
 Nightly: `pg_dump` plus `/var/lib/valencermm`, sent by restic to an S3-compatible bucket, keeping 14 daily snapshots. The state directory holds the CA key. Losing it means re-pairing every Endpoint.
