@@ -317,6 +317,7 @@ for (const [width, height] of [[1280, 800], [390, 844]]) {
     };
     await until(() => box.evaluate((e) => e === document.activeElement), "the search box to take focus");
     assert.ok(await within(box), "the search box is on screen");
+    assert.ok((await box.evaluate((e) => e.getBoundingClientRect().bottom + scrollY)) > height, "it opened below the fold");
 
     await box.fill("git");
     await box.press("Enter");

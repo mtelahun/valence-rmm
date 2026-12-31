@@ -189,6 +189,13 @@ async fn rpc(
         .encode_to_vec(),
         "ListSoftwareUpdates" => proto::ListSoftwareUpdatesResponse {
             state: valencermm_proto::common::v1::SoftwareUpdatesState::Known.into(),
+            // Enough rows that what is under the install form starts below the fold.
+            items: (1..=6)
+                .map(|n| valencermm_proto::common::v1::SoftwareUpdate {
+                    id: format!("Vendor.App{n}"),
+                    ..Default::default()
+                })
+                .collect(),
             ..Default::default()
         }
         .encode_to_vec(),
