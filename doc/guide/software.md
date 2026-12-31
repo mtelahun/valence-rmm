@@ -36,6 +36,8 @@ Only machine-wide applications from the winget source are listed. Applications p
 
 An Agent older than this version does not say why, so only "winget not available on this Endpoint" shows, without a button.
 
+If winget's update check itself fails, as it may with an old winget, the Agent sends nothing: the tab shows no new note or button (it stays empty if the Agent never reported), but `valencermm software bootstrap-winget` still works there.
+
 **CLI:**
 
 ```sh
@@ -168,7 +170,8 @@ winget is missing or too old. It asks you to confirm, naming the Endpoint, and s
 cancel. The button is disabled, with the reason beside it, while the Endpoint is revoked or Offline,
 a Software install is running on it, or an Update Install is requested or running. A refusal from
 the Server is shown under it. The note goes away when the install succeeds; if the Agent's check
-after it failed, at the next hourly check or **Check now**.
+after it failed, at the next hourly check or **Check now** (with winget missing the Software tab has
+no such button: use the one on the **Updates** tab).
 
 **CLI:**
 

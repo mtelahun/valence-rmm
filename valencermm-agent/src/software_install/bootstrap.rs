@@ -22,7 +22,7 @@ use super::{cancel_marker, compare_versions, linux, unrun};
 use crate::system_tool::system_tool;
 use crate::winget;
 
-/// The oldest winget tested; an older one is upgraded. Nothing else looks at this.
+/// The oldest winget tested; an older one is upgraded.
 const MIN_WINGET: &str = "1.11.510";
 /// The whole download of the release's files.
 const DOWNLOAD_LIMIT: Duration = Duration::from_secs(30 * 60);
