@@ -10721,7 +10721,7 @@ mod tests {
         groups.sort();
         assert_eq!(
             groups,
-            [("docker".to_string(), 1), ("cask/docker".to_string(), 1)]
+            [("cask/docker".to_string(), 1), ("docker".to_string(), 1)]
         );
     }
 

@@ -701,7 +701,7 @@ mod tests {
         let ep = endpoint(&pool).await;
         let list = updates(SoftwareUpdatesState::Known, &["docker", "cask/docker"]);
         software_updates(&pool, ep, &list).await.unwrap();
-        assert_eq!(update_rows(&pool, ep).await, ["docker", "cask/docker"]);
+        assert_eq!(update_rows(&pool, ep).await, ["cask/docker", "docker"]);
     }
 
     async fn updates_state(pool: &PgPool, ep: Uuid) -> (Option<i32>, Option<DateTime<Utc>>) {
