@@ -10692,6 +10692,43 @@ mod tests {
     }
 
     #[sqlx::test]
+    async fn a_formula_and_the_cask_of_its_name_are_grouped_apart(pool: PgPool) {
+        let (mut client, pool) = start(pool).await;
+        let admin = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let eps = env_and_endpoints(&pool, &["formula", "cask"]).await;
+        // As two Macs send them: a cask's id carries its tap.
+        for (&ep, id) in eps.iter().zip(["docker", "homebrew/cask/docker"]) {
+            windows_with_software_updates(&pool, ep, &[id]).await;
+            set_os_family(&pool, ep, "macos").await;
+        }
+        sqlx::query("UPDATE software_updates SET source = 'homebrew'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let search = SearchSoftwareUpdatesRequest {
+            text: "docker".into(),
+            group_by_application: true,
+            ..Default::default()
+        };
+        let r = client.search_software_updates(authed(search, &admin)).await;
+        let mut groups: Vec<_> = r
+            .unwrap()
+            .into_inner()
+            .groups
+            .into_iter()
+            .map(|g| (g.winget_id, g.endpoint_count))
+            .collect();
+        groups.sort();
+        assert_eq!(
+            groups,
+            [
+                ("docker".to_string(), 1),
+                ("homebrew/cask/docker".to_string(), 1)
+            ]
+        );
+    }
+
+    #[sqlx::test]
     async fn search_software_updates_matches_groups_counts_and_respects_access(pool: PgPool) {
         let (mut client, pool) = start(pool).await;
         let admin = login(&mut client, "admin", PASSWORD).await.unwrap();

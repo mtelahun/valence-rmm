@@ -17,6 +17,8 @@ use crate::system_tool::system_tool;
 
 /// The whole check (update, outdated and info) gives up after this long.
 const TIMEOUT: Duration = Duration::from_secs(300);
+/// The most of that `brew update` may take, so that a slow one leaves the rest their turn.
+const UPDATE_TIMEOUT: Duration = Duration::from_secs(180);
 /// The most a brew call may print.
 const LIMIT: u64 = 16 * 1024 * 1024;
 /// The file in the state folder that holds when `brew update` last started, in Unix seconds.
@@ -38,8 +40,8 @@ async fn check_one(marker: PathBuf) -> Option<SoftwareUpdates> {
         return Some(updates(SoftwareUpdatesState::NotAvailable, Vec::new()));
     };
     let deadline = Instant::now() + TIMEOUT;
-    check_with(&marker, |args| {
-        run(command(uid, brew, args), deadline, LIMIT)
+    check_with(&marker, deadline, |args, until| {
+        run(command(uid, brew, args), until, LIMIT)
     })
     .await
 }
@@ -125,10 +127,11 @@ async fn run(mut cmd: Command, deadline: Instant, limit: u64) -> Option<(i32, Ve
     }
 }
 
-/// The check itself, with `run` standing for one brew call.
+/// The check itself, with `run` standing for one brew call and the time it has to end by.
 async fn check_with<F>(
     marker: &Path,
-    run: impl Fn(&'static [&'static str]) -> F,
+    deadline: Instant,
+    run: impl Fn(&'static [&'static str], Instant) -> F,
 ) -> Option<SoftwareUpdates>
 where
     F: Future<Output = Option<(i32, Vec<u8>)>>,
@@ -146,12 +149,12 @@ where
         && std::fs::write(marker, now.to_string()).is_ok()
     {
         // Stale data is better than no report, so the result doesn't matter.
-        run(&["update"]).await;
+        run(&["update"], deadline.min(Instant::now() + UPDATE_TIMEOUT)).await;
     }
-    let (0, outdated) = run(&["outdated", "--json=v2"]).await? else {
+    let (0, outdated) = run(&["outdated", "--json=v2"], deadline).await? else {
         return None;
     };
-    let (0, info) = run(&["info", "--json=v2", "--installed"]).await? else {
+    let (0, info) = run(&["info", "--json=v2", "--installed"], deadline).await? else {
         return None;
     };
     Some(updates(
@@ -203,7 +206,6 @@ fn parse(outdated: &[u8], info: &[u8]) -> Option<Vec<SoftwareUpdate>> {
     let outdated: Value = serde_json::from_slice(outdated).ok()?;
     let info: Value = serde_json::from_slice(info).ok()?;
     let mut items = Vec::new();
-    let mut formulae = 0;
     for (kind, read) in [
         ("formulae", formula as fn(&Value) -> Option<Installed<'_>>),
         ("casks", cask),
@@ -226,16 +228,15 @@ fn parse(outdated: &[u8], info: &[u8]) -> Option<Vec<SoftwareUpdate>> {
                 tap if tap.contains('/') => tap,
                 _ => return None,
             };
-            // A cask that shares a listed formula's name is told apart by its tap.
-            let shared = items[..formulae]
-                .iter()
-                .any(|i: &SoftwareUpdate| i.id == id);
+            // A cask always carries its tap, so that its id is never a formula's, on this Mac or
+            // on another: the Server groups Endpoints by id.
+            let id = if kind == "casks" {
+                format!("{}/{}", found.tap.as_str()?, found.names[1])
+            } else {
+                id.into()
+            };
             items.push(SoftwareUpdate {
-                id: if shared {
-                    format!("{}/{}", found.tap.as_str()?, found.names[1])
-                } else {
-                    id.into()
-                },
+                id,
                 name: found.name.into(),
                 installed: item
                     .get("installed_versions")?
@@ -246,9 +247,6 @@ fn parse(outdated: &[u8], info: &[u8]) -> Option<Vec<SoftwareUpdate>> {
                 available: item.get("current_version")?.as_str()?.into(),
                 source: source.into(),
             });
-        }
-        if kind == "formulae" {
-            formulae = items.len();
         }
     }
     Some(items)
@@ -288,7 +286,7 @@ mod tests {
                 "homebrew",
             ],
             [
-                "session-manager-plugin",
+                "homebrew/cask/session-manager-plugin",
                 "session-manager-plugin",
                 "1.2.700.0",
                 "1.2.707.0",
@@ -411,7 +409,7 @@ mod tests {
         update_code: i32,
     ) -> (Option<SoftwareUpdates>, Vec<&'static str>) {
         let calls = Mutex::new(Vec::new());
-        let result = check_with(marker, |args| {
+        let result = check_with(marker, Instant::now() + TIMEOUT, |args, _| {
             calls.lock().unwrap().push(args[0]);
             let (code, out) = match args[0] {
                 "update" => (update_code, &b""[..]),
@@ -435,6 +433,26 @@ mod tests {
         }
         let (list, _) = checked(&marker, (0, OUTDATED), 0).await;
         assert_eq!(list.unwrap().state(), SoftwareUpdatesState::Known);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refresh_that_uses_all_its_time_still_gives_a_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let deadline = Instant::now() + TIMEOUT;
+        let marker = dir.path().join(MARKER);
+        let list = check_with(&marker, deadline, |args, until| async move {
+            let out = match args[0] {
+                "update" => {
+                    tokio::time::sleep_until(until).await;
+                    return None;
+                }
+                "outdated" => OUTDATED,
+                _ => INFO,
+            };
+            (Instant::now() < until).then(|| (0, out.to_vec()))
+        })
+        .await;
+        assert!(list.is_some());
     }
 
     #[tokio::test]
