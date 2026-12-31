@@ -1025,6 +1025,17 @@ mod tests {
         assert_eq!(alerts.unwrap(), 0);
 
         // The same rows from winget, on Windows, do count.
+        let windows = endpoint_in(&pool, env, "windows", "UTC").await;
+        sqlx::query(
+            "UPDATE inventories SET inventory =
+                 (SELECT inventory FROM inventories WHERE endpoint_id = $2)
+             WHERE endpoint_id = $1",
+        )
+        .bind(mac)
+        .bind(windows)
+        .execute(&pool)
+        .await
+        .unwrap();
         sqlx::query("UPDATE software_updates SET source = 'winget'")
             .execute(&pool)
             .await
