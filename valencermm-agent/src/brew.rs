@@ -228,10 +228,10 @@ fn parse(outdated: &[u8], info: &[u8]) -> Option<Vec<SoftwareUpdate>> {
                 tap if tap.contains('/') => tap,
                 _ => return None,
             };
-            // A cask always carries its tap, so that its id is never a formula's, on this Mac or
-            // on another: the Server groups Endpoints by id.
+            // A formula's id is `name` or `owner/repo/name`, never two parts, so a cask's is
+            // never a formula's, on this Mac or on another: the Server groups Endpoints by id.
             let id = if kind == "casks" {
-                format!("{}/{}", found.tap.as_str()?, found.names[1])
+                format!("cask/{}", found.names[1])
             } else {
                 id.into()
             };
@@ -279,14 +279,14 @@ mod tests {
             ],
             ["docker", "docker", "28.2.0", "28.3.0", "homebrew"],
             [
-                "homebrew/cask/docker",
+                "cask/docker",
                 "Docker Desktop",
                 "4.40.0",
                 "4.41.0",
                 "homebrew",
             ],
             [
-                "homebrew/cask/session-manager-plugin",
+                "cask/session-manager-plugin",
                 "session-manager-plugin",
                 "1.2.700.0",
                 "1.2.707.0",
@@ -294,6 +294,24 @@ mod tests {
             ],
         ];
         assert_eq!(got, want);
+    }
+
+    #[test]
+    fn a_tap_formula_and_cask_of_one_name_have_different_ids() {
+        let outdated = br#"{
+            "formulae": [{"name": "owner/repo/tool", "installed_versions": ["1"], "current_version": "2"}],
+            "casks": [{"name": "owner/repo/tool", "installed_versions": ["1"], "current_version": "2"}]
+        }"#;
+        let info = br#"{
+            "formulae": [{"name": "tool", "full_name": "owner/repo/tool", "tap": "owner/repo"}],
+            "casks": [{"token": "tool", "full_token": "owner/repo/tool", "name": [], "tap": "owner/repo", "auto_updates": null}]
+        }"#;
+        let ids: Vec<_> = parse(outdated, info)
+            .unwrap()
+            .into_iter()
+            .map(|i| i.id)
+            .collect();
+        assert_eq!(ids, ["owner/repo/tool", "cask/tool"]);
     }
 
     #[test]

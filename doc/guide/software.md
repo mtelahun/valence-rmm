@@ -42,7 +42,7 @@ On a macOS Endpoint with [Homebrew](https://brew.sh), the Agent reports the outd
 - Homebrew must be where it installs itself: `/opt/homebrew` on Apple silicon, `/usr/local` on Intel. Without it, or if root owns it, the Software tab says "Homebrew not available on this Endpoint" (`valencermm software updates` says the same).
 - A failed check (`brew` busy, an error, or more than 5 minutes) keeps the last list.
 - Left out: casks that update themselves, and pinned formulae and casks.
-- A formula from a third-party tap is listed by its full name, such as `azure/bicep/bicep`. A cask is always listed with its tap in front, such as `homebrew/cask/firefox`, so that it is never taken for a formula of the same name.
+- A formula from a third-party tap is listed by its full name, such as `azure/bicep/bicep`. A cask is listed with `cask/` in front, such as `cask/firefox`, so that it is never taken for a formula of the same name.
 
 The list is only reported: there is no installing, upgrading, uninstalling or holding of Homebrew software yet, no **Upgrade on these Endpoints**, and nothing on it makes an Endpoint Behind.
 

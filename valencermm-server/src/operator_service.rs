@@ -10696,8 +10696,8 @@ mod tests {
         let (mut client, pool) = start(pool).await;
         let admin = login(&mut client, "admin", PASSWORD).await.unwrap();
         let eps = env_and_endpoints(&pool, &["formula", "cask"]).await;
-        // As two Macs send them: a cask's id carries its tap.
-        for (&ep, id) in eps.iter().zip(["docker", "homebrew/cask/docker"]) {
+        // As two Macs send them: a cask's id starts with `cask/`.
+        for (&ep, id) in eps.iter().zip(["docker", "cask/docker"]) {
             windows_with_software_updates(&pool, ep, &[id]).await;
             set_os_family(&pool, ep, "macos").await;
         }
@@ -10721,10 +10721,7 @@ mod tests {
         groups.sort();
         assert_eq!(
             groups,
-            [
-                ("docker".to_string(), 1),
-                ("homebrew/cask/docker".to_string(), 1)
-            ]
+            [("docker".to_string(), 1), ("cask/docker".to_string(), 1)]
         );
     }
 
