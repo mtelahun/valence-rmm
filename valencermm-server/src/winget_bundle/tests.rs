@@ -86,6 +86,9 @@ fn tree(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     let mut found = BTreeMap::new();
     for entry in std::fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
+        if path.ends_with(LOCK) {
+            continue;
+        }
         if path.is_dir() {
             found.extend(tree(&path));
             found.insert(path, Vec::new());
@@ -392,4 +395,86 @@ fn githubs_release_names_its_assets() {
     assert_eq!(release.assets, ["a.txt"]);
     assert!(release.prerelease);
     assert!(parse_release(br#"{"message":"rate limited"}"#).is_err());
+}
+
+/// Runs another fetch in the middle of this one's download.
+struct During<'a> {
+    pool: &'a PgPool,
+    dir: &'a Path,
+    source: Fake,
+    second: RefCell<Option<String>>,
+}
+
+impl Source for During<'_> {
+    async fn release(&self, tag: &str) -> anyhow::Result<Option<Release>> {
+        self.source.release(tag).await
+    }
+
+    async fn download(&self, tag: &str, name: &str, dest: &Path) -> anyhow::Result<()> {
+        self.source.download(tag, name, dest).await?;
+        if name == MSIXBUNDLE {
+            let (second, _) = run(self.pool, self.dir, None, &self.source).await;
+            *self.second.borrow_mut() = second.err().map(|e| e.to_string());
+        }
+        Ok(())
+    }
+}
+
+#[sqlx::test]
+async fn a_second_fetch_is_refused_while_one_runs_and_a_killed_ones_files_are_removed(
+    pool: PgPool,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let left = dir.path().join(format!("{STAGING_PREFIX}killed"));
+    std::fs::create_dir(&left).unwrap();
+    let source = During {
+        pool: &pool,
+        dir: dir.path(),
+        source: Fake::with(&[(DEFAULT_RELEASE, LICENSE)]),
+        second: RefCell::new(None),
+    };
+    let mut out = Vec::new();
+    fetch(&pool, dir.path(), None, &source, &mut out)
+        .await
+        .unwrap();
+    let second = source.second.take().unwrap();
+    assert!(second.contains("another winget-bundle fetch"), "{second}");
+    assert!(!left.exists());
+    assert!(stored(dir.path()).is_some());
+}
+
+#[sqlx::test]
+async fn a_fetch_whose_audit_entry_is_not_committed_keeps_the_previous_release(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    let source = Fake::with(&[(DEFAULT_RELEASE, LICENSE), ("v1.29.380", LICENSE)]);
+    // The insert succeeds and the commit fails.
+    for statement in [
+        "CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql
+         AS $$ BEGIN RAISE EXCEPTION 'commit refused'; END $$",
+        "CREATE CONSTRAINT TRIGGER refuse AFTER INSERT ON audit_log
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION refuse()",
+    ] {
+        sqlx::query(statement).execute(&pool).await.unwrap();
+    }
+    // With no bundle yet, none is left.
+    let (result, _) = run(&pool, dir.path(), None, &source).await;
+    assert!(format!("{:#}", result.unwrap_err()).contains("commit refused"));
+    assert!(!dir.path().join(BUNDLE_DIR).exists());
+
+    sqlx::query("ALTER TABLE audit_log DISABLE TRIGGER refuse")
+        .execute(&pool)
+        .await
+        .unwrap();
+    run(&pool, dir.path(), None, &source).await.0.unwrap();
+    sqlx::query("ALTER TABLE audit_log ENABLE TRIGGER refuse")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let before = tree(dir.path());
+    let (result, out) = run(&pool, dir.path(), Some("v1.29.380"), &source).await;
+    assert!(result.is_err());
+    assert_eq!(out, "");
+    assert_eq!(stored(dir.path()).unwrap().tag, DEFAULT_RELEASE);
+    assert_eq!(tree(dir.path()), before);
+    assert_eq!(audits(&pool).await.len(), 1);
 }

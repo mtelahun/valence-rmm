@@ -32,6 +32,8 @@ const MIN_VERSION: &str = "1.11.510";
 const BUNDLE_DIR: &str = "winget-bundle";
 const MANIFEST: &str = "manifest.json";
 const STAGING_PREFIX: &str = "winget-download-";
+/// Locked while a fetch runs; the system releases it when the process ends, however it ends.
+const LOCK: &str = "winget-fetch.lock";
 
 const MSIXBUNDLE: &str = "Microsoft.DesktopAppInstaller_8wekyb3d8bbwe.msixbundle";
 const MSIXBUNDLE_SHA256: &str = "Microsoft.DesktopAppInstaller_8wekyb3d8bbwe.txt";
@@ -162,6 +164,19 @@ pub async fn fetch(
     if let Some(tag) = release {
         check_tag(tag).map_err(anyhow::Error::msg)?;
     }
+    std::fs::create_dir_all(state_dir)?;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(state_dir.join(LOCK))?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => anyhow::bail!(
+            "another winget-bundle fetch is running on {}",
+            state_dir.display()
+        ),
+        Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+    }
     let bundle_dir = state_dir.join(BUNDLE_DIR);
     let previous = stored(state_dir);
     let tag = match (release, &previous) {
@@ -187,8 +202,7 @@ pub async fn fetch(
         )?;
     }
 
-    std::fs::create_dir_all(state_dir)?;
-    // Left by a fetch that was killed.
+    // Left by a fetch that was killed: the lock says none is running.
     for entry in std::fs::read_dir(state_dir)? {
         let entry = entry?;
         if entry
@@ -211,7 +225,8 @@ pub async fn fetch(
             dir,
             files,
         };
-        // The entry is written first and committed once the bundle is in place.
+        // The entry is written first and committed once the bundle is in place; if it can't be,
+        // the previous bundle is put back.
         let mut tx = pool.begin().await?;
         let sha256: serde_json::Map<String, serde_json::Value> = manifest
             .files
@@ -231,8 +246,16 @@ pub async fn fetch(
             },
         )
         .await?;
+        let existed = bundle_dir.try_exists()?;
+        let old = std::fs::read(bundle_dir.join(MANIFEST)).ok();
         replace(&bundle_dir, &staging, &manifest)?;
-        tx.commit().await?;
+        if let Err(e) = tx.commit().await {
+            restore(&bundle_dir, existed, old.as_deref(), &manifest.dir).with_context(|| {
+                format!("the Audit entry failed ({e}) and {tag} is stored all the same")
+            })?;
+            return Err(anyhow::Error::new(e).context("writing the Audit entry"));
+        }
+        prune(&bundle_dir, &manifest.dir)?;
         if prerelease {
             writeln!(out, "{tag} is a pre-release")?;
         }
@@ -359,31 +382,57 @@ fn intact(bundle_dir: &Path, manifest: &Manifest) -> bool {
         })
 }
 
-/// Moves `staging` in as the bundle. The rename of the manifest is what replaces the old one.
+/// Puts `manifest` in place with one rename.
+fn write_manifest(bundle_dir: &Path, manifest: &[u8]) -> std::io::Result<()> {
+    let tmp = bundle_dir.join("manifest.tmp");
+    let written = std::fs::File::create(&tmp)
+        .and_then(|mut file| {
+            file.write_all(manifest)?;
+            file.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&tmp, bundle_dir.join(MANIFEST)));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
+}
+
+/// Moves `staging` in as the bundle. The rename of the manifest is what replaces the old one, whose
+/// files stay until `prune`.
 fn replace(bundle_dir: &Path, staging: &Path, manifest: &Manifest) -> anyhow::Result<()> {
     let created = !bundle_dir.try_exists()?;
     std::fs::create_dir_all(bundle_dir)?;
     let files = bundle_dir.join(&manifest.dir);
-    let tmp = bundle_dir.join("manifest.tmp");
     let moved = std::fs::rename(staging, &files)
-        .and_then(|()| {
-            let mut file = std::fs::File::create(&tmp)?;
-            file.write_all(manifest_json(manifest).to_string().as_bytes())?;
-            file.sync_all()
-        })
-        .and_then(|()| std::fs::rename(&tmp, bundle_dir.join(MANIFEST)));
+        .and_then(|()| write_manifest(bundle_dir, manifest_json(manifest).to_string().as_bytes()));
     if let Err(e) = moved {
         let _ = std::fs::remove_dir_all(&files);
-        let _ = std::fs::remove_file(&tmp);
         if created {
             let _ = std::fs::remove_dir(bundle_dir);
         }
         return Err(e.into());
     }
-    // Only the one last fetched is kept.
+    Ok(())
+}
+
+/// Undoes a `replace` of `dir`: `old` is the manifest there was, `existed` whether the folder was.
+fn restore(bundle_dir: &Path, existed: bool, old: Option<&[u8]>, dir: &str) -> std::io::Result<()> {
+    match old {
+        Some(old) => write_manifest(bundle_dir, old)?,
+        None => std::fs::remove_file(bundle_dir.join(MANIFEST))?,
+    }
+    std::fs::remove_dir_all(bundle_dir.join(dir))?;
+    if !existed {
+        std::fs::remove_dir(bundle_dir)?;
+    }
+    Ok(())
+}
+
+/// Removes all but the manifest and `dir`: only the release fetched last is kept.
+fn prune(bundle_dir: &Path, dir: &str) -> std::io::Result<()> {
     for entry in std::fs::read_dir(bundle_dir)?.flatten() {
         let name = entry.file_name();
-        if name != MANIFEST && name != manifest.dir.as_str() {
+        if name != MANIFEST && name != dir {
             let path = entry.path();
             let _ = std::fs::remove_dir_all(&path).or_else(|_| std::fs::remove_file(&path));
         }

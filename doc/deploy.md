@@ -152,6 +152,7 @@ backup of that directory holds it too. The running Server uses it at once. The S
   file is missing or altered, it downloads that release again.
 - If the command cannot tell which release is stored, it changes nothing: name one with
   `--release`.
+- Only one fetch runs at a time; a second is refused until the first ends.
 - A fetch that fails leaves what was stored as it was. An Install winget running during a fetch of
   a release may end failed.
 
