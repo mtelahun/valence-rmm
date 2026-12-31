@@ -1268,6 +1268,7 @@ mod tests {
             ids: vec!["htop".into(), "-y".into()],
             uninstall: false,
             version: None,
+            bootstrap: false,
         };
         run_task(&host, dir.path(), &request).await.unwrap();
         assert_eq!(*host.refreshed.lock().unwrap(), 1);
@@ -1295,6 +1296,7 @@ mod tests {
             ids: vec!["htop".into(), "curl".into()],
             uninstall: false,
             version: None,
+            bootstrap: false,
         };
         run_task(&host, dir.path(), &request).await.unwrap();
         assert!(host.ran.lock().unwrap().is_empty());

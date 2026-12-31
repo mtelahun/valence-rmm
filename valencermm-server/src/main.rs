@@ -7,7 +7,7 @@ use clap::{Parser, Subcommand};
 use valencermm_proto::agent::v1::agent_service_server::AgentServiceServer;
 use valencermm_server::{
     agent_service, agent_updates, ca, db, email, jobs, operator_service, operators, sessions,
-    webhooks,
+    webhooks, winget_bundle,
 };
 
 #[derive(Parser)]
@@ -82,12 +82,31 @@ enum Command {
         #[command(subcommand)]
         command: OperatorCommand,
     },
+    /// The winget release that Install winget puts on Endpoints (run on the Server host).
+    WingetBundle {
+        #[command(subcommand)]
+        command: WingetBundleCommand,
+    },
 }
 
 #[derive(Subcommand)]
 enum OperatorCommand {
     /// Create an Operator; prompts for the password.
     Add { username: String, email: String },
+}
+
+#[derive(Subcommand)]
+enum WingetBundleCommand {
+    /// Download a winget release from github.com/microsoft/winget-cli and keep it.
+    Fetch {
+        /// The release tag, such as v1.30.320. Without it the stored release is kept, or
+        /// v1.30.320 is fetched when there is none.
+        #[arg(long)]
+        release: Option<String>,
+        /// The Server's state directory.
+        #[arg(long, default_value = "/var/lib/valencermm")]
+        state_dir: PathBuf,
+    },
 }
 
 #[tokio::main]
@@ -168,6 +187,7 @@ async fn main() -> anyhow::Result<()> {
                 public_url,
                 webhook_tls,
                 releases: releases.clone(),
+                state_dir: state_dir.clone(),
                 login_limiter: Default::default(),
             };
             let operator_tls = operator_service::tls_config(
@@ -182,6 +202,7 @@ async fn main() -> anyhow::Result<()> {
                     sessions,
                     settings,
                     releases,
+                    state_dir,
                 }))
                 .serve(agent_listen);
             let operator_listener = tokio::net::TcpListener::bind(operator_listen).await?;
@@ -191,6 +212,19 @@ async fn main() -> anyhow::Result<()> {
                 async { agent_server.await.map_err(anyhow::Error::from) },
                 operator_service::serve(operator_api, operator_tls, operator_listener),
             )?;
+        }
+        Command::WingetBundle {
+            command: WingetBundleCommand::Fetch { release, state_dir },
+        } => {
+            let pool = db::connect(&database_url).await?;
+            winget_bundle::fetch(
+                &pool,
+                &state_dir,
+                release.as_deref(),
+                &winget_bundle::GitHub,
+                &mut std::io::stdout(),
+            )
+            .await?;
         }
         Command::Operator {
             command: OperatorCommand::Add { username, email },

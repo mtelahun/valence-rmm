@@ -180,6 +180,10 @@ service OperatorService {
   // available, busy, nothing to install) are returned as a record in that state. Needs the same
   // right as InstallUpdates. INVALID_ARGUMENT for a bad id list.
   rpc InstallSoftware(InstallSoftwareRequest) returns (SoftwareInstallRecord);
+  // Installs winget on one Windows Endpoint from the release the Server holds. Needs the same right
+  // as InstallSoftware. Refusals (Offline, not Windows, busy) are returned as a record in that
+  // state; FAILED_PRECONDITION without a release on the Server or for an older Agent.
+  rpc BootstrapWinget(BootstrapWingetRequest) returns (SoftwareInstallRecord);
   // Runs one Software install (or uninstall, with `action`) per Endpoint of an Environment,
   // ordered by hostname then id. Each returned record's status is that Endpoint's outcome
   // (refusals are not errors). The ids are checked once before any Endpoint is touched:
@@ -1297,6 +1301,10 @@ message ListUpdateInstallsResponse {
 }
 
 // --- Software Installs ---
+
+message BootstrapWingetRequest {
+  string endpoint_id = 1;
+}
 
 message InstallSoftwareRequest {
   string endpoint_id = 1;

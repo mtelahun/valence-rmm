@@ -17,6 +17,8 @@ use prost::Message;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, Notify};
 use tokio::time::Instant;
+use tonic::transport::Channel;
+use valencermm_proto::agent::v1::agent_service_client::AgentServiceClient;
 use valencermm_proto::agent::v1::{agent_message, AgentMessage, SoftwareInstallStarted};
 use valencermm_proto::common::v1::{
     SoftwareInstallAction, SoftwareInstallOutcome, SoftwareInstallRequest, SoftwareInstallResult,
@@ -26,6 +28,7 @@ use valencermm_proto::common::v1::{
 use crate::update_install::valid_id as valid_install_id;
 use crate::{updates, winget};
 
+mod bootstrap;
 mod linux;
 
 const DIR_PREFIX: &str = "software-install-";
@@ -202,6 +205,9 @@ struct Request {
     /// Absent in a file written before pinned installs existed: unpinned.
     #[serde(default)]
     version: Option<String>,
+    /// Absent in a file written before Install winget existed.
+    #[serde(default)]
+    bootstrap: bool,
 }
 
 /// One line of `results.jsonl`.
@@ -313,6 +319,8 @@ fn write_outcome(dir: &Path, outcome: &SoftwareInstallOutcome) -> std::io::Resul
 /// The outcome of an install that did not finish: the results written so far, the rest failed
 /// (cancelled when an Operator cancelled it).
 fn settled(request: &Request, dir: &Path) -> SoftwareInstallOutcome {
+    // What an interrupted Install winget downloaded.
+    let _ = std::fs::remove_dir_all(bootstrap::files_dir(dir));
     SoftwareInstallOutcome {
         id: request.id.clone(),
         results: complete(&request.ids, read_lines(dir), cancel_marker(dir).exists()),
@@ -487,6 +495,15 @@ pub async fn run_task(dir: &Path, id: &str) -> anyhow::Result<()> {
     let task_dir = dir.join(format!("{DIR_PREFIX}{id}"));
     let request = read_request(&task_dir).filter(|r| r.id == id);
     let request = request.ok_or_else(|| anyhow::anyhow!("no Software install {id}"))?;
+    if request.bootstrap {
+        let done = run_ids(&task_dir, &request, None, |_, _| {
+            bootstrap::provision(&bootstrap::System, &task_dir)
+        })
+        .await;
+        // After every result, a cancel that came before `provision` included.
+        let _ = std::fs::remove_dir_all(bootstrap::files_dir(&task_dir));
+        return done;
+    }
     #[cfg(target_os = "linux")]
     return linux::run_task(&linux::System::new(dir), &task_dir, &request).await;
     #[cfg(not(target_os = "linux"))]
@@ -656,6 +673,7 @@ impl SoftwareInstaller {
             uninstall: req.action() == SoftwareInstallAction::Uninstall,
             ids: req.ids,
             version: req.version.filter(|v| !v.is_empty()),
+            bootstrap: false,
         };
         let valid_name = if cfg!(target_os = "linux") {
             linux::valid_name
@@ -689,6 +707,69 @@ impl SoftwareInstaller {
         let _ = tx.send(m).await;
         drop(tx); // Don't hold the Session open while the install runs.
         self.watch(&req.id).await;
+    }
+
+    /// Handles a request to install winget: downloads the release's files from the Server, then
+    /// starts the task, and waits for its outcome like `request`. What needs no task (not
+    /// supported, already there, a failed download) is recorded here.
+    pub async fn bootstrap(
+        self: Arc<Self>,
+        req: SoftwareInstallRequest,
+        tx: mpsc::Sender<AgentMessage>,
+        client: AgentServiceClient<Channel>,
+    ) {
+        let dir = self.task_dir(&req.id);
+        if !valid_install_id(&req.id) || dir.exists() {
+            self.accepted.lock().unwrap().remove(&req.id);
+            return;
+        }
+        let request = Request {
+            id: req.id.clone(),
+            ids: req.ids,
+            uninstall: false,
+            version: None,
+            bootstrap: true,
+        };
+        let written = std::fs::create_dir_all(&dir)
+            .and_then(|()| std::fs::write(dir.join("request.json"), serde_json::to_vec(&request)?));
+        if self.accepted.lock().unwrap().remove(&req.id) == Some(true) && written.is_ok() {
+            write_cancel_marker(&dir);
+        }
+        let started = SoftwareInstallStarted { id: req.id.clone() };
+        let m = AgentMessage {
+            message: Some(agent_message::Message::SoftwareInstallStarted(started)),
+        };
+        let _ = tx.send(m).await;
+        drop(tx); // Don't hold the Session open while it downloads and installs.
+        let mut source = bootstrap::Server {
+            client,
+            id: req.id.clone(),
+        };
+        let done = match written {
+            Err(e) => Some(unrun("winget", Kind::Failed)).inspect(|_| {
+                eprintln!("Install winget {}: {e}", req.id);
+            }),
+            Ok(()) if cancel_marker(&dir).exists() => Some(unrun("winget", Kind::Cancelled)),
+            Ok(()) => bootstrap::prepare(&bootstrap::System, &mut source, &dir, &req.bundle).await,
+        };
+        match done {
+            Some(result) => {
+                let _ = std::fs::create_dir_all(&dir);
+                let _ = run_ids(&dir, &request, None, |_, _| {
+                    std::future::ready(result.clone())
+                })
+                .await;
+            }
+            None if !cancel_marker(&dir).exists() && self.start(&req.id).await => {
+                return self.watch(&req.id).await;
+            }
+            // Cancelled during the download, or the task could not start.
+            None => {
+                let _ = write_outcome(&dir, &settled(&request, &dir));
+            }
+        }
+        let _ = std::fs::remove_dir_all(bootstrap::files_dir(&dir));
+        self.ready.notify_one();
     }
 
     /// After an Agent restart: waits for each task still running, or settles one that ended while
@@ -954,6 +1035,7 @@ mod tests {
             ids: vec!["A.A".into(), "B.B".into(), "C.C".into()],
             uninstall: false,
             version: None,
+            bootstrap: false,
         };
         let outcome = settled(&request, dir.path());
         let got: Vec<_> = outcome
@@ -977,6 +1059,7 @@ mod tests {
             ids: vec!["A.A".into(), "B.B".into(), "C.C".into()],
             uninstall: false,
             version: None,
+            bootstrap: false,
         }
     }
 
@@ -1103,6 +1186,7 @@ mod tests {
             ids: vec!["A.A".into()],
             uninstall: true,
             version: None,
+            bootstrap: false,
         };
         std::fs::write(
             dir.path().join("request.json"),
@@ -1127,6 +1211,7 @@ mod tests {
             ids: vec!["A.A".into(), "B.B".into()],
             action: SoftwareInstallAction::Uninstall as i32,
             version: None,
+            bundle: Vec::new(),
         };
         installer.clone().request(req, tx).await;
         assert!(read_request(&installer.task_dir(ID)).unwrap().uninstall);
@@ -1138,6 +1223,7 @@ mod tests {
             ids: vec!["A.A".into(), "B.B".into(), "C.C".into()],
             uninstall: true,
             version: None,
+            bootstrap: false,
         };
         run_ids(&task, &request, None, |n, id| {
             let task = task.clone();
@@ -1176,6 +1262,7 @@ mod tests {
             ids: ids.iter().map(|&i| i.into()).collect(),
             action: 0,
             version: None,
+            bundle: Vec::new(),
         }
     }
 
@@ -1317,6 +1404,7 @@ mod tests {
             ids: vec!["Git.Git".into(), "a;b".into()],
             action: 0,
             version: None,
+            bundle: Vec::new(),
         };
         installer.clone().request(req, tx).await;
         let unsent = installer.unsent();

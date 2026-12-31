@@ -78,6 +78,7 @@ async fn start(pool: PgPool) -> Rig {
                 ca: ca.clone(),
                 sessions: sessions.clone(),
                 settings,
+                state_dir: "/nonexistent".into(),
                 releases: releases.clone(),
             }))
             .serve_with_incoming(tonic::transport::server::TcpIncoming::from(agent_listener)),
@@ -102,6 +103,7 @@ async fn start(pool: PgPool) -> Rig {
         webhook_allow_private: true,
         public_url: Some("https://rmm.example.com".to_string()),
         webhook_tls: valencermm_server::webhooks::client_config(),
+        state_dir: "/nonexistent".into(),
         releases,
         login_limiter: Default::default(),
     };

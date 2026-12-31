@@ -13,16 +13,19 @@ use uuid::Uuid;
 use valencermm_proto::agent::v1::agent_service_server::AgentService;
 use valencermm_proto::agent::v1::{
     agent_message, remote_desktop_from_agent, remote_shell_from_agent, server_message,
-    AgentMessage, DownloadAgentChunk, DownloadAgentRequest, HelloAck, PairRequest, PairResponse,
-    RemoteDesktopFromAgent, RemoteDesktopToAgent, RemoteShellFromAgent, RemoteShellToAgent,
-    RenewCertificateRequest, RenewCertificateResponse, ServerMessage,
+    AgentMessage, DownloadAgentChunk, DownloadAgentRequest, DownloadWingetBundleChunk,
+    DownloadWingetBundleRequest, HelloAck, PairRequest, PairResponse, RemoteDesktopFromAgent,
+    RemoteDesktopToAgent, RemoteShellFromAgent, RemoteShellToAgent, RenewCertificateRequest,
+    RenewCertificateResponse, ServerMessage,
 };
 
 use crate::auth::internal;
 use crate::ca::{Ca, IssuedCert};
 use crate::remote_control::{self, AgentCall, Kind, ToAgent};
 use crate::sessions::{Registration, Sessions, Settings};
-use crate::{agent_updates, commands, ingest, pairing, software_installs, update_installs};
+use crate::{
+    agent_updates, commands, ingest, pairing, software_installs, update_installs, winget_bundle,
+};
 
 /// Agents older than this protocol version are refused at Hello.
 pub const MIN_PROTOCOL_VERSION: u32 = 1;
@@ -34,6 +37,8 @@ pub struct AgentApi {
     pub settings: Settings,
     /// The Agent releases folder, for Agent updates.
     pub releases: agent_updates::Releases,
+    /// The Server's --state-dir, for the winget bundle.
+    pub state_dir: std::path::PathBuf,
 }
 
 impl AgentApi {
@@ -256,7 +261,6 @@ impl AgentService for AgentApi {
         &self,
         req: Request<DownloadAgentRequest>,
     ) -> Result<Response<Self::DownloadAgentStream>, Status> {
-        use tokio::io::AsyncReadExt;
         let endpoint_id = authenticated_endpoint(&self.pool, &req).await?;
         let not_found = || Status::not_found("no pending Agent update with that id");
         let id: Uuid = req.into_inner().id.parse().map_err(|_| not_found())?;
@@ -264,26 +268,55 @@ impl AgentService for AgentApi {
             .await
             .map_err(internal)?
             .ok_or_else(not_found)?;
-        let mut file = tokio::fs::File::open(&path).await.map_err(internal)?;
-        let (tx, rx) = mpsc::channel(4);
-        tokio::spawn(async move {
-            let mut buf = vec![0; 256 * 1024];
-            loop {
-                let chunk = match file.read(&mut buf).await {
-                    Ok(0) => return,
-                    Ok(n) => Ok(DownloadAgentChunk {
-                        data: buf[..n].to_vec(),
-                    }),
-                    Err(e) => Err(internal(e)),
-                };
-                let end = chunk.is_err();
-                if tx.send(chunk).await.is_err() || end {
-                    return;
-                }
-            }
-        });
-        Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+        let chunk = |data| DownloadAgentChunk { data };
+        Ok(Response::new(file_chunks(&path, chunk).await?))
     }
+
+    type DownloadWingetBundleStream = BoxStream<DownloadWingetBundleChunk>;
+
+    async fn download_winget_bundle(
+        &self,
+        req: Request<DownloadWingetBundleRequest>,
+    ) -> Result<Response<Self::DownloadWingetBundleStream>, Status> {
+        let endpoint_id = authenticated_endpoint(&self.pool, &req).await?;
+        let not_found = || Status::not_found("no such file of a running Install winget");
+        let req = req.into_inner();
+        let id: Uuid = req.id.parse().map_err(|_| not_found())?;
+        if !software_installs::bootstrapping(&self.pool, endpoint_id, id)
+            .await
+            .map_err(internal)?
+        {
+            return Err(not_found());
+        }
+        let path = winget_bundle::file_path(&self.state_dir, &req.name).ok_or_else(not_found)?;
+        let chunk = |data| DownloadWingetBundleChunk { data };
+        Ok(Response::new(file_chunks(&path, chunk).await?))
+    }
+}
+
+/// The file in chunks, each made into a message by `chunk`.
+async fn file_chunks<T: Send + 'static>(
+    path: &std::path::Path,
+    chunk: fn(Vec<u8>) -> T,
+) -> Result<BoxStream<T>, Status> {
+    use tokio::io::AsyncReadExt;
+    let mut file = tokio::fs::File::open(path).await.map_err(internal)?;
+    let (tx, rx) = mpsc::channel(4);
+    tokio::spawn(async move {
+        let mut buf = vec![0; 256 * 1024];
+        loop {
+            let next = match file.read(&mut buf).await {
+                Ok(0) => return,
+                Ok(n) => Ok(chunk(buf[..n].to_vec())),
+                Err(e) => Err(internal(e)),
+            };
+            let end = next.is_err();
+            if tx.send(next).await.is_err() || end {
+                return;
+            }
+        }
+    });
+    Ok(Box::pin(ReceiverStream::new(rx)))
 }
 
 /// Reads one Session's messages until the Agent disconnects, goes silent past `offline_after`,
@@ -578,6 +611,7 @@ mod tests {
             ca,
             sessions: sessions.clone(),
             settings,
+            state_dir: dir.path().to_owned(),
             releases: crate::agent_updates::Releases::new(dir.path().join("agent-releases")),
         };
         tokio::spawn(
@@ -1628,6 +1662,83 @@ mod tests {
     }
 
     /// A Running Software install of `ep`, cancelled by `cancelled_by` if given.
+    #[sqlx::test]
+    async fn the_winget_bundle_goes_only_to_the_endpoint_installing_it(pool: PgPool) {
+        use valencermm_proto::agent::v1::DownloadWingetBundleRequest;
+        use valencermm_proto::common::v1::SoftwareInstallAction;
+        let h = start(pool).await;
+        crate::winget_bundle::tests::store_bundle(h._dir.path());
+        let (ep, identity) = paired_endpoint(&h).await;
+        let (_, other) = paired_endpoint(&h).await;
+        let insert = |id: Uuid, action: SoftwareInstallAction| {
+            sqlx::query(
+                "INSERT INTO software_installs (id, endpoint_id, endpoint_hostname,
+                                                operator_username, status, action)
+                 VALUES ($1, $2, '', 'alice', 1, $3)",
+            )
+            .bind(id)
+            .bind(ep)
+            .bind(action as i16)
+            .execute(&h.pool)
+        };
+        let id = Uuid::now_v7();
+        insert(id, SoftwareInstallAction::BootstrapWinget)
+            .await
+            .unwrap();
+        let download = |identity: &Identity, id: Uuid, name: &str| {
+            let channel = h.client(Some(identity.clone()));
+            let request = DownloadWingetBundleRequest {
+                id: id.to_string(),
+                name: name.into(),
+            };
+            async move {
+                let mut stream = channel
+                    .await
+                    .download_winget_bundle(request)
+                    .await?
+                    .into_inner();
+                let mut bytes = Vec::new();
+                while let Some(chunk) = stream.message().await? {
+                    bytes.extend(chunk.data);
+                }
+                Ok::<_, tonic::Status>(bytes)
+            }
+        };
+        let name = "DesktopAppInstaller_Dependencies.zip";
+        let refused = |r: Result<Vec<u8>, tonic::Status>| r.unwrap_err().code();
+
+        assert_eq!(
+            download(&identity, id, name).await.unwrap(),
+            name.as_bytes()
+        );
+        for name in ["manifest.json", "../manifest.json", "other"] {
+            assert_eq!(
+                refused(download(&identity, id, name).await),
+                tonic::Code::NotFound
+            );
+        }
+        assert_eq!(
+            refused(download(&other, id, name).await),
+            tonic::Code::NotFound
+        );
+        sqlx::query("UPDATE software_installs SET status = 2")
+            .execute(&h.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            refused(download(&identity, id, name).await),
+            tonic::Code::NotFound
+        );
+        let ordinary = Uuid::now_v7();
+        insert(ordinary, SoftwareInstallAction::Install)
+            .await
+            .unwrap();
+        assert_eq!(
+            refused(download(&identity, ordinary, name).await),
+            tonic::Code::NotFound
+        );
+    }
+
     async fn running_install(h: &Harness, ep: Uuid, cancelled_by: Option<&str>) -> Uuid {
         let id = Uuid::now_v7();
         sqlx::query(

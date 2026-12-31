@@ -44,6 +44,7 @@ async fn start(pool: PgPool) -> Server {
         webhook_allow_private: false,
         public_url: None,
         webhook_tls: webhooks::client_config(),
+        state_dir: "/nonexistent".into(),
         releases: agent_updates::Releases::new("/nonexistent"),
         login_limiter: Default::default(),
     };
