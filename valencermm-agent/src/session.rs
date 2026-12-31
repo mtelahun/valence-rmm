@@ -194,7 +194,7 @@ pub async fn session_once(
         interval_or(ack.sample_interval, 30),
         ack.watched_services,
     )));
-    let software_updates = telemetry::SoftwareUpdatesSent::default();
+    let software_updates = telemetry::SoftwareUpdatesSent::new(&paired.dir);
     let required: Arc<[String]> = ack.required_applications.into();
     let _inventory = AbortOnDrop(tokio::spawn(telemetry::send_inventory(
         tx.clone(),

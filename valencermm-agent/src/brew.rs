@@ -1,6 +1,6 @@
 //! Software updates from Homebrew, on a macOS Endpoint. The Agent runs as root and brew never
 //! does: every call goes through `sudo` as the account that owns Homebrew's files.
-// Compiled and unit-tested everywhere, but only macOS runs it.
+//! Compiled and unit-tested everywhere, like `winget.rs`, but only macOS runs it.
 
 use std::future::Future;
 use std::path::Path;
@@ -249,6 +249,206 @@ fn parse(outdated: &[u8], info: &[u8]) -> Option<Vec<SoftwareUpdate>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    const OUTDATED: &[u8] = include_bytes!("../test/brew/outdated.json");
+    const INFO: &[u8] = include_bytes!("../test/brew/info.json");
+
+    #[test]
+    fn parses_what_brew_prints() {
+        let got: Vec<_> = parse(OUTDATED, INFO)
+            .unwrap()
+            .into_iter()
+            .map(|i| [i.id, i.name, i.installed, i.available, i.source])
+            .collect();
+        // Not the pinned formula, nor the cask that updates itself.
+        let want = [
+            ["aws-c-auth", "aws-c-auth", "1.2.0", "1.2.1", "homebrew"],
+            [
+                "azure/bicep/bicep",
+                "bicep",
+                "0.49.2",
+                "0.50.24",
+                "azure/bicep",
+            ],
+            ["docker", "docker", "28.2.0", "28.3.0", "homebrew"],
+            [
+                "homebrew/cask/docker",
+                "Docker Desktop",
+                "4.40.0",
+                "4.41.0",
+                "homebrew",
+            ],
+            [
+                "session-manager-plugin",
+                "session-manager-plugin",
+                "1.2.700.0",
+                "1.2.707.0",
+                "homebrew",
+            ],
+        ];
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn a_missing_key_or_item_fails_the_list() {
+        let info = std::str::from_utf8(INFO).unwrap();
+        // Each on an entry that is not outdated or is left out, too.
+        for (key, renamed) in [
+            (r#""full_name": "tree""#, r#""fullName": "tree""#),
+            (
+                r#""tap": "homebrew/core"}
+  ]"#,
+                r#""Tap": "homebrew/core"}
+  ]"#,
+            ),
+            (r#""full_token": "firefox""#, r#""fulltoken": "firefox""#),
+            (r#""auto_updates": true"#, r#""autoUpdates": true"#),
+            (r#""token": "docker""#, r#""token": "other""#),
+        ] {
+            let changed = info.replace(key, renamed);
+            assert_ne!(changed, info);
+            // The last leaves the cask "docker" to be found by its full token.
+            let failed = parse(OUTDATED, changed.as_bytes()).is_none();
+            assert_eq!(failed, !renamed.contains("other"), "{renamed}");
+        }
+        let missing = info.replace(
+            r#""name": "aws-c-auth", "full_name": "aws-c-auth""#,
+            r#""name": "x", "full_name": "x""#,
+        );
+        assert!(parse(OUTDATED, missing.as_bytes()).is_none());
+    }
+
+    #[test]
+    fn one_prefix_per_architecture() {
+        assert_eq!(layout(true), ("/opt/homebrew/bin/brew", "/opt/homebrew"));
+        assert_eq!(
+            layout(false),
+            ("/usr/local/bin/brew", "/usr/local/Homebrew")
+        );
+    }
+
+    #[test]
+    fn no_homebrew_is_told_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let brew = dir.path().join("brew");
+        assert_eq!(owner(&brew, dir.path()), Some(None));
+        std::fs::write(&brew, "").unwrap();
+        assert_eq!(owner(&brew, &dir.path().join("none")), Some(None));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn root_never_runs_brew() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let brew = dir.path().join("brew");
+        std::fs::write(&brew, "").unwrap();
+        // `/` belongs to root.
+        assert_eq!(owner(&brew, Path::new("/")), Some(None));
+        let me = dir.path().metadata().unwrap().uid();
+        assert_eq!(owner(&brew, dir.path()), Some((me != 0).then_some(me)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn brew_runs_through_sudo() {
+        let cmd = command(501, "/opt/homebrew/bin/brew", &["update"]);
+        let cmd = cmd.as_std();
+        assert_eq!(cmd.get_program(), "/usr/bin/sudo");
+        let args: Vec<_> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
+        assert_eq!(
+            args,
+            [
+                "-n",
+                "-H",
+                "-u",
+                "#501",
+                "/usr/bin/env",
+                "HOMEBREW_NO_AUTO_UPDATE=1",
+                "/opt/homebrew/bin/brew",
+                "update"
+            ]
+        );
+        assert_eq!(cmd.get_current_dir(), Some(Path::new("/")));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn too_much_output_or_too_long_is_no_result() {
+        let sh = |script: &str| {
+            let mut cmd = Command::new(system_tool("sh"));
+            cmd.args(["-c", script])
+                .stdout(Stdio::piped())
+                .process_group(0);
+            cmd
+        };
+        let soon = Instant::now() + Duration::from_secs(30);
+        assert_eq!(
+            run(sh("printf 1234"), soon, 4).await,
+            Some((0, b"1234".to_vec()))
+        );
+        assert_eq!(run(sh("printf 12345"), soon, 4).await, None);
+        // The kill reaches what the shell started, which holds the pipe.
+        let now = Instant::now() + Duration::from_millis(100);
+        assert_eq!(run(sh("sleep 30; true"), now, 4).await, None);
+    }
+
+    /// `check_with` against a brew that answers `outdated` and `info` as given, and the calls
+    /// it made.
+    async fn checked(
+        marker: &Path,
+        outdated: (i32, &[u8]),
+        update_code: i32,
+    ) -> (Option<SoftwareUpdates>, Vec<&'static str>) {
+        let calls = Mutex::new(Vec::new());
+        let result = check_with(marker, |args| {
+            calls.lock().unwrap().push(args[0]);
+            let (code, out) = match args[0] {
+                "update" => (update_code, &b""[..]),
+                "outdated" => outdated,
+                _ => (0, INFO),
+            };
+            let answer = Some((code, out.to_vec()));
+            async move { answer }
+        })
+        .await;
+        (result, calls.into_inner().unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_failed_call_is_a_failed_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join(MARKER);
+        let unknown = br#"{"formulae": [{"name": "nope"}], "casks": []}"#;
+        for outdated in [(1, OUTDATED), (0, &b"Error: locked"[..]), (0, unknown)] {
+            assert!(checked(&marker, outdated, 0).await.0.is_none());
+        }
+        let (list, _) = checked(&marker, (0, OUTDATED), 0).await;
+        assert_eq!(list.unwrap().state(), SoftwareUpdatesState::Known);
+    }
+
+    #[tokio::test]
+    async fn update_runs_once_a_day_and_may_fail() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join(MARKER);
+        let (list, calls) = checked(&marker, (0, OUTDATED), 1).await;
+        assert!(list.is_some());
+        assert_eq!(calls, ["update", "outdated", "info"]);
+        // The marker, not memory, holds this, so it holds after a restart too.
+        assert_eq!(
+            checked(&marker, (0, OUTDATED), 0).await.1,
+            ["outdated", "info"]
+        );
+        std::fs::write(&marker, "0").unwrap();
+        assert_eq!(checked(&marker, (0, OUTDATED), 0).await.1[0], "update");
+        // No marker, no update.
+        let unwritable = dir.path().join("none").join(MARKER);
+        assert_eq!(
+            checked(&unwritable, (0, OUTDATED), 0).await.1,
+            ["outdated", "info"]
+        );
+    }
 
     /// Run by CI on macOS as root with an empty environment:
     /// `sudo env -i <test binary> brew::tests::real_check_as_root --ignored --exact`.
