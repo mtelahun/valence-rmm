@@ -25,6 +25,8 @@ use crate::operator_service::{holds_for, operator_has_access, ts};
 use crate::sessions::Sessions;
 use crate::update_installs::busy_with_update_install;
 
+/// The first Agent protocol version that answers a winget catalog search.
+pub const CATALOG_SEARCH_PROTOCOL_VERSION: u32 = 13;
 /// The first Agent protocol version that can cancel a Software install.
 pub const CANCEL_PROTOCOL_VERSION: u32 = 5;
 /// The first Agent protocol version that knows uninstall; an older one would install the ids.

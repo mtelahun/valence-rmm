@@ -106,7 +106,7 @@ Webhook URLs must be `https`. Before each post the Server resolves the host and 
 | Open a Remote Shell (as root or SYSTEM) | yes | yes |
 | Take over a screen (Console Takeover) | yes | yes |
 | Install Updates, set the Update policy and Holds | yes | yes |
-| Install Software: start and cancel Software installs, and uninstalls, of winget applications (Windows), and package installs and uninstalls on Linux | yes | yes |
+| Install Software: start and cancel Software installs, and uninstalls, of winget applications (Windows), and package installs and uninstalls on Linux; winget catalog search on a Windows Endpoint (it runs winget as SYSTEM and is not audited) | yes | yes |
 | Create and revoke Pairing Tokens | yes | yes |
 | Update Agents, revoke and delete Endpoints | yes | yes |
 | Resolve, snooze and annotate Alerts | yes | yes |

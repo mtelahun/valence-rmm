@@ -16,7 +16,7 @@ use valencermm_proto::operator::v1::*;
 
 use output::{
     alert_details, bytes, details, endpoint_required_applications_details, left_out_line,
-    not_an_uninstall, parse_duration, parse_until, render_alerts,
+    not_an_uninstall, parse_duration, parse_until, render_alerts, render_catalog,
     render_environment_software_installs, render_macos_check, render_notifications,
     render_software, render_software_install, render_software_installs, render_software_matches,
     render_software_update_groups, render_software_update_matches, render_software_updates,
@@ -224,6 +224,13 @@ enum SoftwareCmd {
     },
     /// The Software updates winget reported for an Endpoint (Windows).
     Updates { endpoint: String },
+    /// Search the winget catalog live on a Windows Endpoint, for the id to install. The
+    /// Endpoint must be Online.
+    Catalog {
+        endpoint: String,
+        /// 2 to 64 characters of ASCII letters, digits, space and . - _ +, not starting with -.
+        query: String,
+    },
     /// Install or upgrade winget applications on a Windows Endpoint, one at a time. The
     /// Endpoint must be Online. Never reboots. On a Linux Endpoint it installs packages by name
     /// with apt or dnf (never upgrades; upgrades are Updates, see Patching). With --environment, do it on every Endpoint of
@@ -2085,6 +2092,21 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 .map_err(access)?
                 .into_inner();
             println!("{}", render_software_updates(&r, macos, json));
+        }
+        Cmd::Software {
+            command: SoftwareCmd::Catalog { endpoint, query },
+        } => {
+            let mut api = Api::from_saved().await?;
+            let endpoint_id = endpoint_by_ref(&mut api, &endpoint).await?.id;
+            let r = api
+                .client
+                .search_software_catalog(
+                    api.req(SearchSoftwareCatalogRequest { endpoint_id, query }),
+                )
+                .await
+                .map_err(access)?
+                .into_inner();
+            println!("{}", render_catalog(&r, json));
         }
         Cmd::Software {
             command:

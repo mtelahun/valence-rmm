@@ -118,6 +118,15 @@ enum SoftwareUpdatesState {
   SOFTWARE_UPDATES_STATE_KNOWN = 2;
 }
 
+// One application found by a search of a package catalog.
+message CatalogPackage {
+  string id = 1;
+  string name = 2;
+  // The latest version in the source.
+  string version = 3;
+  string source = 4;
+}
+
 // One application with a newer version in a package source.
 message SoftwareUpdate {
   // The package id in the source, such as Microsoft.VisualStudio.2022.Community.
