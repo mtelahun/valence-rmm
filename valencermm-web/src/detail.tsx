@@ -328,7 +328,7 @@ function Updates({ endpoint, failed }: { endpoint: Endpoint; failed: (e: unknown
       .checkUpdates({ endpointId: id })
       .then((r) => {
         const refreshed = r.metadataRefreshedAt ? `Updates refreshed ${when(r.metadataRefreshedAt)}` : "refresh time unknown";
-        setChecked(`${r.regular} regular, ${r.security} security; ${refreshed}`);
+        setChecked(macos ? "Check done. macOS reports no Updates." : `${r.regular} regular, ${r.security} security; ${refreshed}`);
         setChecks((n) => n + 1);
       })
       .catch((e: unknown) => {
@@ -923,7 +923,7 @@ function Inventory({ endpoint }: { endpoint: Endpoint }) {
 }
 
 // What winget reports as updatable on a Windows Endpoint, with the controls that install them.
-function SoftwareUpdates({ id, linux, result, idle, required, reload, installed, failed }: { id: string; linux: boolean; result: ListSoftwareUpdatesResponse | undefined; idle: boolean; required: string[]; reload: () => void; installed: () => void; failed: (e: unknown) => void }) {
+function SoftwareUpdates({ id, linux, macos, result, idle, required, reload, installed, failed }: { id: string; linux: boolean; macos: boolean; result: ListSoftwareUpdatesResponse | undefined; idle: boolean; required: string[]; reload: () => void; installed: () => void; failed: (e: unknown) => void }) {
   const [selected, setSelected] = useState<string[]>([]);
   const [apps, setApps] = useState("");
   const [version, setVersion] = useState("");
@@ -959,7 +959,8 @@ function SoftwareUpdates({ id, linux, result, idle, required, reload, installed,
       .checkUpdates({ endpointId: id })
       .then((r) => {
         const refreshed = r.metadataRefreshedAt ? `Updates refreshed ${when(r.metadataRefreshedAt)}` : "refresh time unknown";
-        setChecked(`${r.regular} regular, ${r.security} security; ${refreshed}`);
+        // Homebrew's list is what was checked on macOS, which reports no Updates.
+        setChecked(macos ? "Software updates checked." : `${r.regular} regular, ${r.security} security; ${refreshed}`);
         setSelected([]);
         reload();
         installed();
@@ -1000,6 +1001,8 @@ function SoftwareUpdates({ id, linux, result, idle, required, reload, installed,
     return null; // Loading, or not reported yet.
   }
   const known = linux || result?.state === SoftwareUpdatesState.KNOWN;
+  // Homebrew's Software updates are only reported; nothing installs them.
+  const installable = known && !macos;
   return (
     <>
       {!linux && <h3>Software updates</h3>}
@@ -1008,7 +1011,7 @@ function SoftwareUpdates({ id, linux, result, idle, required, reload, installed,
           Install and uninstall packages by name; upgrades are Updates; see <a href={`#/endpoints/${id}/patching`}>Patching</a>.
         </p>
       )}
-      {!linux && result?.state === SoftwareUpdatesState.NOT_AVAILABLE && <p class="muted">winget not available on this Endpoint</p>}
+      {!linux && result?.state === SoftwareUpdatesState.NOT_AVAILABLE && <p class="muted">{macos ? "Homebrew not available on this Endpoint" : "winget not available on this Endpoint"}</p>}
       {!linux && result && known && result.items.length === 0 && <p class="muted">No Software updates, as reported {ago(result.collectedAt!)}.</p>}
       {!linux && result && known && result.items.length > 0 && (
         <>
@@ -1016,12 +1019,16 @@ function SoftwareUpdates({ id, linux, result, idle, required, reload, installed,
             {result.items.length} available, as reported {ago(result.collectedAt!)}
           </p>
           <div class="toolbar" style="justify-content: flex-start">
-            <button onClick={() => void request({ ids: selected })} disabled={busy || selected.length === 0}>
-              {busy && !removing ? "Installing…" : "Install selected"}
-            </button>
-            <button onClick={() => void request({ all: true })} disabled={busy}>
-              Upgrade all
-            </button>
+            {!macos && (
+              <>
+                <button onClick={() => void request({ ids: selected })} disabled={busy || selected.length === 0}>
+                  {busy && !removing ? "Installing…" : "Install selected"}
+                </button>
+                <button onClick={() => void request({ all: true })} disabled={busy}>
+                  Upgrade all
+                </button>
+              </>
+            )}
             <button onClick={checkNow} disabled={checking || idle}>
               {checking ? "Checking…" : "Check now"}
             </button>
@@ -1030,8 +1037,8 @@ function SoftwareUpdates({ id, linux, result, idle, required, reload, installed,
             <table>
               <thead>
                 <tr>
-                  <th></th>
-                  <th>winget id</th>
+                  {!macos && <th></th>}
+                  <th>{macos ? "id" : "winget id"}</th>
                   <th>Name</th>
                   <th>Installed → available</th>
                 </tr>
@@ -1039,14 +1046,16 @@ function SoftwareUpdates({ id, linux, result, idle, required, reload, installed,
               <tbody>
                 {result.items.map((i) => (
                   <tr key={i.id}>
-                    <td>
-                      <input
-                        type="checkbox"
-                        aria-label={`Select ${i.id}`}
-                        checked={selected.includes(i.id)}
-                        onChange={(e) => setSelected(e.currentTarget.checked ? [...selected, i.id] : selected.filter((s) => s !== i.id))}
-                      />
-                    </td>
+                    {!macos && (
+                      <td>
+                        <input
+                          type="checkbox"
+                          aria-label={`Select ${i.id}`}
+                          checked={selected.includes(i.id)}
+                          onChange={(e) => setSelected(e.currentTarget.checked ? [...selected, i.id] : selected.filter((s) => s !== i.id))}
+                        />
+                      </td>
+                    )}
                     <td>{i.id}</td>
                     <td>{i.name}</td>
                     <td>
@@ -1059,7 +1068,7 @@ function SoftwareUpdates({ id, linux, result, idle, required, reload, installed,
           </div>
         </>
       )}
-      {known && (
+      {installable && (
         <form class="stack" onSubmit={submitApps}>
           <label>
             Install application{" "}
@@ -1083,7 +1092,7 @@ function SoftwareUpdates({ id, linux, result, idle, required, reload, installed,
           <button type="submit" disabled={busy || appIds.length === 0 || !!pinError}>{busy && !removing ? "Installing…" : "Install"}</button>
         </form>
       )}
-      {known && (
+      {installable && (
         <form class="stack" onSubmit={submitRemovals}>
           <label>
             Uninstall application{" "}
@@ -1355,6 +1364,7 @@ function SoftwareInstalls({ id, reloads, installed, failed }: { id: string; relo
 function Software({ endpoint, setEndpoint, windows, idle, failed }: { endpoint: Endpoint; setEndpoint: (e: Endpoint) => void; windows: boolean; idle: boolean; failed: (e: unknown) => void }) {
   const id = endpoint.id;
   const linux = endpoint.inventory?.os?.family === "linux";
+  const macos = endpoint.inventory?.os?.family === "macos";
   const [required, setRequired] = useState<string[]>([]); // The Environment's Required applications, for the uninstall warning.
   const [result, setResult] = useState<{ items: SoftwareItem[]; at: Timestamp | undefined } | undefined>(undefined);
   const [filter, setFilter] = useState("");
@@ -1363,9 +1373,9 @@ function Software({ endpoint, setEndpoint, windows, idle, failed }: { endpoint: 
   const [installLoads, setInstallLoads] = useState(0); // Bumped after a request to reload the Software installs.
 
   useEffect(() => {
-    if (!windows) return;
+    if (!windows && !macos) return;
     api.listSoftwareUpdates({ endpointId: id }).then(setUpdates).catch(failed);
-  }, [id, windows, updateLoads]);
+  }, [id, windows, macos, updateLoads]);
 
   useEffect(() => {
     if (!windows) return;
@@ -1393,7 +1403,7 @@ function Software({ endpoint, setEndpoint, windows, idle, failed }: { endpoint: 
 
   return (
     <section>
-      {(windows || linux) && <SoftwareUpdates id={id} linux={linux} result={updates} idle={idle} required={required} reload={() => setUpdateLoads((n) => n + 1)} installed={() => setInstallLoads((n) => n + 1)} failed={failed} />}
+      {(windows || linux || macos) && <SoftwareUpdates id={id} linux={linux} macos={macos} result={updates} idle={idle} required={required} reload={() => setUpdateLoads((n) => n + 1)} installed={() => setInstallLoads((n) => n + 1)} failed={failed} />}
       {windows && endpoint.requiredApplications.length > 0 && <RequiredApplications endpoint={endpoint} setEndpoint={setEndpoint} idle={idle} installed={() => setInstallLoads((n) => n + 1)} failed={failed} />}
       <div class="toolbar">
         <h3>Installed software</h3>
