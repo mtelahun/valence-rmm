@@ -91,6 +91,33 @@ Without `--wait` the command prints the request and exits 0 if the Server accept
 
 The Server refuses, and the command exits non-zero, when the Endpoint is **skipped (offline)**, **not available** (not Windows, or no winget), **rejected (busy)** (a Software install or an Update Install is running there), or, with `--all`, there is **nothing to install**. **Skipped (offline)** also covers an Endpoint that is connected but is not taking messages. A refusal starts nothing and is shown in the history. Every accepted request is in the Audit log.
 
+### Search catalog
+
+To find the winget id of an application, search the winget catalog on a Windows Endpoint. The search runs live on that Endpoint, which must be Online and have winget, and nothing is stored.
+
+**Web UI:** on the Endpoint's **Software** tab, click **Search catalog** beside **Install application** (the link shows where that form does), type a name or id and click **Search**. **Use** on a row puts its id into **Install application**, replacing what was there; **Version** and **Hold** are left as they are. Nothing is installed until you click **Install**.
+
+**CLI:**
+
+```sh
+valencermm software catalog web-01 "visual studio"
+```
+
+It prints the id, name, latest version and source of each match.
+
+A search is 2 to 64 characters of ASCII letters, digits, space and `.`, `-`, `_` or `+`, and does not start with `-`. It returns at most 50 rows and searches only the `winget` source; "more results, refine your search" says there were more. winget may cut a long name short (ending in `…`). The Agent stops a search after 30 seconds. It is for Windows Endpoints only, is not in the Audit log, and runs while a Software install or an Update Install does. It needs the same right as installing software.
+
+The messages, apart from **no results**:
+
+- **catalog search is only for Windows Endpoints**
+- **Endpoint offline**
+- **Agent too old for catalog search**: update the Agent.
+- **winget not available**
+- **search timed out**
+- **search failed**, followed by the reason: winget could not be run, exited with an error, or printed something unreadable.
+
+It has not been tested on Windows 10, or on a Windows whose display language is not English.
+
 ### Install a pinned version
 
 To install exactly one version of one application, give a **Version**. On the Endpoint's **Software** tab, type one winget id into **Install application**, type the version into **Version (optional)** and click **Install**. On an Environment, use **Version (optional)** beside the ids under **Install software**. The form stops you when a Version goes with more than one id or with **Upgrade all**.
