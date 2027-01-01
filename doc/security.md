@@ -96,7 +96,9 @@ An Agent update is downloaded from the Server over the Agent's mutual-TLS connec
 ### Install winget
 
 Anyone who may install software on an Endpoint can have Microsoft's App Installer provisioned there
-for the whole machine, as SYSTEM. The Server reaches GitHub only when an admin of the host runs
+for the whole machine, as SYSTEM. Requested across an Environment, an install can wait for its turn.
+The Server reads the Operator's access again before it sends a waiting install; if it is lost, or the
+Operator is disabled or deleted, nothing is sent and the install ends failed. The Server reaches GitHub only when an admin of the host runs
 `valencermm-server winget-bundle fetch`, and whoever runs it picks the release, only from
 `microsoft/winget-cli`. Releases other than `v1.30.320` have not been tested with ValenceRMM. The
 release is stored in the state directory, and the Server gives its files only to the Agent of an

@@ -46,8 +46,8 @@ export function wingetRefused(status: number): boolean {
   return REFUSALS.includes(status);
 }
 
-/** Whether an Install winget in `pending` is no longer Running, so the winget setup may have
- *  changed. Adds the Running ones to `pending` and takes the finished ones out. */
+/** Whether an Install winget in `pending` ended, so the winget setup may have changed. Adds the
+ *  Running ones (and those waiting for their turn) to `pending` and takes the ended ones out. */
 export function wingetFinished(pending: Set<string>, installs: { id: string; winget: boolean; running: boolean }[]): boolean {
   let finished = false;
   for (const i of installs) {

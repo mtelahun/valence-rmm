@@ -20,6 +20,10 @@
   bootstrap-winget`, from a release that `valencermm-server winget-bundle fetch` keeps on the
   Server. Needs the Agent at this version. Agent protocol 14. See
   [the guide](doc/guide/software.md#install-winget).
+- Install winget on every Endpoint of an Environment, from **Install winget** on its page or with
+  `valencermm software bootstrap-winget --environment`. The Server sends to 5 Endpoints at a time;
+  the rest wait for their turn and can be cancelled. See
+  [the guide](doc/guide/software.md#install-winget-across-an-environment).
 - An Endpoint's **Software** tab and `valencermm software updates` say when winget is missing or
   too old, and whether this Windows version supports installing it. The tab has an **Install
   winget** button. Needs the Agent at this version to report. See

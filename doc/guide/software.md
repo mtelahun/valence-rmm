@@ -184,7 +184,9 @@ A Windows Endpoint without winget, with one older than 1.11.510, or with one tha
 **Web UI:** on the Endpoint's **Software** tab, **Install winget** appears next to the note that
 winget is missing, too old or cannot be used. It asks you to confirm, naming the Endpoint, and sends nothing if you
 cancel. The button is disabled, with the reason beside it, while the Endpoint is revoked or Offline,
-a Software install is running on it, or an Update Install is requested or running. A refusal from
+a Software install is running on it, or an Update Install is requested or running. While an install
+[requested for the Environment](#install-winget-across-an-environment) waits for its turn here, the
+button still works and its install starts at once; the page says so beside it. A refusal from
 the Server is shown under it. The note goes away when the install succeeds; if the Agent's check
 after it failed, the tab says so, and the note goes at the next successful check, hourly or with
 **Check now** (where the Software tab has no such button, use the one on the **Updates** tab).
@@ -221,6 +223,55 @@ The request is refused, and nothing is sent, when the Server holds no release
 (`no winget bundle on the Server; see doc/deploy.md`), the Endpoint is Offline or not Windows, its
 Agent is too old (`Agent too old for Install winget`), or an Update Install or another Software
 install is running. It needs the same right as installing software.
+
+### Install winget across an Environment
+
+You can request it for every Endpoint of an Environment. You need access to the Environment.
+
+**Web UI:** open the Environment's overview and find **Install winget**. Select **Install winget…**,
+check the Environment and the number of Endpoints, and confirm. The result lists each Endpoint with
+its outcome; the hostname of a waiting one links to its Software tab, where you can follow the
+install. The list does not update itself.
+
+**CLI:**
+
+```bash
+valencermm software bootstrap-winget --environment <name or id> [--wait]
+```
+
+Without a release on the Server the whole request is refused and nothing is stored. Otherwise each
+Endpoint has its own outcome:
+
+- **waiting for its turn**: accepted, with an entry in the Audit log. Nothing was sent yet.
+- **skipped (offline)**, **not available** (not Windows) or **Agent too old**: refused.
+- **rejected (busy)**: an Update Install or another Software install is running, or an Install
+  winget already waits on the Endpoint.
+- **access to the Environment was lost**: you lost access while the request ran. This Endpoint and
+  the ones after it are listed by id, and nothing was stored for them.
+
+**Waiting.** The Server lets 5 Endpoints at a time have a turn, oldest request first, so that it can
+send the files to each in time. A turn lasts until the install ends, the Endpoint goes Offline, or
+60 minutes have passed since it was sent. An install of one Endpoint (`bootstrap-winget <endpoint>`)
+takes a turn too but never waits for one. Waiting uses up none of the download and provisioning
+limits, survives a Server restart, and blocks nothing else on the Endpoint: Updates and other
+installs run as usual, and the Endpoint gets its turn after them. When the turn comes, an Endpoint
+that is Offline ends **skipped (offline)** (in the first 5 minutes after a Server start it waits for
+the Agent to reconnect), and one whose Agent is now too old ends **Agent too old**. If the Server
+holds no release any more, the install ends **failed**. Your access is checked again as well: if you
+lost access to the Environment, or your account was disabled or deleted, before the turn came,
+nothing is sent and the install ends **failed** with "access to the Environment was lost". You can
+[cancel a waiting install](#cancel-a-running-install). Do so if an Endpoint keeps waiting behind
+another install that never ends.
+
+Without `--wait` the command prints each Endpoint's outcome, with the install id of a waiting one,
+and exits 0 once the Server handled the request, even with refusals. With `--wait` it waits until
+every accepted install ended, which can take hours in a large Environment, and then prints how each
+one ended. It keeps trying while the Server cannot be reached, for example during a restart. Any
+other error, such as an expired sign-in, ends the wait for that Endpoint only: its row shows
+**result unknown** with the error and the install id, and the exit code is non-zero. Otherwise it
+exits 0 only if all of them ended installed, upgraded or already available. Endpoints
+refused at the request are shown but do not change the exit code; a loss of access makes it
+non-zero. Stopping the command does not stop the installs.
 
 ## Linux
 
@@ -301,6 +352,8 @@ A Server too old to uninstall across an Environment refuses the command (invalid
 
 You can cancel a Software install that is **Running**. The application running at that moment is never stopped: it finishes and records its normal result. Every application not yet started ends **cancelled**, and the install then ends **Finished**. The Endpoint must be Online, and its Agent recent enough to cancel.
 
+An install that is **Waiting for its turn** (see [Install winget across an Environment](#install-winget-across-an-environment)) ends **cancelled** at once, even when its Endpoint is Offline: nothing was sent to it. Cancel it the same way.
+
 **Web UI:** in the **Software installs** list, click **Cancel** on a Running row and confirm that the current application finishes first. The row then shows "cancel requested by <Operator> at <time>" until the install ends; afterwards the Finished row shows who cancelled and when, and **cancelled** results.
 
 **CLI:**
@@ -311,7 +364,7 @@ valencermm software cancel web-01 <install-id>     # the id shown by `software i
 
 It prints the install like `software installs` does. With `software install --wait`, a cancelled install exits non-zero, as **cancelled** counts as not installed.
 
-The Server refuses, and the command exits non-zero with its message, when the install is not Running (already Finished, or it was refused), when the Endpoint is Offline (or is connected but is not taking messages), or when its Agent is too old to cancel. An Operator's cancel that is refused is not kept for later, so cancel again once the Endpoint is back, if the install is still Running. Cancelling an install that already has a cancel requested changes nothing. A cancel that is accepted is in the Audit log (`cancel_software_install`); a refusal is not. An accepted cancel that did not reach the Endpoint (its connection had just dropped) is sent again when its Agent reconnects, while the install is still Running; it is in the Audit log once. The Agent keeps the cancel on disk, so an Agent restart or a reconnect does not lose it. A cancel that reaches the Agent before the install has started is applied as the install starts, so no application runs; until then the Agent holds it in memory only, so if the Agent restarts in that moment, the Server's resend at reconnect covers it.
+The Server refuses, and the command exits non-zero with its message, when the install is neither Running nor waiting (already Finished, or it was refused), when the Endpoint of a Running install is Offline (or is connected but is not taking messages), or when its Agent is too old to cancel. An Operator's cancel that is refused is not kept for later, so cancel again once the Endpoint is back, if the install is still Running. Cancelling an install that already has a cancel requested changes nothing. A cancel that is accepted is in the Audit log (`cancel_software_install`); a refusal is not. An accepted cancel that did not reach the Endpoint (its connection had just dropped) is sent again when its Agent reconnects, while the install is still Running; it is in the Audit log once. The Agent keeps the cancel on disk, so an Agent restart or a reconnect does not lose it. A cancel that reaches the Agent before the install has started is applied as the install starts, so no application runs; until then the Agent holds it in memory only, so if the Agent restarts in that moment, the Server's resend at reconnect covers it.
 
 ## Lost installs
 
