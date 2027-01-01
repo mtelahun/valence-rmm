@@ -3,14 +3,15 @@
 use chrono::{DateTime, Utc};
 use prost::Message;
 use serde_json::json;
-use sqlx::{Acquire, PgPool, Postgres};
+use sqlx::{Acquire, PgConnection, PgPool, Postgres};
 use uuid::Uuid;
+use valencermm_proto::agent::v1::{ListKind, ListTooLarge};
 use valencermm_proto::common::v1::{
     InstalledSoftware, Inventory, PendingUpdates, RequiredApplicationState, RequiredApplications,
     Sample, ServiceState, ServiceStatus, SoftwareUpdates, SoftwareUpdatesState, WingetSetup,
     WingetState,
 };
-use valencermm_proto::operator::v1::UpdateInstallRebootState;
+use valencermm_proto::operator::v1::{ListLimit, UpdateInstallRebootState};
 
 /// Stores the Inventory only if it differs from the latest one (ignoring `collected_at`),
 /// and keeps the Endpoint's hostname current. Returns whether a row was written.
@@ -46,6 +47,84 @@ pub async fn inventory(pool: &PgPool, endpoint_id: Uuid, inv: &Inventory) -> sql
         .await?;
     tx.commit().await?;
     Ok(true)
+}
+
+/// Records that a newer list than the stored one was too large, on the Server's clock. The stored
+/// list and its dates stay.
+pub async fn too_large<'a>(
+    db: impl Acquire<'a, Database = Postgres>,
+    endpoint_id: Uuid,
+    list: ListKind,
+    limit: ListLimit,
+) -> sqlx::Result<()> {
+    let mut tx = db.begin().await?;
+    sqlx::query(
+        "INSERT INTO oversized_lists (endpoint_id, list, passed_limit, reported_at)
+         VALUES ($1, $2, $3, now())
+         ON CONFLICT (endpoint_id, list) DO UPDATE SET
+             passed_limit = EXCLUDED.passed_limit, reported_at = EXCLUDED.reported_at",
+    )
+    .bind(endpoint_id)
+    .bind(list as i16)
+    .bind(limit as i16)
+    .execute(&mut *tx)
+    .await?;
+    // A list too large to send or store proves that winget is there and works.
+    if list == ListKind::SoftwareUpdates {
+        let stored: Option<Vec<u8>> =
+            sqlx::query_scalar("SELECT winget_setup FROM endpoints WHERE id = $1 FOR UPDATE")
+                .bind(endpoint_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        let setup = stored
+            .and_then(|b| WingetSetup::decode(b.as_slice()).ok())
+            .filter(|w| matches!(w.state(), WingetState::TooOld | WingetState::NewEnough))
+            .map(|w| {
+                WingetSetup {
+                    check_failed: false,
+                    ..w
+                }
+                .encode_to_vec()
+            });
+        sqlx::query("UPDATE endpoints SET winget_setup = $2 WHERE id = $1")
+            .bind(endpoint_id)
+            .bind(setup)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await
+}
+
+/// The Agent's report that it left a list out. Its size is untrusted, so it is only logged.
+pub async fn list_too_large(
+    pool: &PgPool,
+    endpoint_id: Uuid,
+    report: &ListTooLarge,
+) -> sqlx::Result<()> {
+    let list = report.list();
+    if list == ListKind::Unspecified {
+        return Ok(());
+    }
+    eprintln!(
+        "endpoint {endpoint_id}: {} of {} bytes too large to send",
+        list.as_str_name(),
+        report.bytes
+    );
+    too_large(pool, endpoint_id, list, ListLimit::AgentSize).await
+}
+
+/// Removes the warning, in the transaction that stores a list of that kind.
+async fn clear_too_large(
+    tx: &mut PgConnection,
+    endpoint_id: Uuid,
+    list: ListKind,
+) -> sqlx::Result<()> {
+    sqlx::query("DELETE FROM oversized_lists WHERE endpoint_id = $1 AND list = $2")
+        .bind(endpoint_id)
+        .bind(list as i16)
+        .execute(tx)
+        .await?;
+    Ok(())
 }
 
 /// Replaces the Endpoint's pending Updates with a known list: new keys get `first_seen_at = now()`,
@@ -113,6 +192,7 @@ pub async fn pending_updates(
     .bind(any_security)
     .execute(&mut *tx)
     .await?;
+    clear_too_large(&mut tx, endpoint_id, ListKind::PendingUpdates).await?;
     tx.commit().await
 }
 
@@ -136,7 +216,8 @@ pub async fn installed_software(
             "endpoint {endpoint_id}: installed software list of {} entries not stored",
             items.len()
         );
-        return Ok(());
+        let list = ListKind::InstalledSoftware;
+        return too_large(pool, endpoint_id, list, ListLimit::ServerEntries).await;
     }
     let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
     let versions: Vec<&str> = items.iter().map(|i| i.version.as_str()).collect();
@@ -162,6 +243,7 @@ pub async fn installed_software(
         .bind(endpoint_id)
         .execute(&mut *tx)
         .await?;
+    clear_too_large(&mut tx, endpoint_id, ListKind::InstalledSoftware).await?;
     tx.commit().await
 }
 
@@ -244,6 +326,7 @@ pub async fn software_updates<'a>(
                 .bind(winget_setup(list.winget.as_ref()))
                 .execute(&mut *tx)
                 .await?;
+            clear_too_large(&mut tx, endpoint_id, ListKind::SoftwareUpdates).await?;
             tx.commit().await?;
         }
         return Ok(());
@@ -253,7 +336,8 @@ pub async fn software_updates<'a>(
             "endpoint {endpoint_id}: Software updates list of {} entries not stored",
             list.items.len()
         );
-        return Ok(());
+        let list = ListKind::SoftwareUpdates;
+        return too_large(db, endpoint_id, list, ListLimit::ServerEntries).await;
     }
     let items = if state == SoftwareUpdatesState::Known {
         &list.items[..]
@@ -303,6 +387,7 @@ pub async fn software_updates<'a>(
     .bind(winget_setup(list.winget.as_ref()))
     .execute(&mut *tx)
     .await?;
+    clear_too_large(&mut tx, endpoint_id, ListKind::SoftwareUpdates).await?;
     tx.commit().await
 }
 

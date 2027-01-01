@@ -11,6 +11,7 @@ use sqlx::PgPool;
 use tonic::metadata::MetadataValue;
 use tonic::{Request, Response, Status};
 use uuid::Uuid;
+use valencermm_proto::agent::v1::ListKind;
 use valencermm_proto::agent::v1::{CatalogSearchOutcome, CatalogSearchReply};
 use valencermm_proto::common::v1::{
     CatalogPackage, CommandResult, DiskSample, InterfaceSample, Interpreter, Inventory,
@@ -1951,6 +1952,7 @@ impl OperatorService for OperatorApi {
         Ok(Response::new(ListPendingUpdatesResponse {
             refreshed_at: refreshed_at.map(ts),
             known: refreshed_at.is_some(),
+            too_large: too_large(&self.pool, id, ListKind::PendingUpdates).await?,
             updates: rows
                 .into_iter()
                 .map(
@@ -2006,6 +2008,7 @@ impl OperatorService for OperatorApi {
         .await
         .map_err(internal)?;
         Ok(Response::new(ListSoftwareUpdatesResponse {
+            too_large: too_large(&self.pool, id, ListKind::SoftwareUpdates).await?,
             winget: winget.and_then(|w| WingetSetup::decode(w.as_slice()).ok()),
             state: state.unwrap_or_default(),
             items: rows
@@ -2045,6 +2048,7 @@ impl OperatorService for OperatorApi {
         .await
         .map_err(internal)?;
         Ok(Response::new(ListInstalledSoftwareResponse {
+            too_large: too_large(&self.pool, id, ListKind::InstalledSoftware).await?,
             reported_at: reported_at.map(ts),
             items: rows
                 .into_iter()
@@ -4572,6 +4576,27 @@ fn sample_from_row(r: &SampleRow, raw: bool) -> Sample {
             .collect(),
         services: Vec::new(),
     }
+}
+
+/// The warning beside one of an Endpoint's lists, if a newer one was too large.
+async fn too_large(
+    pool: &PgPool,
+    endpoint_id: Uuid,
+    list: ListKind,
+) -> Result<Option<TooLargeList>, Status> {
+    let row: Option<(i16, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT passed_limit, reported_at FROM oversized_lists
+         WHERE endpoint_id = $1 AND list = $2",
+    )
+    .bind(endpoint_id)
+    .bind(list as i16)
+    .fetch_optional(pool)
+    .await
+    .map_err(internal)?;
+    Ok(row.map(|(limit, at)| TooLargeList {
+        limit: limit.into(),
+        reported_at: Some(ts(at)),
+    }))
 }
 
 fn no_endpoint() -> Status {

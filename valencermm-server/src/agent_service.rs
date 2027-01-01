@@ -393,6 +393,9 @@ async fn run_session(
             Some(agent_message::Message::SoftwareUpdates(list)) => {
                 log_err(ingest::software_updates(&pool, endpoint_id, &list).await)
             }
+            Some(agent_message::Message::ListTooLarge(report)) => {
+                log_err(ingest::list_too_large(&pool, endpoint_id, &report).await)
+            }
             Some(agent_message::Message::RequiredApplications(report)) => {
                 log_err(ingest::required_applications(&pool, endpoint_id, &report).await)
             }

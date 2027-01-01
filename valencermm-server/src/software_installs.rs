@@ -14,13 +14,15 @@ use sqlx::{PgConnection, PgExecutor, PgPool};
 use tokio::sync::mpsc::error::TrySendError;
 use uuid::Uuid;
 use valencermm_proto::agent::v1::{
-    server_message, ServerMessage, SoftwareInstallAck, SoftwareInstallCancel,
+    server_message, ListKind, ServerMessage, SoftwareInstallAck, SoftwareInstallCancel,
 };
 use valencermm_proto::common::v1::{
     Inventory, SoftwareInstallAction, SoftwareInstallOutcome, SoftwareInstallRequest,
     SoftwareInstallResult, SoftwareInstallResultKind, SoftwareUpdatesState, WingetBundleFile,
 };
-use valencermm_proto::operator::v1::{HoldOs, SoftwareInstallRecord, SoftwareInstallStatus};
+use valencermm_proto::operator::v1::{
+    HoldOs, ListLimit, SoftwareInstallRecord, SoftwareInstallStatus,
+};
 
 use crate::agent_service::log_err;
 use crate::audit;
@@ -1385,9 +1387,17 @@ pub async fn record_outcome(
     }
     // Before the commit, so whoever sees the install finished also sees these. A failure rolls
     // back to a savepoint, keeping the result, and is returned below.
-    let updated = match &outcome.updates {
-        Some(updates) => crate::ingest::software_updates(&mut *tx, endpoint_id, updates).await,
-        None => Ok(()),
+    let updated = match (&outcome.updates, outcome.updates_too_large_bytes) {
+        (Some(updates), _) => crate::ingest::software_updates(&mut *tx, endpoint_id, updates).await,
+        (None, Some(bytes)) => {
+            let list = ListKind::SoftwareUpdates;
+            eprintln!(
+                "endpoint {endpoint_id}: {} of {bytes} bytes too large to send",
+                list.as_str_name()
+            );
+            crate::ingest::too_large(&mut *tx, endpoint_id, list, ListLimit::AgentSize).await
+        }
+        (None, None) => Ok(()),
     };
     tx.commit().await?;
     if reported.iter().any(|r| r.reboot_required) {
