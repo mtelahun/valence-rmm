@@ -6,6 +6,8 @@ What is installed on an Endpoint, on Windows and macOS which of it has a newer v
 
 The software list the Agent last reported: name, version, publisher, architecture.
 
+The Agent does not send a list over 1 MiB (encoded), whether of installed software, Software updates or pending Updates. The Server keeps the last list, and the Agent's log names the skipped one and its size; nothing on the web page or in the CLI says so.
+
 **Web UI:** the Endpoint's **Software** tab, under **Installed software**, filtered by name or publisher. To search across Endpoints, go to **Software** in the top bar: type part of a package name, optionally pick an Environment, and tick **Group by version** to count Endpoints per version.
 
 **CLI:**
@@ -21,7 +23,7 @@ The search matches any part of the name, in any case. Admins search every Enviro
 
 ## Software updates
 
-On Windows Endpoints the Agent asks winget (the Windows Package Manager) which installed applications have a newer version in the winget source, and reports the list: winget id, name, installed and available version. It checks every hour and sends the list when it changes. **Check now** on the Updates tab, or `valencermm updates check`, also re-checks it ([Patching](patching.md)).
+On Windows Endpoints the Agent asks winget (the Windows Package Manager) which installed applications have a newer version in the winget source, and reports the list: winget id, name, installed and available version. It checks every hour and sends the list when it changes. **Check now** on the Updates tab, or `valencermm updates check`, also re-checks it ([Patching](patching.md)). A [list over 1 MiB](#installed-software) is not sent, so the last one stays.
 
 Only machine-wide applications from the winget source are listed. Applications pending longer than `software_behind_days` make the Endpoint Behind ([Compliance](patching.md#compliance)), and an application removed by an automatic install opens an [Alert](monitoring-and-alerts.md). To install or upgrade them, see below. Linux Endpoints have no Software updates; macOS Endpoints report Homebrew's, [below](#software-updates-on-macos).
 
@@ -56,7 +58,7 @@ It prints the winget id, name, installed and available version. If winget is not
 On a macOS Endpoint with [Homebrew](https://brew.sh), the Agent reports the outdated formulae and casks: id, name, installed and available version. It checks every hour and sends the list when it changes, and **Check now** re-checks it. At most once a day it first runs `brew update`; otherwise it works from what Homebrew already has. It runs `brew` as the account that owns Homebrew's files, never as root ([Security](../security.md#software-updates-on-macos)), and never installs Homebrew.
 
 - Homebrew must be where it installs itself: `/opt/homebrew` on Apple silicon, `/usr/local` on Intel. Without it, or if root owns it, the Software tab says "Homebrew not available on this Endpoint" (`valencermm software updates` says the same).
-- A failed check (`brew` busy, an error, or more than 5 minutes) keeps the last list.
+- A failed check (`brew` busy, an error, or more than 5 minutes) keeps the last list, and so does a [list over 1 MiB](#installed-software), which is not sent.
 - Left out: casks that update themselves, and pinned formulae and casks.
 - A formula from a third-party tap is listed by its full name, such as `azure/bicep/bicep`. A cask is listed with `cask/` in front, such as `cask/firefox`, so that it is never taken for a formula of the same name.
 

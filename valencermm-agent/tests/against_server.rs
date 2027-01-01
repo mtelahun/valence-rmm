@@ -13,6 +13,11 @@ use valencermm_agent::update_install::{self, Installer};
 use valencermm_agent::{pairing, tls};
 use valencermm_proto::agent::v1::agent_service_client::AgentServiceClient;
 use valencermm_proto::agent::v1::agent_service_server::AgentServiceServer;
+use valencermm_proto::agent::v1::{agent_message, AgentMessage, Hello};
+use valencermm_proto::common::v1::{
+    InstalledSoftware, SoftwareInstallOutcome, SoftwareItem, SoftwareUpdate, SoftwareUpdates,
+    SoftwareUpdatesState,
+};
 use valencermm_server::agent_service::{tls_config, AgentApi};
 use valencermm_server::agent_updates::Releases;
 use valencermm_server::ca::Ca;
@@ -458,6 +463,210 @@ async fn the_report_ends_installs_the_agent_does_not_know(pool: PgPool) {
         sleep(Duration::from_millis(20)).await;
     }
     agent.abort();
+}
+
+/// `rows` entries with a publisher of `bytes` characters each.
+fn software_list(prefix: &str, rows: usize, bytes: usize) -> InstalledSoftware {
+    InstalledSoftware {
+        known: true,
+        items: (0..rows)
+            .map(|i| SoftwareItem {
+                name: format!("{prefix}{i}"),
+                publisher: Some("x".repeat(bytes)),
+                ..Default::default()
+            })
+            .collect(),
+        collected_at: None,
+    }
+}
+
+#[sqlx::test(migrations = "../valencermm-server/migrations")]
+async fn a_message_over_the_servers_limit_ends_the_session(pool: PgPool) {
+    let server = start(pool, Settings::default()).await;
+    let (dir, ep) = server.pair().await;
+    let paired = Paired::load(dir.path()).unwrap();
+    let mut client = AgentServiceClient::new(session::connect(&paired).await.unwrap());
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    let send = |m| tx.send(AgentMessage { message: Some(m) });
+    send(agent_message::Message::Hello(Hello {
+        protocol_version: session::PROTOCOL_VERSION,
+        ..Default::default()
+    }))
+    .await
+    .unwrap();
+    let mut inbound = client
+        .open_session(tokio_stream::wrappers::ReceiverStream::new(rx))
+        .await
+        .unwrap()
+        .into_inner();
+    inbound.message().await.unwrap().expect("HelloAck");
+
+    let stored = || async {
+        sqlx::query_as::<_, (i64, i64)>(
+            "SELECT count(*), coalesce(sum(length(publisher)), 0)::bigint
+             FROM installed_software WHERE endpoint_id = $1",
+        )
+        .bind(ep)
+        .fetch_one(&server.pool)
+        .await
+        .unwrap()
+    };
+    // Just under the Agent's 1 MiB limit arrives complete, and so does one just under the
+    // Server's 4 MiB, with the same rows; then a small list replaces them.
+    let near = software_list("near", 1000, 1024);
+    let size = prost::Message::encoded_len(&near);
+    assert!((1_000_000..1 << 20).contains(&size), "{size}");
+    let under = software_list("under", 1000, 4100);
+    let size = prost::Message::encoded_len(&under);
+    assert!((4_000_000..4 << 20).contains(&size), "{size}");
+    for (list, want) in [
+        (near, (1000, 1_024_000)),
+        (under, (1000, 4_100_000)),
+        (software_list("small", 2, 3), (2, 6)),
+    ] {
+        send(agent_message::Message::InstalledSoftware(list))
+            .await
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while stored().await != want {
+            assert!(Instant::now() < deadline, "never stored {want:?}");
+            sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    let big = software_list("big", 1000, 5000);
+    assert!(prost::Message::encoded_len(&big) > 4 << 20);
+    send(agent_message::Message::InstalledSoftware(big))
+        .await
+        .unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match inbound.message().await {
+                Ok(Some(_)) => {}
+                end => break end,
+            }
+        }
+    })
+    .await
+    .expect("the Server kept the Session");
+    println!("Session ended: {ended:?}");
+    assert!(!server.sessions.is_online(ep));
+    assert_eq!(stored().await, (2, 6), "the small list stays");
+}
+
+fn software_updates(ids: &[&str], name_bytes: usize) -> SoftwareUpdates {
+    SoftwareUpdates {
+        state: SoftwareUpdatesState::Known as i32,
+        items: ids
+            .iter()
+            .map(|id| SoftwareUpdate {
+                id: (*id).into(),
+                name: "x".repeat(name_bytes),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    }
+}
+
+#[sqlx::test(migrations = "../valencermm-server/migrations")]
+async fn an_oversized_list_is_skipped_and_the_session_stays_open(pool: PgPool) {
+    let server = start(pool, Settings::default()).await;
+    let (dir, ep) = server.pair().await;
+    let paired = Paired::load(dir.path()).unwrap();
+    valencermm_server::ingest::software_updates(&server.pool, ep, &software_updates(&["old"], 3))
+        .await
+        .unwrap();
+
+    // A Running Software install whose outcome is on disk, waiting to be sent.
+    let add = |updates: SoftwareUpdates| {
+        let (pool, dir) = (server.pool.clone(), dir.path().to_path_buf());
+        async move {
+            let id = Uuid::now_v7();
+            sqlx::query(
+                "INSERT INTO software_installs (id, endpoint_id, endpoint_hostname,
+                                                operator_username, status)
+                 VALUES ($1, $2, '', 'alice', 1)",
+            )
+            .bind(id)
+            .bind(ep)
+            .execute(&pool)
+            .await
+            .unwrap();
+            let task = dir.join(format!("software-install-{id}"));
+            std::fs::create_dir(&task).unwrap();
+            let outcome = SoftwareInstallOutcome {
+                id: id.to_string(),
+                updates: Some(updates),
+                ..Default::default()
+            };
+            std::fs::write(
+                task.join("outcome.bin"),
+                prost::Message::encode_to_vec(&outcome),
+            )
+            .unwrap();
+            (id, task.join("outcome.bin"))
+        }
+    };
+    let big = software_updates(&["a", "b", "c", "d", "e"], 1 << 20);
+    assert!(prost::Message::encoded_len(&big) > 4 << 20);
+    let first = add(big).await;
+
+    let outbox = Arc::new(valencermm_agent::commands::Outbox::default());
+    let installer = Installer::new(dir.path(), update_install::System);
+    let software_installer = valencermm_agent::software_install::SoftwareInstaller::new(dir.path());
+    let ready = software_installer.clone();
+    let session = tokio::spawn(async move {
+        session::session_once(
+            &paired,
+            &outbox,
+            &installer,
+            &software_installer,
+            &Default::default(),
+            &valencermm_agent::private_desktop::Desktops::new(
+                &paired.dir,
+                valencermm_agent::private_desktop::System,
+            ),
+        )
+        .await
+    });
+
+    // Waits until the install is Finished and acknowledged, in a Session that is still running.
+    let finished = |(id, outcome): (Uuid, std::path::PathBuf)| {
+        let (server, session) = (&server, &session);
+        async move {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                assert!(!session.is_finished(), "the Session ended");
+                let status: i16 =
+                    sqlx::query_scalar("SELECT status FROM software_installs WHERE id = $1")
+                        .bind(id)
+                        .fetch_one(&server.pool)
+                        .await
+                        .unwrap();
+                if status == 2 && !outcome.exists() {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "install never finished");
+                sleep(Duration::from_millis(20)).await;
+            }
+            sqlx::query_scalar::<_, String>(
+                "SELECT winget_id FROM software_updates WHERE endpoint_id = $1 ORDER BY 1",
+            )
+            .bind(ep)
+            .fetch_all(&server.pool)
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(finished(first).await, ["old"]);
+    assert!(server.sessions.is_online(ep));
+
+    let second = add(software_updates(&["new"], 3)).await;
+    ready.ready.notify_one();
+    assert_eq!(finished(second).await, ["new"]);
+    assert!(server.sessions.is_online(ep));
+    session.abort();
 }
 
 /// Puts a stand-in Agent binary for `version` and this target in the Server's releases folder:

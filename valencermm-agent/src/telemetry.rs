@@ -299,6 +299,20 @@ pub async fn send_samples(tx: mpsc::Sender<AgentMessage>, every: Duration, watch
     }
 }
 
+/// The most one encoded software or Update list may be. The Server ends the Session on a message
+/// over 4 MiB.
+const MAX_LIST_BYTES: usize = 1 << 20;
+
+/// Whether `list` is small enough to send; logs the ones that are not.
+pub(crate) fn within_limit(name: &str, list: &impl prost::Message) -> bool {
+    let bytes = list.encoded_len();
+    let fits = bytes <= MAX_LIST_BYTES;
+    if !fits {
+        eprintln!("not sending the {name} list: {bytes} bytes, over the limit of {MAX_LIST_BYTES}");
+    }
+    fits
+}
+
 /// The Software updates last sent in this Session, shared by the timer and Check now, so that
 /// each sends only what changed. A winget or Homebrew that is not available is therefore sent
 /// once.
@@ -355,7 +369,9 @@ impl SoftwareUpdatesSent {
             ..u.clone()
         };
         let mut last = self.last.lock().await;
-        if last.as_ref().map(strip) == Some(strip(&updates)) {
+        if last.as_ref().map(strip) == Some(strip(&updates))
+            || !within_limit("Software updates", &updates)
+        {
             return true;
         }
         let m = message(agent_message::Message::SoftwareUpdates(updates.clone()));
@@ -415,7 +431,7 @@ pub async fn send_inventory(
             }
             last = Some(inv);
         }
-        if last_pending.as_ref() != Some(&pending) {
+        if last_pending.as_ref() != Some(&pending) && within_limit("pending Updates", &pending) {
             let m = message(agent_message::Message::PendingUpdates(pending.clone()));
             if tx.send(m).await.is_err() {
                 return; // Session closed.
@@ -423,7 +439,10 @@ pub async fn send_inventory(
             last_pending = Some(pending);
         }
         let software = crate::software::collect().await;
-        if software.known && last_software.as_ref() != Some(&software.items) {
+        if software.known
+            && last_software.as_ref() != Some(&software.items)
+            && within_limit("Installed software", &software)
+        {
             let items = software.items.clone();
             let m = message(agent_message::Message::InstalledSoftware(software));
             if tx.send(m).await.is_err() {
@@ -451,7 +470,13 @@ pub async fn check_updates(
     crate::updates::refresh().await;
     let macos = cfg!(target_os = "macos");
     // Checked first there, as it decides whether this worked.
-    let homebrew = if macos { updates.check().await } else { None };
+    // A list too large to send counts as a failed check.
+    let homebrew = if macos {
+        let checked = updates.check().await;
+        checked.filter(|u| within_limit("Software updates", u))
+    } else {
+        None
+    };
     let ok = match inventory().await {
         Ok((inv, _)) if macos => {
             homebrew_listed(homebrew.as_ref())
@@ -460,7 +485,7 @@ pub async fn check_updates(
                     .await
                     .is_ok()
         }
-        Ok((inv, pending)) if pending.known => {
+        Ok((inv, pending)) if pending.known && within_limit("pending Updates", &pending) => {
             let _ = tx
                 .send(message(agent_message::Message::Inventory(inv)))
                 .await;
@@ -512,7 +537,13 @@ fn message(m: agent_message::Message) -> AgentMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use valencermm_proto::common::v1::{SoftwareUpdate, WingetSetup};
+    use crate::session::send_software_install_outcomes;
+    use crate::software_install::SoftwareInstaller;
+    use prost::Message as _;
+    use valencermm_proto::common::v1::SoftwareInstallOutcome;
+    use valencermm_proto::common::v1::{
+        InstalledSoftware, PendingUpdate, SoftwareUpdate, WingetSetup,
+    };
 
     #[test]
     fn sampler_measures_this_machine() {
@@ -571,6 +602,58 @@ mod tests {
         assert!(!homebrew_listed(None));
     }
 
+    #[test]
+    fn a_list_is_sent_up_to_exactly_the_limit() {
+        fn check<M: prost::Message>(list: impl Fn(String) -> M) {
+            // Near the limit the length prefixes are as long as they will get.
+            let near = MAX_LIST_BYTES - 100;
+            let overhead = list("x".repeat(near)).encoded_len() - near;
+            for (bytes, fits) in [(MAX_LIST_BYTES, true), (MAX_LIST_BYTES + 1, false)] {
+                let list = list("x".repeat(bytes - overhead));
+                assert_eq!(list.encoded_len(), bytes);
+                assert_eq!(within_limit("test", &list), fits);
+            }
+        }
+        check(|name| PendingUpdates {
+            updates: vec![PendingUpdate {
+                title: name,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        check(|name| InstalledSoftware {
+            items: vec![SoftwareItem {
+                name,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        check(|name| updates(SoftwareUpdatesState::Known, &[&name], 1));
+    }
+
+    #[tokio::test]
+    async fn an_oversized_software_updates_list_is_not_remembered() {
+        use SoftwareUpdatesState::Known;
+        let (tx, mut rx) = mpsc::channel(10);
+        let sent = SoftwareUpdatesSent::default();
+        let a = updates(Known, &["a"], 1);
+        let big = updates(Known, &[&"x".repeat(MAX_LIST_BYTES)], 2);
+        for checked in [a.clone(), big, a, updates(Known, &["b"], 3)] {
+            assert!(sent.send(&tx, Some(checked)).await);
+        }
+        drop(tx);
+        let mut got = Vec::new();
+        while let Some(m) = rx.recv().await {
+            match m.message {
+                Some(agent_message::Message::SoftwareUpdates(u)) => {
+                    got.push(u.items[0].id.clone());
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert_eq!(got, ["a", "b"]);
+    }
+
     #[tokio::test]
     async fn a_failed_check_is_sent_once_and_the_same_list_again_after_it() {
         let (tx, mut rx) = mpsc::channel(8);
@@ -592,6 +675,57 @@ mod tests {
         sent.clear().await;
         assert!(sent.send(&tx, Some(good)).await);
         assert_eq!(std::iter::from_fn(|| rx.try_recv().ok()).count(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_oversized_list_neither_hides_nor_repeats_what_follows_a_failed_check() {
+        use SoftwareUpdatesState::{Known, Unspecified};
+        let (tx, mut rx) = mpsc::channel(10);
+        let sent = SoftwareUpdatesSent::default();
+        let good = updates(Known, &["a"], 1);
+        let failed = SoftwareUpdates {
+            winget: Some(WingetSetup {
+                check_failed: true,
+                ..Default::default()
+            }),
+            ..updates(Unspecified, &[], 2)
+        };
+        let big = updates(Known, &[&"x".repeat(MAX_LIST_BYTES)], 3);
+        // The oversized list sends nothing, and the good list after it still clears the failure.
+        for checked in [&good, &failed, &big, &good] {
+            assert!(sent.send(&tx, Some(checked.clone())).await);
+        }
+
+        const ID: &str = "018f0000-0000-7000-8000-000000000001";
+        // An Install outcome loses its oversized updates, so the Server still has `good`.
+        let dir = tempfile::tempdir().unwrap();
+        let task = dir.path().join(format!("software-install-{ID}"));
+        std::fs::create_dir(&task).unwrap();
+        let outcome = SoftwareInstallOutcome {
+            id: ID.into(),
+            updates: Some(big),
+            ..Default::default()
+        };
+        std::fs::write(task.join("outcome.bin"), outcome.encode_to_vec()).unwrap();
+        let installer = SoftwareInstaller::new(dir.path());
+        installer.first_report(ID); // Skips collecting the Installed software.
+        send_software_install_outcomes(&tx, &installer, &sent)
+            .await
+            .unwrap();
+        assert!(sent.send(&tx, Some(good)).await);
+
+        let got: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|m| match m.message.unwrap() {
+                agent_message::Message::SoftwareUpdates(u) => u.state().as_str_name(),
+                agent_message::Message::SoftwareInstallOutcome(o) => {
+                    assert!(o.updates.is_none());
+                    "outcome"
+                }
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        let known = Known.as_str_name();
+        assert_eq!(got, [known, Unspecified.as_str_name(), known, "outcome"]);
     }
 
     #[tokio::test]
