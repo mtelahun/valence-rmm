@@ -6,9 +6,18 @@ What is installed on an Endpoint, on Windows and macOS which of it has a newer v
 
 The software list the Agent last reported: name, version, publisher, architecture.
 
-The Agent does not send a list over 1 MiB (encoded), whether of installed software, Software updates or pending Updates. The Server keeps the last list, and the Agent's log names the skipped one and its size; nothing on the web page or in the CLI says so.
+The Agent does not send a list over 1 MiB (encoded), whether of installed software, Software updates or pending Updates. The Server keeps the last list, and the Agent's log names the skipped one and its size.
 
-Nor does the Server store an installed software or Software updates list of more than 20,000 entries, not even in part: it keeps the last list and logs the Endpoint and the number of entries. Nothing on the web page or in the CLI says so.
+Nor does the Server store an installed software or Software updates list of more than 20,000 entries, not even in part: it keeps the last list and logs the Endpoint and the number of entries.
+
+In both cases the Endpoint's page and the CLI (`valencermm endpoint software`, `valencermm software updates`, `valencermm updates list`) show a warning beside the list:
+
+- "The Agent's last list was too large to send (over 1 MiB)."
+- "The Agent's last list was too large to store (over 20,000 entries)."
+
+When there is an earlier list, the warning adds "This one is from <date>." (or "from an earlier check", for pending Updates without a refresh time). With no earlier list, it stands in place of the list, and nothing says that the list is empty or that winget or Homebrew is missing. A winget that is too old is still noted. The warning clears when the Server next stores that list, and for Software updates also when winget or Homebrew is no longer available or a check fails. In `--json`, `endpoint software` and `software updates` have a `too_large` key: null, or an object with `limit` (`"agent_size"` or `"server_entries"`) and `reported_at`; for pending Updates see [Patching](patching.md).
+
+A Software install whose fresh Software updates were too large keeps the last list, so the updated program still shows as having an update.
 
 **Web UI:** the Endpoint's **Software** tab, under **Installed software**, filtered by name or publisher. To search across Endpoints, go to **Software** in the top bar: type part of a package name, optionally pick an Environment, and tick **Group by version** to count Endpoints per version.
 
@@ -25,7 +34,7 @@ The search matches any part of the name, in any case. Admins search every Enviro
 
 ## Software updates
 
-On Windows Endpoints the Agent asks winget (the Windows Package Manager) which installed applications have a newer version in the winget source, and reports the list: winget id, name, installed and available version. It checks every hour and sends the list when it changes. **Check now** on the Updates tab, or `valencermm updates check`, also re-checks it ([Patching](patching.md)). A [list over 1 MiB](#installed-software) is not sent, so the last one stays.
+On Windows Endpoints the Agent asks winget (the Windows Package Manager) which installed applications have a newer version in the winget source, and reports the list: winget id, name, installed and available version. It checks every hour and sends the list when it changes. **Check now** on the Updates tab, or `valencermm updates check`, also re-checks it ([Patching](patching.md)). A [list over 1 MiB](#installed-software) is not sent, so the last one stays, with a warning.
 
 Only machine-wide applications from the winget source are listed. Applications pending longer than `software_behind_days` make the Endpoint Behind ([Compliance](patching.md#compliance)), and an application removed by an automatic install opens an [Alert](monitoring-and-alerts.md). To install or upgrade them, see below. Linux Endpoints have no Software updates; macOS Endpoints report Homebrew's, [below](#software-updates-on-macos).
 
@@ -45,7 +54,7 @@ Only machine-wide applications from the winget source are listed. Applications p
 
 An Agent older than this version does not say why, so only "winget not available on this Endpoint" shows, without a button.
 
-A check fails when winget is there but cannot list updates: it could not run, took too long, exited with an error or printed something unreadable. It changes only the note. A list from an earlier check stays, with its own date and its install controls, and [Compliance](patching.md#compliance) and installs are as before. The next successful check removes the note. An Agent older than this version reports nothing when a check fails.
+A check fails when winget is there but cannot list updates: it could not run, took too long, exited with an error or printed something unreadable. It changes only the note, and removes a [too-large warning](#installed-software). A list from an earlier check stays, with its own date and its install controls, and [Compliance](patching.md#compliance) and installs are as before. The next successful check removes the note. An Agent older than this version reports nothing when a check fails.
 
 **CLI:**
 
@@ -60,7 +69,7 @@ It prints the winget id, name, installed and available version. If winget is not
 On a macOS Endpoint with [Homebrew](https://brew.sh), the Agent reports the outdated formulae and casks: id, name, installed and available version. It checks every hour and sends the list when it changes, and **Check now** re-checks it. At most once a day it first runs `brew update`; otherwise it works from what Homebrew already has. It runs `brew` as the account that owns Homebrew's files, never as root ([Security](../security.md#software-updates-on-macos)), and never installs Homebrew.
 
 - Homebrew must be where it installs itself: `/opt/homebrew` on Apple silicon, `/usr/local` on Intel. Without it, or if root owns it, the Software tab says "Homebrew not available on this Endpoint" (`valencermm software updates` says the same).
-- A failed check (`brew` busy, an error, or more than 5 minutes) keeps the last list, and so does a [list over 1 MiB](#installed-software), which is not sent.
+- A failed check (`brew` busy, an error, or more than 5 minutes) keeps the last list, and so does a [list over 1 MiB](#installed-software), which is not sent and is warned about.
 - Left out: casks that update themselves, and pinned formulae and casks.
 - A formula from a third-party tap is listed by its full name, such as `azure/bicep/bicep`. A cask is listed with `cask/` in front, such as `cask/firefox`, so that it is never taken for a formula of the same name.
 
