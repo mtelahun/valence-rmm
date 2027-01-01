@@ -16,8 +16,9 @@ use valencermm_proto::common::v1::{
     CatalogPackage, SoftwareUpdate, SoftwareUpdates, SoftwareUpdatesState,
 };
 
-/// The whole check (source update and upgrade list) gives up after this long.
-const TIMEOUT: Duration = Duration::from_secs(300);
+/// For the update check. `winget --version` follows it with 60 s of its own, and both must leave
+/// part of the Server's 6 minute Check now wait for the rest.
+pub(crate) const TIMEOUT: Duration = Duration::from_secs(4 * 60);
 /// A catalog search gives up after this long.
 pub const SEARCH_TIMEOUT: Duration = Duration::from_secs(30);
 /// Most rows of one catalog search.

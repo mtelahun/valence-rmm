@@ -458,6 +458,8 @@ async fn a_failed_check_is_reported_with_the_winget_state() {
         (false, Some("v1.10.0\r\n"), TooOld, "1.10.0", true),
         (false, Some("v1.11.510\r\n"), NewEnough, "1.11.510", true),
         (false, None, Unusable, "", true),
+        (false, Some(""), Unusable, "", true),
+        (false, Some("Unknown error\r\n"), Unusable, "", true),
         (true, Some("v1.10.0"), Unspecified, "", false),
     ] {
         // No result (could not run or timed out), a non-zero exit and unreadable output.
@@ -483,4 +485,10 @@ async fn a_failed_check_is_reported_with_the_winget_state() {
             assert_eq!(report.winget, Some(expected), "{upgrade:?}");
         }
     }
+}
+
+#[test]
+fn a_timed_out_check_and_the_version_read_end_within_five_minutes() {
+    // The Server waits 6 minutes for Check now, which also collects the Inventory.
+    assert!(crate::winget::TIMEOUT + VERSION_TIMEOUT <= Duration::from_secs(5 * 60));
 }

@@ -135,10 +135,15 @@ fn supported(installation_type: &str, build: u32) -> bool {
 
 /// Whether `winget --version` output (`v1.11.510`, perhaps `v1.12.0-preview`) is new enough.
 fn new_enough(out: &str) -> bool {
+    against_minimum(out).is_some_and(|o| o.is_ge())
+}
+
+/// How `winget --version` output compares with [`MIN_WINGET`]. None when it holds no version.
+fn against_minimum(out: &str) -> Option<std::cmp::Ordering> {
     let version = out.trim();
     let version = version.strip_prefix('v').unwrap_or(version);
     let version = version.split('-').next().unwrap_or(version);
-    compare_versions(version, MIN_WINGET).is_some_and(|o| o.is_ge())
+    compare_versions(version, MIN_WINGET)
 }
 
 /// The winget setup reported with the Software updates, `found` saying whether there is a
@@ -161,8 +166,8 @@ pub(crate) async fn failed_check_setup<W: Windows>(windows: &W) -> WingetSetup {
     };
     winget.check_failed = true;
     match windows.winget_version().await {
-        Some(out) => set_version(&mut winget, &out),
-        None => winget.state = WingetState::Unusable as i32,
+        Some(out) if against_minimum(&out).is_some() => set_version(&mut winget, &out),
+        _ => winget.state = WingetState::Unusable as i32,
     }
     winget
 }
