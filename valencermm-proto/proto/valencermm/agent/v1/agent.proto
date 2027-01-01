@@ -102,6 +102,8 @@ message ListTooLarge {
   ListKind list = 1;
   // The list's encoded size. The Server only logs it.
   uint64 bytes = 2;
+  // For Software updates: winget's setup from the report, which is not part of the list.
+  valencermm.common.v1.WingetSetup winget = 3;
 }
 
 message Hello {

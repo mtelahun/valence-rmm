@@ -11262,7 +11262,7 @@ mod tests {
             (ListKind::InstalledSoftware, ListLimit::ServerEntries),
             (ListKind::SoftwareUpdates, ListLimit::AgentSize),
         ] {
-            crate::ingest::too_large(&pool, eps[0], list, limit)
+            crate::ingest::too_large(&pool, eps[0], list, limit, None)
                 .await
                 .unwrap();
         }

@@ -1073,6 +1073,7 @@ mod tests {
         let report = ListTooLarge {
             list: ListKind::SoftwareUpdates.into(),
             bytes: 2 << 20,
+            winget: None,
         };
         tx.send(msg(agent_message::Message::ListTooLarge(report)))
             .await

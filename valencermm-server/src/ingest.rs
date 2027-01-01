@@ -50,14 +50,41 @@ pub async fn inventory(pool: &PgPool, endpoint_id: Uuid, inv: &Inventory) -> sql
 }
 
 /// Records that a newer list than the stored one was too large, on the Server's clock. The stored
-/// list and its dates stay.
+/// list and its dates stay. `winget` is the setup the report carried, for Software updates.
 pub async fn too_large<'a>(
     db: impl Acquire<'a, Database = Postgres>,
     endpoint_id: Uuid,
     list: ListKind,
     limit: ListLimit,
+    winget: Option<&WingetSetup>,
 ) -> sqlx::Result<()> {
     let mut tx = db.begin().await?;
+    // A list too large to send or store proves that winget is there and works.
+    if list == ListKind::SoftwareUpdates {
+        let stored: Option<Vec<u8>> =
+            sqlx::query_scalar("SELECT winget_setup FROM endpoints WHERE id = $1 FOR UPDATE")
+                .bind(endpoint_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        // The report's own setup is newer than the stored one; without one, correct that.
+        let setup = winget_setup(winget).or_else(|| {
+            stored
+                .and_then(|b| WingetSetup::decode(b.as_slice()).ok())
+                .filter(|w| matches!(w.state(), WingetState::TooOld | WingetState::NewEnough))
+                .map(|w| {
+                    WingetSetup {
+                        check_failed: false,
+                        ..w
+                    }
+                    .encode_to_vec()
+                })
+        });
+        sqlx::query("UPDATE endpoints SET winget_setup = $2 WHERE id = $1")
+            .bind(endpoint_id)
+            .bind(setup)
+            .execute(&mut *tx)
+            .await?;
+    }
     sqlx::query(
         "INSERT INTO oversized_lists (endpoint_id, list, passed_limit, reported_at)
          VALUES ($1, $2, $3, now())
@@ -69,29 +96,6 @@ pub async fn too_large<'a>(
     .bind(limit as i16)
     .execute(&mut *tx)
     .await?;
-    // A list too large to send or store proves that winget is there and works.
-    if list == ListKind::SoftwareUpdates {
-        let stored: Option<Vec<u8>> =
-            sqlx::query_scalar("SELECT winget_setup FROM endpoints WHERE id = $1 FOR UPDATE")
-                .bind(endpoint_id)
-                .fetch_one(&mut *tx)
-                .await?;
-        let setup = stored
-            .and_then(|b| WingetSetup::decode(b.as_slice()).ok())
-            .filter(|w| matches!(w.state(), WingetState::TooOld | WingetState::NewEnough))
-            .map(|w| {
-                WingetSetup {
-                    check_failed: false,
-                    ..w
-                }
-                .encode_to_vec()
-            });
-        sqlx::query("UPDATE endpoints SET winget_setup = $2 WHERE id = $1")
-            .bind(endpoint_id)
-            .bind(setup)
-            .execute(&mut *tx)
-            .await?;
-    }
     tx.commit().await
 }
 
@@ -110,7 +114,8 @@ pub async fn list_too_large(
         list.as_str_name(),
         report.bytes
     );
-    too_large(pool, endpoint_id, list, ListLimit::AgentSize).await
+    let winget = report.winget.as_ref();
+    too_large(pool, endpoint_id, list, ListLimit::AgentSize, winget).await
 }
 
 /// Removes the warning, in the transaction that stores a list of that kind.
@@ -217,7 +222,7 @@ pub async fn installed_software(
             items.len()
         );
         let list = ListKind::InstalledSoftware;
-        return too_large(pool, endpoint_id, list, ListLimit::ServerEntries).await;
+        return too_large(pool, endpoint_id, list, ListLimit::ServerEntries, None).await;
     }
     let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
     let versions: Vec<&str> = items.iter().map(|i| i.version.as_str()).collect();
@@ -336,8 +341,9 @@ pub async fn software_updates<'a>(
             "endpoint {endpoint_id}: Software updates list of {} entries not stored",
             list.items.len()
         );
+        let winget = list.winget.as_ref();
         let list = ListKind::SoftwareUpdates;
-        return too_large(db, endpoint_id, list, ListLimit::ServerEntries).await;
+        return too_large(db, endpoint_id, list, ListLimit::ServerEntries, winget).await;
     }
     let items = if state == SoftwareUpdatesState::Known {
         &list.items[..]
@@ -1242,6 +1248,7 @@ mod tests {
         let report = ListTooLarge {
             list: list.into(),
             bytes: u64::MAX,
+            winget: None,
         };
         list_too_large(pool, ep, &report).await.unwrap();
     }
@@ -1307,7 +1314,11 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        let unknown = ListTooLarge { list: 9, bytes: 1 };
+        let unknown = ListTooLarge {
+            list: 9,
+            bytes: 1,
+            winget: None,
+        };
         list_too_large(&pool, ep, &unknown).await.unwrap();
         assert!(warnings(&pool, ep).await.is_empty());
     }
@@ -1436,5 +1447,53 @@ mod tests {
             .unwrap();
         assert!(warnings(&pool, ep).await.is_empty());
         assert!(stored_setup().await.unwrap().check_failed);
+    }
+
+    #[sqlx::test]
+    async fn a_too_large_report_stores_the_winget_setup_it_carries(pool: PgPool) {
+        let ep = endpoint(&pool).await;
+        let setup = |state: WingetState, version: &str| WingetSetup {
+            state: state as i32,
+            version: version.into(),
+            supported: true,
+            check_failed: false,
+        };
+        let old = setup(WingetState::TooOld, "1.2");
+        let new = setup(WingetState::NewEnough, "1.10.0");
+        let names: Vec<String> = (0..=MAX_SOFTWARE_ITEMS).map(|i| i.to_string()).collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let over = SoftwareUpdates {
+            winget: Some(new.clone()),
+            ..updates(SoftwareUpdatesState::Known, &refs)
+        };
+        let report = ListTooLarge {
+            list: ListKind::SoftwareUpdates.into(),
+            bytes: 2 << 20,
+            winget: Some(new.clone()),
+        };
+        for by_entries in [false, true] {
+            let last = SoftwareUpdates {
+                winget: Some(old.clone()),
+                ..updates(SoftwareUpdatesState::Known, &["A.A"])
+            };
+            software_updates(&pool, ep, &last).await.unwrap();
+            let rows = update_rows(&pool, ep).await;
+            let dates = updates_state(&pool, ep).await;
+            if by_entries {
+                software_updates(&pool, ep, &over).await.unwrap();
+            } else {
+                list_too_large(&pool, ep, &report).await.unwrap();
+            }
+            let stored: Vec<u8> =
+                sqlx::query_scalar("SELECT winget_setup FROM endpoints WHERE id = $1")
+                    .bind(ep)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(WingetSetup::decode(stored.as_slice()).unwrap(), new);
+            assert_eq!(warnings(&pool, ep).await.len(), 1);
+            assert_eq!(update_rows(&pool, ep).await, rows);
+            assert_eq!(updates_state(&pool, ep).await, dates);
+        }
     }
 }

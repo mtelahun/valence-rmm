@@ -16,6 +16,7 @@ use valencermm_proto::agent::v1::{
 use valencermm_proto::common::v1::{
     CpuInfo, DiskInfo, DiskSample, InstalledSoftware, InterfaceSample, Inventory, NetworkInterface,
     OsInfo, PendingUpdates, ProcessInfo, Sample, SoftwareUpdates, SoftwareUpdatesState,
+    WingetSetup,
 };
 
 /// Measures Samples. Disk and network counters are "since last refresh", so rates are those
@@ -326,20 +327,22 @@ enum Sent<T> {
     Nothing,
     /// A list, or a failed check, without its time.
     List(T),
-    TooLarge,
+    /// With winget's setup as it was reported: a change to it is reported again.
+    TooLarge(Option<WingetSetup>),
 }
 
 type Last<T> = Arc<tokio::sync::Mutex<Sent<T>>>;
 
 /// Sends `list`, unless `key` (the list without its time) is what was sent last. A list over the
-/// limit is not sent: the Server is told instead, and not again until a list has gone out.
+/// limit is not sent: the Server is told instead, with `winget`, and not again until a list has
+/// gone out or `winget` changes.
 /// `always` sends either way. The lock is held across the send. False once the Session is closed.
 async fn send_list<T: prost::Message + PartialEq>(
     tx: &mpsc::Sender<AgentMessage>,
     last: &Last<T>,
     (kind, name): (ListKind, &str),
     list: T,
-    key: T,
+    (key, winget): (T, Option<WingetSetup>),
     wrap: fn(T) -> agent_message::Message,
     always: bool,
 ) -> bool {
@@ -350,16 +353,17 @@ async fn send_list<T: prost::Message + PartialEq>(
         }
         (wrap(list), Sent::List(key))
     } else {
-        if !always && matches!(*last, Sent::TooLarge) {
+        if !always && matches!(&*last, Sent::TooLarge(w) if *w == winget) {
             return true;
         }
         let too_large = ListTooLarge {
             list: kind.into(),
             bytes: list.encoded_len() as u64,
+            winget: winget.clone(),
         };
         (
             agent_message::Message::ListTooLarge(too_large),
-            Sent::TooLarge,
+            Sent::TooLarge(winget),
         )
     };
     if tx.send(message(m)).await.is_err() {
@@ -401,7 +405,7 @@ impl ListsSent {
             &self.pending,
             (ListKind::PendingUpdates, "pending Updates"),
             list.clone(),
-            list,
+            (list, None),
             agent_message::Message::PendingUpdates,
             always,
         )
@@ -428,7 +432,7 @@ impl ListsSent {
             &self.software,
             (ListKind::InstalledSoftware, "Installed software"),
             list,
-            key,
+            (key, None),
             agent_message::Message::InstalledSoftware,
             always,
         )
@@ -471,12 +475,13 @@ impl ListsSent {
             collected_at: None,
             ..updates.clone()
         };
+        let winget = updates.winget.clone();
         send_list(
             tx,
             &self.updates,
             (ListKind::SoftwareUpdates, "Software updates"),
             updates,
-            key,
+            (key, winget),
             agent_message::Message::SoftwareUpdates,
             false,
         )
@@ -628,7 +633,7 @@ mod tests {
     use prost::Message as _;
     use valencermm_proto::common::v1::SoftwareInstallOutcome;
     use valencermm_proto::common::v1::{
-        InstalledSoftware, PendingUpdate, SoftwareItem, SoftwareUpdate, WingetSetup,
+        InstalledSoftware, PendingUpdate, SoftwareItem, SoftwareUpdate,
     };
 
     #[test]
@@ -850,6 +855,33 @@ mod tests {
         let mut expected = twice(&["a", "big", "a", "big", "a", "big"]);
         expected.extend(["big", "a", "a"]);
         assert_eq!(got, expected);
+    }
+
+    #[tokio::test]
+    async fn a_too_large_report_carries_wingets_setup_and_is_repeated_when_it_changes() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let sent = ListsSent::default();
+        let big = |version: &str| SoftwareUpdates {
+            winget: Some(WingetSetup {
+                version: version.into(),
+                ..Default::default()
+            }),
+            ..updates(
+                SoftwareUpdatesState::Known,
+                &[&"x".repeat(MAX_LIST_BYTES)],
+                1,
+            )
+        };
+        for version in ["1.0", "1.0", "1.1"] {
+            assert!(sent.send(&tx, Some(big(version))).await);
+        }
+        let got: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|m| match m.message.unwrap() {
+                agent_message::Message::ListTooLarge(t) => t.winget.unwrap().version,
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        assert_eq!(got, ["1.0", "1.1"]);
     }
 
     #[tokio::test]

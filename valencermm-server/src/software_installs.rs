@@ -1395,7 +1395,9 @@ pub async fn record_outcome(
                 "endpoint {endpoint_id}: {} of {bytes} bytes too large to send",
                 list.as_str_name()
             );
-            crate::ingest::too_large(&mut *tx, endpoint_id, list, ListLimit::AgentSize).await
+            let winget = outcome.updates_too_large_winget.as_ref();
+            crate::ingest::too_large(&mut *tx, endpoint_id, list, ListLimit::AgentSize, winget)
+                .await
         }
         (None, None) => Ok(()),
     };
@@ -1756,6 +1758,11 @@ mod tests {
         let id = install(&pool, ep, SoftwareInstallStatus::Running, None).await;
         let mut o = outcome(id, SoftwareInstallResultKind::Installed);
         o.updates_too_large_bytes = Some(2 << 20);
+        let winget = valencermm_proto::common::v1::WingetSetup {
+            state: valencermm_proto::common::v1::WingetState::NewEnough as i32,
+            ..Default::default()
+        };
+        o.updates_too_large_winget = Some(winget.clone());
         record_outcome(&pool, ep, &o).await.unwrap();
         assert_eq!(
             status(&pool, id).await,
@@ -1765,6 +1772,13 @@ mod tests {
             warned_limits(&pool, ep).await,
             [ListLimit::AgentSize as i16]
         );
+        let stored: Vec<u8> =
+            sqlx::query_scalar("SELECT winget_setup FROM endpoints WHERE id = $1")
+                .bind(ep)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(stored, prost::Message::encode_to_vec(&winget));
         let list = SoftwareUpdates {
             state: SoftwareUpdatesState::Known as i32,
             ..Default::default()

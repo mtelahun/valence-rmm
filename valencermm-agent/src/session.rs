@@ -389,6 +389,7 @@ pub(crate) async fn send_software_install_outcomes(
         if let Some(u) = &outcome.updates {
             if !telemetry::within_limit("Software updates", u) {
                 outcome.updates_too_large_bytes = Some(u.encoded_len() as u64);
+                outcome.updates_too_large_winget = u.winget.clone();
                 outcome.updates = None;
             }
         }
