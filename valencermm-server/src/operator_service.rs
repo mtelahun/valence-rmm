@@ -2735,9 +2735,8 @@ impl OperatorService for OperatorApi {
         let operator = authenticate(&self.pool, &req).await?;
         let endpoint_id = parse_id(&req.into_inner().endpoint_id, "endpoint_id")?;
         self.require_endpoint(&operator, endpoint_id).await?;
-        let bundle = winget_bundle::stored(&self.state_dir).ok_or_else(|| {
-            Status::failed_precondition("no winget bundle on the Server; see doc/deploy.md")
-        })?;
+        let bundle = winget_bundle::stored(&self.state_dir)
+            .ok_or_else(|| Status::failed_precondition(winget_bundle::NONE))?;
         let installed = software_installs::bootstrap_winget(
             &self.pool,
             &self.sessions,
@@ -2753,6 +2752,61 @@ impl OperatorService for OperatorApi {
             Err(e) => return Err(Status::failed_precondition(e.to_string())),
         };
         Ok(Response::new(self.software_install(id).await?))
+    }
+
+    async fn bootstrap_winget_on_environment(
+        &self,
+        req: Request<BootstrapWingetOnEnvironmentRequest>,
+    ) -> Result<Response<InstallSoftwareOnEnvironmentResponse>, Status> {
+        let operator = authenticate(&self.pool, &req).await?;
+        let environment_id = parse_id(&req.into_inner().environment_id, "environment_id")?;
+        self.require_environment(&operator, environment_id).await?;
+        let bundle = winget_bundle::stored(&self.state_dir)
+            .ok_or_else(|| Status::failed_precondition(winget_bundle::NONE))?;
+        let endpoints: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM endpoints WHERE environment_id = $1 ORDER BY hostname, id",
+        )
+        .bind(environment_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(internal)?;
+        let mut installs = Vec::new();
+        let mut access_lost_endpoint_ids = Vec::new();
+        for endpoint_id in endpoints {
+            // From the first loss on, nothing is stored.
+            if !access_lost_endpoint_ids.is_empty()
+                || !self.has_access_now(operator.id, environment_id).await?
+            {
+                access_lost_endpoint_ids.push(endpoint_id.to_string());
+                continue;
+            }
+            let queued = software_installs::queue_bootstrap(
+                &self.pool,
+                &self.sessions,
+                endpoint_id,
+                operator.username.clone(),
+                &bundle,
+            )
+            .await;
+            match queued {
+                Ok((id, status)) => {
+                    let row = self.software_install_row(id).await?;
+                    installs.push(if status == SoftwareInstallStatus::Waiting {
+                        row.into_waiting_record()
+                    } else {
+                        row.into_record()
+                    });
+                }
+                // Deleted since the list was read.
+                Err(software_installs::RequestError::NotFound) => {}
+                Err(software_installs::RequestError::Db(e)) => return Err(internal(e)),
+                Err(e) => return Err(Status::failed_precondition(e.to_string())),
+            }
+        }
+        Ok(Response::new(InstallSoftwareOnEnvironmentResponse {
+            installs,
+            access_lost_endpoint_ids,
+        }))
     }
 
     async fn cancel_software_install(
@@ -6150,8 +6204,10 @@ mod tests {
 
     // --- Endpoint, Monitoring and Command calls ---
 
-    use valencermm_proto::agent::v1::{server_message, CheckUpdatesDone, ProcessList};
-    use valencermm_proto::common::v1::{ProcessInfo, RebootRequired};
+    use valencermm_proto::agent::v1::{
+        server_message, CheckUpdatesDone, ProcessList, ServerMessage,
+    };
+    use valencermm_proto::common::v1::{ProcessInfo, RebootRequired, SoftwareInstallResultKind};
 
     async fn env_and_endpoints(pool: &PgPool, hostnames: &[&str]) -> Vec<Uuid> {
         let env = Uuid::now_v7();
@@ -9010,6 +9066,545 @@ mod tests {
             .unwrap()
             .into_inner();
         assert_eq!(r.installs[0].action, SoftwareInstallAction::Install as i32);
+    }
+
+    fn bootstrap_env(env: Uuid, token: &str) -> Request<BootstrapWingetOnEnvironmentRequest> {
+        authed(
+            BootstrapWingetOnEnvironmentRequest {
+                environment_id: env.to_string(),
+            },
+            token,
+        )
+    }
+
+    /// A live Session at the Install winget protocol, and the ids of the installs sent over it.
+    struct Live {
+        ep: Uuid,
+        rx: tokio::sync::mpsc::Receiver<Result<ServerMessage, Status>>,
+        reg: crate::sessions::Registration,
+    }
+
+    impl Live {
+        fn on(sessions: &Sessions, ep: Uuid) -> Self {
+            let (tx, rx) = tokio::sync::mpsc::channel(8);
+            let reg = sessions.register(ep, tx, 14);
+            Self { ep, rx, reg }
+        }
+
+        fn sent(&mut self) -> Vec<String> {
+            let mut ids = Vec::new();
+            while let Ok(m) = self.rx.try_recv() {
+                if let Some(server_message::Message::SoftwareInstall(r)) = m.unwrap().message {
+                    assert_eq!(r.action(), SoftwareInstallAction::BootstrapWinget);
+                    assert_eq!(r.bundle.len(), 4);
+                    ids.push(r.id);
+                }
+            }
+            ids
+        }
+    }
+
+    /// Online Windows Endpoints of one Environment.
+    async fn ready(pool: &PgPool, sessions: &Sessions, hostnames: &[&str]) -> Vec<Live> {
+        let mut live = Vec::new();
+        for ep in env_and_endpoints(pool, hostnames).await {
+            set_os_family(pool, ep, "windows").await;
+            live.push(Live::on(sessions, ep));
+        }
+        live
+    }
+
+    /// How many installs each Endpoint was sent since the last look.
+    fn sent(live: &mut [Live]) -> Vec<usize> {
+        live.iter_mut().map(|l| l.sent().len()).collect()
+    }
+
+    /// A pass of a Server that started long ago.
+    async fn pass(pool: &PgPool, sessions: &Sessions, dir: &std::path::Path, now: DateTime<Utc>) {
+        let started = now - chrono::Duration::hours(1);
+        software_installs::bootstrap_pass(pool, sessions, dir, started, now)
+            .await
+            .unwrap();
+    }
+
+    /// Each Endpoint's only install.
+    async fn install_of(pool: &PgPool, ep: Uuid) -> (String, SoftwareInstallStatus) {
+        let (id, status): (Uuid, i16) =
+            sqlx::query_as("SELECT id, status FROM software_installs WHERE endpoint_id = $1")
+                .bind(ep)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        (id.to_string(), i32::from(status).try_into().unwrap())
+    }
+
+    async fn statuses(pool: &PgPool, live: &[Live]) -> Vec<SoftwareInstallStatus> {
+        let mut all = Vec::new();
+        for l in live {
+            all.push(install_of(pool, l.ep).await.1);
+        }
+        all
+    }
+
+    /// The Agent's outcome of the Endpoint's only install.
+    async fn winget_ends(pool: &PgPool, ep: Uuid, kind: SoftwareInstallResultKind) {
+        let outcome = valencermm_proto::common::v1::SoftwareInstallOutcome {
+            id: install_of(pool, ep).await.0,
+            results: vec![valencermm_proto::common::v1::SoftwareInstallResult {
+                winget_id: "winget".into(),
+                kind: kind as i32,
+                ..Default::default()
+            }],
+            finished_at: Some(ts(Utc::now())),
+            ..Default::default()
+        };
+        software_installs::record_outcome(pool, ep, &outcome)
+            .await
+            .unwrap();
+    }
+
+    #[sqlx::test]
+    async fn install_winget_on_environment_reports_each_endpoint(pool: PgPool) {
+        use SoftwareInstallStatus as S;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut client, pool, sessions) = start_with_bundle(pool, dir.path()).await;
+        let token = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let names = ["a-off", "b-lin", "c-old", "d-upd", "e-sw", "f-ready"];
+        let mut live = ready(&pool, &sessions, &names).await;
+        let env = env_of(&pool, live[0].ep).await;
+        sessions.remove(live[0].ep, live[0].reg.id);
+        set_os_family(&pool, live[1].ep, "linux").await;
+        let (tx, mut old_rx) = tokio::sync::mpsc::channel(8);
+        let _old = sessions.register(live[2].ep, tx, 13);
+        sqlx::query(
+            "INSERT INTO update_installs (id, endpoint_id, endpoint_hostname, operator_username,
+                                          selection, reboot, status)
+             VALUES ($1, $2, 'd-upd', 'x', 1, 1, 2)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(live[3].ep)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO software_installs (id, endpoint_id, endpoint_hostname, operator_username,
+                                            status)
+             VALUES ($1, $2, 'e-sw', 'x', 1)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(live[4].ep)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let r = client
+            .bootstrap_winget_on_environment(bootstrap_env(env, &token))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            install_outcomes(&r.installs),
+            [
+                ("a-off", S::SkippedOffline),
+                ("b-lin", S::NotAvailable),
+                ("c-old", S::AgentTooOld),
+                ("d-upd", S::RejectedBusy),
+                ("e-sw", S::RejectedBusy),
+                ("f-ready", S::Waiting),
+            ]
+        );
+        assert!(r.access_lost_endpoint_ids.is_empty());
+        assert_eq!(sent(&mut live), [0; 6]);
+
+        let audits: Vec<(String, Uuid, Uuid, serde_json::Value)> = sqlx::query_as(
+            "SELECT actor, environment_id, target_id, detail FROM audit_log
+             WHERE action = 'install_software'",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let [(actor, environment, target, detail)] = audits.as_slice() else {
+            panic!("expected one audit entry: {audits:?}");
+        };
+        assert_eq!(
+            (actor.as_str(), *environment, *target),
+            ("admin", env, live[5].ep)
+        );
+        assert_eq!(detail["action"], "bootstrap_winget");
+        assert_eq!(detail["winget_release"], "v1.30.320");
+        assert_eq!(detail["software_install_id"], r.installs[5].id);
+
+        pass(&pool, &sessions, dir.path(), Utc::now()).await;
+        assert!(old_rx.try_recv().is_err());
+        assert_eq!(live[5].sent(), [r.installs[5].id.as_str()]);
+        assert_eq!(sent(&mut live), [0; 6]);
+    }
+
+    #[sqlx::test]
+    async fn install_winget_turns_are_limited(pool: PgPool) {
+        use SoftwareInstallResultKind as K;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut client, pool, sessions) = start_with_bundle(pool, dir.path()).await;
+        let token = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let mut live = ready(&pool, &sessions, &["a", "b", "c", "d", "e", "f", "g"]).await;
+        let env = env_of(&pool, live[0].ep).await;
+
+        // Two requests at once: each Endpoint is accepted once.
+        let mut other = client.clone();
+        let (one, two) = tokio::join!(
+            client.bootstrap_winget_on_environment(bootstrap_env(env, &token)),
+            other.bootstrap_winget_on_environment(bootstrap_env(env, &token)),
+        );
+        let (one, two) = (one.unwrap().into_inner(), two.unwrap().into_inner());
+        for (a, b) in one.installs.iter().zip(&two.installs) {
+            let mut both = [a.status(), b.status()];
+            both.sort_by_key(|s| *s as i32);
+            assert_eq!(
+                both,
+                [
+                    SoftwareInstallStatus::RejectedBusy,
+                    SoftwareInstallStatus::Waiting
+                ]
+            );
+        }
+        assert_eq!(software_install_audits(&pool).await, 7);
+        sqlx::query("DELETE FROM software_installs WHERE status = 5")
+            .execute(&pool)
+            .await
+            .unwrap();
+        // The two requests interleave, so the order of the queue is set here.
+        for (n, l) in live.iter().enumerate() {
+            sqlx::query("UPDATE software_installs SET created_at = now() + $2 * interval '1 ms' WHERE endpoint_id = $1")
+                .bind(l.ep)
+                .bind(n as i32)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+
+        let now = Utc::now();
+        pass(&pool, &sessions, dir.path(), now).await;
+        assert_eq!(sent(&mut live), [1, 1, 1, 1, 1, 0, 0]);
+        pass(&pool, &sessions, dir.path(), now).await;
+        assert_eq!(sent(&mut live), [0; 7]);
+
+        winget_ends(&pool, live[2].ep, K::AlreadyAvailable).await;
+        pass(&pool, &sessions, dir.path(), now).await;
+        assert_eq!(sent(&mut live), [0, 0, 0, 0, 0, 1, 0]);
+        winget_ends(&pool, live[0].ep, K::NotSupported).await;
+        pass(&pool, &sessions, dir.path(), now).await;
+        assert_eq!(sent(&mut live), [0, 0, 0, 0, 0, 0, 1]);
+        for n in [1, 3, 4, 5, 6] {
+            winget_ends(&pool, live[n].ep, K::Installed).await;
+        }
+        assert_eq!(
+            statuses(&pool, &live).await,
+            [SoftwareInstallStatus::Finished; 7]
+        );
+        let kinds: Vec<i32> = sqlx::query_scalar(
+            "SELECT (results->0->>'kind')::int FROM software_installs ORDER BY created_at",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            kinds[..3],
+            [
+                K::NotSupported as i32,
+                K::Installed as i32,
+                K::AlreadyAvailable as i32
+            ]
+        );
+    }
+
+    #[sqlx::test]
+    async fn install_winget_offline_at_its_turn(pool: PgPool) {
+        use SoftwareInstallStatus as S;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut client, pool, sessions) = start_with_bundle(pool, dir.path()).await;
+        let token = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let mut live = ready(&pool, &sessions, &["a", "b", "c", "d", "e", "f", "g"]).await;
+        let env = env_of(&pool, live[0].ep).await;
+        client
+            .bootstrap_winget_on_environment(bootstrap_env(env, &token))
+            .await
+            .unwrap();
+
+        // The Server restarts: no Session is left, and the first Endpoints to return are served.
+        let sessions = Sessions::default();
+        let started = Utc::now();
+        let early = started + chrono::Duration::seconds(299);
+        let restarted =
+            |now| software_installs::bootstrap_pass(&pool, &sessions, dir.path(), started, now);
+        restarted(early).await.unwrap();
+        assert_eq!(statuses(&pool, &live).await, [S::Waiting; 7]);
+        live[2] = Live::on(&sessions, live[2].ep);
+        restarted(early).await.unwrap();
+        assert_eq!(sent(&mut live), [0, 0, 1, 0, 0, 0, 0]);
+
+        // After the grace, the Offline ones end and hold up none of the others.
+        for n in [3, 5, 6] {
+            live[n] = Live::on(&sessions, live[n].ep);
+        }
+        restarted(started + chrono::Duration::minutes(5))
+            .await
+            .unwrap();
+        assert_eq!(sent(&mut live), [0, 0, 0, 1, 0, 1, 1]);
+        assert_eq!(
+            statuses(&pool, &live).await,
+            [
+                S::SkippedOffline,
+                S::SkippedOffline,
+                S::Running,
+                S::Running,
+                S::SkippedOffline,
+                S::Running,
+                S::Running
+            ]
+        );
+    }
+
+    #[sqlx::test]
+    async fn install_winget_turns_are_freed(pool: PgPool) {
+        use SoftwareInstallStatus as S;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut client, pool, sessions) = start_with_bundle(pool, dir.path()).await;
+        let token = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let mut live = ready(&pool, &sessions, &["a", "b", "c", "d", "e", "f", "g", "h"]).await;
+        let env = env_of(&pool, live[0].ep).await;
+        client
+            .bootstrap_winget_on_environment(bootstrap_env(env, &token))
+            .await
+            .unwrap();
+        let now = Utc::now();
+        pass(&pool, &sessions, dir.path(), now).await;
+        assert_eq!(sent(&mut live), [1, 1, 1, 1, 1, 0, 0, 0]);
+
+        // Offline.
+        sessions.remove(live[1].ep, live[1].reg.id);
+        pass(&pool, &sessions, dir.path(), now).await;
+        assert_eq!(sent(&mut live), [0, 0, 0, 0, 0, 1, 0, 0]);
+
+        // A single-Endpoint install is sent at once although every turn is taken, and takes one.
+        let single = client
+            .bootstrap_winget(bootstrap(live[7].ep, &token))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(single.status(), S::Running);
+        assert_eq!(live[7].sent(), [single.id.as_str()]);
+
+        // Still Running 60 minutes after it was sent: no longer.
+        let hour = now + chrono::Duration::minutes(60);
+        pass(
+            &pool,
+            &sessions,
+            dir.path(),
+            hour - chrono::Duration::seconds(1),
+        )
+        .await;
+        assert_eq!(sent(&mut live), [0; 8]);
+        pass(&pool, &sessions, dir.path(), hour).await;
+        // The last one's own waiting record is held up by its single install.
+        assert_eq!(sent(&mut live), [0, 0, 0, 0, 0, 0, 1, 0]);
+        assert_eq!(install_of(&pool, live[0].ep).await.1, S::Running);
+    }
+
+    #[sqlx::test]
+    async fn install_winget_waiting_does_not_block_the_endpoint(pool: PgPool) {
+        use SoftwareInstallStatus as S;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut client, pool, sessions) = start_with_bundle(pool, dir.path()).await;
+        let token = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let mut live = ready(&pool, &sessions, &["a", "b"]).await;
+        let env = env_of(&pool, live[0].ep).await;
+        client
+            .bootstrap_winget_on_environment(bootstrap_env(env, &token))
+            .await
+            .unwrap();
+        let again = client
+            .bootstrap_winget_on_environment(bootstrap_env(env, &token))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            install_outcomes(&again.installs),
+            [("a", S::RejectedBusy), ("b", S::RejectedBusy)]
+        );
+        sqlx::query("DELETE FROM software_installs WHERE status = 5")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let update = client
+            .install_updates(authed(
+                InstallUpdatesRequest {
+                    endpoint_id: live[0].ep.to_string(),
+                    security_only: false,
+                    reboot: RebootPolicy::Never as i32,
+                },
+                &token,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(update.status(), UpdateInstallStatus::Requested);
+        let now = Utc::now();
+        pass(&pool, &sessions, dir.path(), now).await;
+        assert_eq!(statuses(&pool, &live).await, [S::Waiting, S::Running]);
+        sqlx::query("UPDATE update_installs SET status = 3")
+            .execute(&pool)
+            .await
+            .unwrap();
+        pass(&pool, &sessions, dir.path(), now).await;
+        assert_eq!(sent(&mut live), [1, 1]);
+    }
+
+    #[sqlx::test]
+    async fn install_winget_on_environment_needs_a_bundle(pool: PgPool) {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut client, pool, sessions) = start_with_bundle(pool, dir.path()).await;
+        let token = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let mut live = ready(&pool, &sessions, &["a", "b"]).await;
+        let env = env_of(&pool, live[0].ep).await;
+        client
+            .bootstrap_winget_on_environment(bootstrap_env(env, &token))
+            .await
+            .unwrap();
+        // At its turn the Agent of one is too old.
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let _old = sessions.register(live[1].ep, tx, 13);
+
+        std::fs::remove_dir_all(dir.path().join("winget-bundle")).unwrap();
+        let none = client
+            .bootstrap_winget_on_environment(bootstrap_env(env, &token))
+            .await
+            .unwrap_err();
+        assert_eq!(none.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(
+            none.message(),
+            "no winget bundle on the Server; see doc/deploy.md"
+        );
+        assert_eq!(software_install_count(&pool).await, 2);
+        assert_eq!(software_install_audits(&pool).await, 2);
+
+        pass(&pool, &sessions, dir.path(), Utc::now()).await;
+        assert_eq!(sent(&mut live), [0, 0]);
+        let r = client
+            .get_software_install(authed(
+                GetSoftwareInstallRequest {
+                    id: install_of(&pool, live[0].ep).await.0,
+                },
+                &token,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(r.status(), SoftwareInstallStatus::Finished);
+        assert!(r.finished_at.is_some());
+        assert_eq!(r.results.len(), 1);
+        assert_eq!(r.results[0].kind(), SoftwareInstallResultKind::Failed);
+        assert_eq!(
+            r.results[0].error_tail,
+            "no winget bundle on the Server; see doc/deploy.md"
+        );
+        assert_eq!(
+            install_of(&pool, live[1].ep).await.1,
+            SoftwareInstallStatus::AgentTooOld
+        );
+    }
+
+    #[sqlx::test]
+    async fn install_winget_on_environment_needs_access(pool: PgPool) {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut client, pool, sessions) = start_with_bundle(pool, dir.path()).await;
+        let admin = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let (eps, far, bob) = upgrade_setup(&mut client, &pool, &admin, &["a", "b", "c"]).await;
+        for ep in &eps {
+            set_os_family(&pool, *ep, "windows").await;
+        }
+        let _live: Vec<_> = eps.iter().map(|ep| Live::on(&sessions, *ep)).collect();
+        let far_env = env_of(&pool, far).await;
+        for env in [far_env, Uuid::now_v7()] {
+            let refused = client
+                .bootstrap_winget_on_environment(bootstrap_env(env, &bob))
+                .await
+                .unwrap_err();
+            let sibling = client
+                .install_software_on_environment(authed(install_on_env(env, &[], true), &bob))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                (refused.code(), refused.message()),
+                (sibling.code(), sibling.message())
+            );
+        }
+        assert_eq!(software_install_count(&pool).await, 0);
+
+        lose_access_after_first_insert(&pool, "software_installs", LOSE_BOB).await;
+        let env = env_of(&pool, eps[0]).await;
+        let r = client
+            .bootstrap_winget_on_environment(bootstrap_env(env, &bob))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            install_outcomes(&r.installs),
+            [("a", SoftwareInstallStatus::Waiting)]
+        );
+        assert_eq!(
+            r.access_lost_endpoint_ids,
+            [eps[1].to_string(), eps[2].to_string()]
+        );
+        assert_eq!(software_install_count(&pool).await, 1);
+        assert_eq!(audit_targets(&pool).await, [eps[0]]);
+    }
+
+    #[sqlx::test]
+    async fn install_winget_waiting_is_cancelled_at_once(pool: PgPool) {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut client, pool, sessions) = start_with_bundle(pool, dir.path()).await;
+        let token = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let mut live = ready(&pool, &sessions, &["a", "b"]).await;
+        let env = env_of(&pool, live[0].ep).await;
+        let r = client
+            .bootstrap_winget_on_environment(bootstrap_env(env, &token))
+            .await
+            .unwrap()
+            .into_inner();
+        sessions.remove(live[0].ep, live[0].reg.id);
+        for (l, i) in live.iter().zip(&r.installs) {
+            let ended = client
+                .cancel_software_install(cancel_req(l.ep, &i.id, &token))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(ended.status(), SoftwareInstallStatus::Finished);
+            assert_eq!(ended.cancelled_by.as_deref(), Some("admin"));
+            assert!(ended.cancelled_at.is_some() && ended.finished_at.is_some());
+            assert_eq!(ended.results.len(), 1);
+            assert_eq!(ended.results[0].winget_id, "winget");
+            assert_eq!(
+                ended.results[0].kind(),
+                SoftwareInstallResultKind::Cancelled
+            );
+        }
+        let audits: Vec<(String, Uuid, serde_json::Value)> = sqlx::query_as(
+            "SELECT actor, target_id, detail FROM audit_log
+             WHERE action = 'cancel_software_install' ORDER BY id",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(audits.len(), 2);
+        assert_eq!((audits[0].0.as_str(), audits[0].1), ("admin", live[0].ep));
+        assert_eq!(audits[0].2["software_install_id"], r.installs[0].id);
+
+        live[0] = Live::on(&sessions, live[0].ep);
+        pass(&pool, &sessions, dir.path(), Utc::now()).await;
+        for l in &mut live {
+            assert!(l.rx.try_recv().is_err());
+        }
     }
 
     #[sqlx::test]
