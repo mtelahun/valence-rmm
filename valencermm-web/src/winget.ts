@@ -5,11 +5,20 @@ import type { WingetSetup } from "./gen/valencermm/common/v1/common_pb";
 // WingetState's numbers: the generated enum cannot be imported under `node --test`.
 const MISSING = 1;
 const TOO_OLD = 2;
+const UNUSABLE = 4;
 
 /** The note about winget, and whether Install winget goes with it. `notAvailable` is the Software
  *  updates state, which is all an older Agent reports. */
 export function wingetNote(setup: WingetSetup | undefined, notAvailable: boolean): { text: string; install: boolean } | undefined {
   const state: number | undefined = setup?.state || undefined;
+  if (setup?.checkFailed) {
+    const failed = "The last check for Software updates failed.";
+    const broken: number = setup.state; // May be UNSPECIFIED, which `state` above drops.
+    if (broken !== TOO_OLD && broken !== UNUSABLE) return { text: failed, install: false };
+    const winget = broken === TOO_OLD ? `winget too old (version ${setup.version})` : "winget cannot be used on this Endpoint";
+    const unsupported = setup.supported ? "" : ": not supported on this Windows version";
+    return { text: `${winget}${unsupported}. ${failed}`, install: setup.supported };
+  }
   if (!setup || state === undefined) return notAvailable ? { text: "winget not available on this Endpoint", install: false } : undefined;
   if (state !== MISSING && state !== TOO_OLD) return undefined;
   const text = state === MISSING ? "winget not available on this Endpoint" : `winget too old (version ${setup.version})`;
