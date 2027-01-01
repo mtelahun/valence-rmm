@@ -554,17 +554,20 @@ mod tests {
         }
     }
 
+    /// A waiting process list and update check: each request's task and its id.
+    struct Waiting {
+        list: tokio::task::JoinHandle<Result<Vec<ProcessInfo>, LiveError>>,
+        list_id: String,
+        check: tokio::task::JoinHandle<Result<bool, LiveError>>,
+        check_id: String,
+    }
+
     /// A process list and an update check, both received by the Agent and waiting for its reply.
     async fn waiting(
         sessions: &Arc<Sessions>,
         ep: Uuid,
         rx: &mut mpsc::Receiver<Result<ServerMessage, Status>>,
-    ) -> (
-        tokio::task::JoinHandle<Result<Vec<ProcessInfo>, LiveError>>,
-        String,
-        tokio::task::JoinHandle<Result<bool, LiveError>>,
-        String,
-    ) {
+    ) -> Waiting {
         let long = Duration::from_secs(60);
         let s = sessions.clone();
         let list = tokio::spawn(async move { s.request_process_list(ep, long).await });
@@ -578,36 +581,32 @@ mod tests {
             Some(server_message::Message::CheckUpdatesRequest(r)) => r.request_id,
             other => panic!("expected an update check request, got {other:?}"),
         };
-        (list, list_id, check, check_id)
+        Waiting {
+            list,
+            list_id,
+            check,
+            check_id,
+        }
     }
 
     /// Answers both waiting requests and checks that the replies arrive.
-    async fn answer(
-        sessions: &Sessions,
-        ep: Uuid,
-        (list, list_id, check, check_id): (
-            tokio::task::JoinHandle<Result<Vec<ProcessInfo>, LiveError>>,
-            String,
-            tokio::task::JoinHandle<Result<bool, LiveError>>,
-            String,
-        ),
-    ) {
+    async fn answer(sessions: &Sessions, ep: Uuid, waiting: Waiting) {
         sessions.complete_process_list(
             ep,
             ProcessList {
-                request_id: list_id,
+                request_id: waiting.list_id,
                 processes: Vec::new(),
             },
         );
         sessions.complete_check_updates(
             ep,
             CheckUpdatesDone {
-                request_id: check_id,
+                request_id: waiting.check_id,
                 ok: true,
             },
         );
-        assert_eq!(list.await.unwrap(), Ok(Vec::new()));
-        assert_eq!(check.await.unwrap(), Ok(true));
+        assert_eq!(waiting.list.await.unwrap(), Ok(Vec::new()));
+        assert_eq!(waiting.check.await.unwrap(), Ok(true));
     }
 
     #[tokio::test]
@@ -617,7 +616,7 @@ mod tests {
             let ep = Uuid::now_v7();
             let (tx, mut rx) = mpsc::channel(4);
             let reg = sessions.register(ep, tx, 13);
-            let (list, _, check, _) = waiting(&sessions, ep, &mut rx).await;
+            let Waiting { list, check, .. } = waiting(&sessions, ep, &mut rx).await;
             let (new, _new_rx) = mpsc::channel(4);
             match end {
                 "remove" => sessions.remove(ep, reg.id),
