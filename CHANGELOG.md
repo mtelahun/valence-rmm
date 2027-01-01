@@ -44,6 +44,9 @@
 
 ### Fixed
 
+- A software or Update list too large for the Server no longer ends the Session again and again,
+  taking the Endpoint Offline: the Agent does not send a list over 1 MiB, and the Server keeps the
+  last one. Endpoints get this once their Agent is updated.
 - Windows restarts the Agent's service when its process dies unexpectedly, after 5 seconds, then
   30, then 60 for each later crash within a day. Before, the Endpoint stayed Offline until a
   reboot. Installed Endpoints get this once their Agent is updated.
