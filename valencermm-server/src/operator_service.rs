@@ -11252,6 +11252,67 @@ mod tests {
         assert!(r.winget.is_none());
     }
 
+    #[sqlx::test]
+    async fn the_list_rpcs_return_the_too_large_warning(pool: PgPool) {
+        let (mut client, pool, _sessions) = start_with_sessions(pool).await;
+        let token = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let eps = env_and_endpoints(&pool, &["warned", "plain"]).await;
+        for (list, limit) in [
+            (ListKind::PendingUpdates, ListLimit::AgentSize),
+            (ListKind::InstalledSoftware, ListLimit::ServerEntries),
+            (ListKind::SoftwareUpdates, ListLimit::AgentSize),
+        ] {
+            crate::ingest::too_large(&pool, eps[0], list, limit)
+                .await
+                .unwrap();
+        }
+        for (ep, warned) in [(eps[0], true), (eps[1], false)] {
+            let endpoint_id = ep.to_string();
+            let pending = client
+                .list_pending_updates(authed(
+                    ListPendingUpdatesRequest {
+                        endpoint_id: endpoint_id.clone(),
+                    },
+                    &token,
+                ))
+                .await
+                .unwrap()
+                .into_inner()
+                .too_large;
+            let software = client
+                .list_installed_software(authed(
+                    ListInstalledSoftwareRequest {
+                        endpoint_id: endpoint_id.clone(),
+                    },
+                    &token,
+                ))
+                .await
+                .unwrap()
+                .into_inner()
+                .too_large;
+            let updates = client
+                .list_software_updates(authed(ListSoftwareUpdatesRequest { endpoint_id }, &token))
+                .await
+                .unwrap()
+                .into_inner()
+                .too_large;
+            let got = [pending, software, updates];
+            if !warned {
+                assert_eq!(got, [None, None, None]);
+                continue;
+            }
+            let got = got.map(|w| w.unwrap());
+            assert_eq!(
+                got.map(|w| (w.limit(), w.reported_at.is_some())),
+                [
+                    (ListLimit::AgentSize, true),
+                    (ListLimit::ServerEntries, true),
+                    (ListLimit::AgentSize, true)
+                ]
+            );
+        }
+    }
+
     fn failed_check(
         state: valencermm_proto::common::v1::WingetState,
         version: &str,

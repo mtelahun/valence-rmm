@@ -659,12 +659,21 @@ async fn an_oversized_list_is_skipped_and_the_session_stays_open(pool: PgPool) {
             .unwrap()
         }
     };
+    let warnings = || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM oversized_lists WHERE endpoint_id = $1")
+            .bind(ep)
+            .fetch_one(&server.pool)
+            .await
+            .unwrap()
+    };
     assert_eq!(finished(first).await, ["old"]);
+    assert_eq!(warnings().await, 1);
     assert!(server.sessions.is_online(ep));
 
     let second = add(software_updates(&["new"], 3)).await;
     ready.ready.notify_one();
     assert_eq!(finished(second).await, ["new"]);
+    assert_eq!(warnings().await, 0);
     assert!(server.sessions.is_online(ep));
     session.abort();
 }

@@ -1741,6 +1741,43 @@ mod tests {
         assert_eq!(results(&pool, id).await, stored);
     }
 
+    async fn warned_limits(pool: &PgPool, ep: Uuid) -> Vec<i16> {
+        sqlx::query_scalar("SELECT passed_limit FROM oversized_lists WHERE endpoint_id = $1")
+            .bind(ep)
+            .fetch_all(pool)
+            .await
+            .unwrap()
+    }
+
+    #[sqlx::test]
+    async fn an_outcome_with_updates_too_large_to_send_warns_once(pool: PgPool) {
+        use valencermm_proto::common::v1::{SoftwareUpdates, SoftwareUpdatesState};
+        let ep = endpoint(&pool).await;
+        let id = install(&pool, ep, SoftwareInstallStatus::Running, None).await;
+        let mut o = outcome(id, SoftwareInstallResultKind::Installed);
+        o.updates_too_large_bytes = Some(2 << 20);
+        record_outcome(&pool, ep, &o).await.unwrap();
+        assert_eq!(
+            status(&pool, id).await,
+            SoftwareInstallStatus::Finished as i16
+        );
+        assert_eq!(
+            warned_limits(&pool, ep).await,
+            [ListLimit::AgentSize as i16]
+        );
+        let list = SoftwareUpdates {
+            state: SoftwareUpdatesState::Known as i32,
+            ..Default::default()
+        };
+        crate::ingest::software_updates(&pool, ep, &list)
+            .await
+            .unwrap();
+        assert!(warned_limits(&pool, ep).await.is_empty());
+        // The resent outcome does not set it again.
+        record_outcome(&pool, ep, &o).await.unwrap();
+        assert!(warned_limits(&pool, ep).await.is_empty());
+    }
+
     #[sqlx::test]
     async fn an_outcome_with_too_many_updates_is_finished_and_keeps_the_last_list(pool: PgPool) {
         use valencermm_proto::common::v1::{SoftwareUpdate, SoftwareUpdates, SoftwareUpdatesState};
@@ -1762,6 +1799,10 @@ mod tests {
         let mut o = outcome(id, SoftwareInstallResultKind::Installed);
         o.updates = Some(list(crate::ingest::MAX_SOFTWARE_ITEMS + 1));
         record_outcome(&pool, ep, &o).await.unwrap();
+        assert_eq!(
+            warned_limits(&pool, ep).await,
+            [ListLimit::ServerEntries as i16]
+        );
         assert_eq!(
             status(&pool, id).await,
             SoftwareInstallStatus::Finished as i16

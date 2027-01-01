@@ -1063,6 +1063,38 @@ mod tests {
     }
 
     #[sqlx::test]
+    async fn a_too_large_report_sets_the_warning_and_the_session_stays_open(pool: PgPool) {
+        use valencermm_proto::agent::v1::{ListKind, ListTooLarge};
+        let h = start(pool).await;
+        let (ep, identity) = paired_endpoint(&h).await;
+        let (tx, resp) = open(&h, identity, hello(1)).await;
+        let mut stream = resp.unwrap();
+        stream.message().await.unwrap().unwrap();
+        let report = ListTooLarge {
+            list: ListKind::SoftwareUpdates.into(),
+            bytes: 2 << 20,
+        };
+        tx.send(msg(agent_message::Message::ListTooLarge(report)))
+            .await
+            .unwrap();
+        let pool = &h.pool;
+        eventually(async || {
+            let _ = tx
+                .send(msg(agent_message::Message::Heartbeat(Heartbeat {})))
+                .await;
+            let n: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM oversized_lists WHERE endpoint_id = $1")
+                    .bind(ep)
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
+            n == 1
+        })
+        .await;
+        assert!(h.sessions.is_online(ep));
+    }
+
+    #[sqlx::test]
     async fn session_requires_hello_first_and_a_supported_protocol(pool: PgPool) {
         let h = start(pool).await;
         let (_, identity) = paired_endpoint(&h).await;

@@ -1222,4 +1222,219 @@ mod tests {
         );
         assert_eq!(reboot_state_of(&pool, unknown).await.0, S::Unknown as i16);
     }
+
+    /// (list, limit) of each warning the Endpoint has.
+    async fn warnings(pool: &PgPool, ep: Uuid) -> Vec<(i16, i16)> {
+        sqlx::query_as(
+            "SELECT list, passed_limit FROM oversized_lists WHERE endpoint_id = $1 ORDER BY list",
+        )
+        .bind(ep)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    fn warning(list: ListKind, limit: ListLimit) -> (i16, i16) {
+        (list as i16, limit as i16)
+    }
+
+    async fn report_too_large(pool: &PgPool, ep: Uuid, list: ListKind) {
+        let report = ListTooLarge {
+            list: list.into(),
+            bytes: u64::MAX,
+        };
+        list_too_large(pool, ep, &report).await.unwrap();
+    }
+
+    /// The Endpoint's row and list rows, as text.
+    async fn stored(pool: &PgPool, ep: Uuid) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT row_to_json(e)::text FROM endpoints e WHERE id = $1
+             UNION ALL SELECT row_to_json(p)::text FROM pending_updates p WHERE endpoint_id = $1
+             UNION ALL SELECT row_to_json(i)::text FROM installed_software i WHERE endpoint_id = $1
+             UNION ALL SELECT row_to_json(s)::text FROM software_updates s WHERE endpoint_id = $1",
+        )
+        .bind(ep)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    const LISTS: [ListKind; 3] = [
+        ListKind::PendingUpdates,
+        ListKind::InstalledSoftware,
+        ListKind::SoftwareUpdates,
+    ];
+
+    async fn store_each(pool: &PgPool, ep: Uuid, which: ListKind) {
+        match which {
+            ListKind::PendingUpdates => pending_updates(pool, ep, &list(&[("k", "1")])).await,
+            ListKind::InstalledSoftware => {
+                installed_software(pool, ep, &software(&[("curl", "1")])).await
+            }
+            _ => software_updates(pool, ep, &updates(SoftwareUpdatesState::Known, &["A.A"])).await,
+        }
+        .unwrap();
+    }
+
+    #[sqlx::test]
+    async fn a_too_large_report_sets_that_lists_warning_and_changes_nothing_else(pool: PgPool) {
+        let ep = endpoint(&pool).await;
+        for which in LISTS {
+            store_each(&pool, ep, which).await;
+        }
+        let before = stored(&pool, ep).await;
+        let now = Utc::now();
+        let compliance = crate::compliance::load(&pool, &[ep], now).await.unwrap();
+        for which in LISTS {
+            sqlx::query("DELETE FROM oversized_lists")
+                .execute(&pool)
+                .await
+                .unwrap();
+            report_too_large(&pool, ep, which).await;
+            assert_eq!(
+                warnings(&pool, ep).await,
+                [warning(which, ListLimit::AgentSize)]
+            );
+            assert_eq!(stored(&pool, ep).await, before);
+        }
+        assert_eq!(
+            crate::compliance::load(&pool, &[ep], now).await.unwrap(),
+            compliance
+        );
+        // An unknown list is ignored.
+        sqlx::query("DELETE FROM oversized_lists")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let unknown = ListTooLarge { list: 9, bytes: 1 };
+        list_too_large(&pool, ep, &unknown).await.unwrap();
+        assert!(warnings(&pool, ep).await.is_empty());
+    }
+
+    #[sqlx::test]
+    async fn a_list_over_the_entry_limit_sets_the_servers_warning(pool: PgPool) {
+        let ep = endpoint(&pool).await;
+        let names: Vec<String> = (0..=MAX_SOFTWARE_ITEMS).map(|i| i.to_string()).collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let items: Vec<_> = refs.iter().map(|n| (*n, "1")).collect();
+        installed_software(&pool, ep, &software(&items))
+            .await
+            .unwrap();
+        software_updates(&pool, ep, &updates(SoftwareUpdatesState::Known, &refs))
+            .await
+            .unwrap();
+        assert_eq!(
+            warnings(&pool, ep).await,
+            [
+                warning(ListKind::InstalledSoftware, ListLimit::ServerEntries),
+                warning(ListKind::SoftwareUpdates, ListLimit::ServerEntries),
+            ]
+        );
+        // The newer report replaces the limit.
+        report_too_large(&pool, ep, ListKind::SoftwareUpdates).await;
+        assert_eq!(
+            warnings(&pool, ep).await[1],
+            warning(ListKind::SoftwareUpdates, ListLimit::AgentSize)
+        );
+    }
+
+    #[sqlx::test]
+    async fn a_stored_list_clears_only_its_own_warning(pool: PgPool) {
+        let ep = endpoint(&pool).await;
+        let all = LISTS.map(|l| warning(l, ListLimit::AgentSize));
+        for which in LISTS {
+            store_each(&pool, ep, which).await;
+        }
+        for which in LISTS {
+            for l in LISTS {
+                report_too_large(&pool, ep, l).await;
+            }
+            // Equal to the list stored before.
+            store_each(&pool, ep, which).await;
+            let mut left = all.to_vec();
+            left.retain(|w| w.0 != which as i16);
+            assert_eq!(warnings(&pool, ep).await, left);
+        }
+
+        for l in LISTS {
+            report_too_large(&pool, ep, l).await;
+        }
+        // Unknown lists keep their warnings, and a too-large report keeps a failed check.
+        let unknown = PendingUpdates::default();
+        pending_updates(&pool, ep, &unknown).await.unwrap();
+        installed_software(&pool, ep, &InstalledSoftware::default())
+            .await
+            .unwrap();
+        software_updates(&pool, ep, &updates(SoftwareUpdatesState::Unspecified, &[]))
+            .await
+            .unwrap();
+        report_too_large(&pool, ep, ListKind::PendingUpdates).await;
+        assert_eq!(warnings(&pool, ep).await, all);
+        let failed: Option<DateTime<Utc>> =
+            sqlx::query_scalar("SELECT update_check_failed_at FROM endpoints WHERE id = $1")
+                .bind(ep)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(failed.is_some());
+
+        software_updates(&pool, ep, &updates(SoftwareUpdatesState::NotAvailable, &[]))
+            .await
+            .unwrap();
+        assert_eq!(warnings(&pool, ep).await, all[..2]);
+    }
+
+    #[sqlx::test]
+    async fn a_too_large_software_updates_list_proves_winget_works(pool: PgPool) {
+        let ep = endpoint(&pool).await;
+        let setup = |state: WingetState, check_failed| WingetSetup {
+            state: state as i32,
+            version: "1.10.0".into(),
+            supported: true,
+            check_failed,
+        };
+        let failed = |state| SoftwareUpdates {
+            winget: Some(setup(state, true)),
+            ..updates(SoftwareUpdatesState::Unspecified, &[])
+        };
+        let stored_setup = || async {
+            sqlx::query_scalar::<_, Option<Vec<u8>>>(
+                "SELECT winget_setup FROM endpoints WHERE id = $1",
+            )
+            .bind(ep)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+            .map(|b| WingetSetup::decode(b.as_slice()).unwrap())
+        };
+        let names: Vec<String> = (0..=MAX_SOFTWARE_ITEMS).map(|i| i.to_string()).collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let over = updates(SoftwareUpdatesState::Known, &refs);
+        for (state, kept) in [
+            (WingetState::TooOld, true),
+            (WingetState::NewEnough, true),
+            (WingetState::Unusable, false),
+            (WingetState::Missing, false),
+        ] {
+            for by_entries in [false, true] {
+                software_updates(&pool, ep, &failed(state)).await.unwrap();
+                assert!(warnings(&pool, ep).await.is_empty());
+                assert!(stored_setup().await.unwrap().check_failed);
+                if by_entries {
+                    software_updates(&pool, ep, &over).await.unwrap();
+                } else {
+                    report_too_large(&pool, ep, ListKind::SoftwareUpdates).await;
+                }
+                assert_eq!(warnings(&pool, ep).await.len(), 1);
+                assert_eq!(stored_setup().await, kept.then(|| setup(state, false)));
+            }
+        }
+        // A failed check after it sets the failure and removes the warning.
+        software_updates(&pool, ep, &failed(WingetState::TooOld))
+            .await
+            .unwrap();
+        assert!(warnings(&pool, ep).await.is_empty());
+        assert!(stored_setup().await.unwrap().check_failed);
+    }
 }
