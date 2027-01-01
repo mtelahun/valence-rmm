@@ -3,6 +3,7 @@ import { Interpreter, SoftwareInstallAction } from "./gen/valencermm/common/v1/c
 import { CommandStatus, SoftwareInstallStatus, type CommandRecord, type Endpoint, type Environment, type InstallSoftwareOnEnvironmentResponse, type RunCommandBatchResponse, type SoftwareInstallRecord } from "./gen/valencermm/operator/v1/operator_pb";
 import { all, api, message, needsLogin } from "./api";
 import { decoder, INTERPRETERS, outcome } from "./detail";
+import { ACCESS_LOST, confirmWingetText, REFUSED, SOFTWARE_OUTCOMES, summaryText } from "./software-outcomes";
 
 const STATUS_LABELS = new Map([
   [CommandStatus.DISPATCHED, "Dispatched"],
@@ -274,21 +275,8 @@ export function RunOnEnvironment({ environment, failed }: { environment: Environ
   );
 }
 
-const SOFTWARE_OUTCOMES = new Map([
-  [SoftwareInstallStatus.RUNNING, "started"],
-  // The Server finishes an install at once only when every id is held.
-  [SoftwareInstallStatus.FINISHED, "held"],
-  [SoftwareInstallStatus.SKIPPED_OFFLINE, "skipped (offline)"],
-  [SoftwareInstallStatus.NOT_AVAILABLE, "not available"],
-  [SoftwareInstallStatus.REJECTED_BUSY, "rejected (busy)"],
-  [SoftwareInstallStatus.NOTHING_TO_INSTALL, "nothing to install"],
-]);
-
-const REFUSED = "refused (no access or deleted)";
-const ACCESS_LOST = "access to the Environment was lost";
-
 /**
- * One announced line: how many Endpoints were sent the request and how many were skipped, by reason.
+ * One announced line: how many Endpoints were sent the request, wait or were skipped, by reason.
  * Rendered empty until there are `installs`, and kept mounted: screen readers announce text
  * set in an existing live region, not a region inserted with its text.
  */
@@ -302,23 +290,7 @@ export function SoftwareSummary({
   accessLost?: string[];
 }) {
   if (!installs) return <p role="status" />;
-  const sent = installs.filter((i) => i.status === SoftwareInstallStatus.RUNNING || i.status === SoftwareInstallStatus.FINISHED).length;
-  const reasons = new Map<string, number>();
-  for (const i of installs) {
-    if (i.status !== SoftwareInstallStatus.RUNNING && i.status !== SoftwareInstallStatus.FINISHED) {
-      const label = SOFTWARE_OUTCOMES.get(i.status) ?? "unknown";
-      reasons.set(label, (reasons.get(label) ?? 0) + 1);
-    }
-  }
-  if (refused.length) reasons.set(REFUSED, refused.length);
-  if (accessLost.length) reasons.set(ACCESS_LOST, accessLost.length);
-  const skipped = installs.length + refused.length + accessLost.length - sent;
-  const text =
-    installs.length + refused.length + accessLost.length === 0
-      ? "No Endpoints."
-      : `Sent to ${sent === 1 ? "1 Endpoint" : `${sent} Endpoints`}.` +
-        (skipped ? ` Skipped ${skipped}: ${[...reasons].map(([label, n]) => `${n} ${label}`).join(", ")}.` : "");
-  return <p role="status">{text}</p>;
+  return <p role="status">{summaryText(installs, refused.length, accessLost.length)}</p>;
 }
 
 /** Each Endpoint's outcome of one request; `refused` and `accessLost` Endpoints are known only by id. */
@@ -338,7 +310,7 @@ export function SoftwareOutcomes({
         const hostname = i.endpointHostname || <span class="muted">(not reported yet)</span>;
         return (
           <p key={i.id}>
-            {i.status === SoftwareInstallStatus.RUNNING ? <a href={`#/endpoints/${i.endpointId}/software`}>{hostname}</a> : hostname} ·{" "}
+            {i.status === SoftwareInstallStatus.RUNNING || i.status === SoftwareInstallStatus.WAITING ? <a href={`#/endpoints/${i.endpointId}/software`}>{hostname}</a> : hostname} ·{" "}
             <strong>{SOFTWARE_OUTCOMES.get(i.status)}</strong>
           </p>
         );
@@ -575,6 +547,129 @@ export function InstallSoftwareOnEnvironment({ environment, failed }: { environm
               )}
               <p class="muted">Linux Endpoints are included, by package name. Upgrade all, Version and Hold do not apply to them (upgrades are Updates; see Patching), so they show not available.</p>
             </form>
+          )}
+        </>
+      )}
+    </section>
+  );
+}
+
+export function InstallWingetOnEnvironment({ environment, failed }: { environment: Environment; failed: (e: unknown) => void }) {
+  const [count, setCount] = useState<number | undefined>(undefined);
+  const [confirming, setConfirming] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [result, setResult] = useState<InstallSoftwareOnEnvironmentResponse | undefined>(undefined);
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  const confirmRef = useRef<HTMLButtonElement>(null);
+  const alertRef = useRef<HTMLParagraphElement>(null);
+  const startRef = useRef<HTMLButtonElement>(null);
+  const mounted = useRef(false);
+
+  // Keep focus on the view the Operator is in; the element it was on is gone after each switch.
+  useLayoutEffect(() => {
+    if (!mounted.current) {
+      mounted.current = true;
+      return;
+    }
+    if (result) headingRef.current?.focus();
+    else if (confirming) confirmRef.current?.focus();
+    else if (error) alertRef.current?.focus();
+    else startRef.current?.focus();
+  }, [confirming, result]);
+
+  useEffect(() => {
+    all(async (pageToken) => {
+      const r = await api.listEndpoints({ environmentId: environment.id, pageToken });
+      return { items: r.endpoints, next: r.nextPageToken };
+    })
+      .then((list) => {
+        setCount(list.length);
+      })
+      .catch(failed);
+  }, [environment.id]);
+
+  const run = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      setResult(await api.bootstrapWingetOnEnvironment({ environmentId: environment.id }));
+    } catch (err) {
+      if (needsLogin(err)) failed(err);
+      else {
+        setError(message(err));
+        setConfirming(false);
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <section>
+      <h3 ref={headingRef} tabIndex={-1}>
+        Install winget
+      </h3>
+      <SoftwareSummary installs={result?.installs} accessLost={result?.accessLostEndpointIds} />
+      {result ? (
+        <div class="stack" key="result">
+          <SoftwareOutcomes installs={result.installs} accessLost={result.accessLostEndpointIds} />
+          {result.installs.length + result.accessLostEndpointIds.length === 0 && <p class="muted">This Environment has no Endpoints.</p>}
+          <div>
+            <button
+              type="button"
+              onClick={() => {
+                setResult(undefined);
+                setConfirming(false);
+              }}
+            >
+              Back
+            </button>
+          </div>
+        </div>
+      ) : (
+        <>
+          {error && (
+            <p class="error" role="alert" ref={alertRef} tabIndex={-1}>
+              {error}
+            </p>
+          )}
+          {confirming && count !== undefined ? (
+            <div class="stack">
+              <p>{confirmWingetText(environment.name, count)}</p>
+              <p class="muted">Only Windows Endpoints get winget. Offline ones are skipped, and a winget recent enough is left as it is.</p>
+              <div>
+                <button type="button" class="danger" ref={confirmRef} aria-disabled={busy} onClick={() => void run()}>
+                  {busy ? "Requesting…" : "Install winget"}
+                </button>{" "}
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => {
+                    setConfirming(false);
+                  }}
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div class="stack">
+              <p class="muted">{count === 0 ? "This Environment has no Endpoints." : "Puts winget on the Windows Endpoints that lack it or have an old one, from the release the Server holds."}</p>
+              <div>
+                <button
+                  type="button"
+                  ref={startRef}
+                  disabled={!count}
+                  onClick={() => {
+                    setError("");
+                    setConfirming(true);
+                  }}
+                >
+                  Install winget…
+                </button>
+              </div>
+            </div>
           )}
         </>
       )}
