@@ -54,7 +54,7 @@ Only machine-wide applications from the winget source are listed. Applications p
 
 An Agent older than this version does not say why, so only "winget not available on this Endpoint" shows, without a button.
 
-A check fails when winget is there but cannot list updates: it could not run, took too long, exited with an error or printed something unreadable. It changes only the note, and removes a [too-large warning](#installed-software). A list from an earlier check stays, with its own date and its install controls, and [Compliance](patching.md#compliance) and installs are as before. The next successful check removes the note. An Agent older than this version reports nothing when a check fails.
+A check fails when winget is there but cannot list updates: it could not run, took too long, exited with an error or printed something unreadable. It changes only the note, and removes a [too-large warning](#installed-software). A list from an earlier check stays, with its own date and its install controls, and [Compliance](patching.md#compliance) and installs are as before. The next successful check removes the note. A list too large to send or store removes it too, and drops a "not available" or "cannot be used" note, since it proves that winget works. An Agent older than this version reports nothing when a check fails.
 
 **CLI:**
 
