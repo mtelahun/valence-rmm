@@ -1731,6 +1731,41 @@ mod tests {
         assert_eq!(results(&pool, id).await, stored);
     }
 
+    #[sqlx::test]
+    async fn an_outcome_with_too_many_updates_is_finished_and_keeps_the_last_list(pool: PgPool) {
+        use valencermm_proto::common::v1::{SoftwareUpdate, SoftwareUpdates, SoftwareUpdatesState};
+        let ep = endpoint(&pool).await;
+        let id = install(&pool, ep, SoftwareInstallStatus::Running, None).await;
+        let list = |n: usize| SoftwareUpdates {
+            state: SoftwareUpdatesState::Known as i32,
+            items: (0..n)
+                .map(|i| SoftwareUpdate {
+                    id: format!("A.{i}"),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        crate::ingest::software_updates(&pool, ep, &list(1))
+            .await
+            .unwrap();
+        let mut o = outcome(id, SoftwareInstallResultKind::Installed);
+        o.updates = Some(list(crate::ingest::MAX_SOFTWARE_ITEMS + 1));
+        record_outcome(&pool, ep, &o).await.unwrap();
+        assert_eq!(
+            status(&pool, id).await,
+            SoftwareInstallStatus::Finished as i16
+        );
+        assert_eq!(results(&pool, id).await[0]["winget_id"], "git");
+        let ids: Vec<String> =
+            sqlx::query_scalar("SELECT winget_id FROM software_updates WHERE endpoint_id = $1")
+                .bind(ep)
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(ids, ["A.0"]);
+    }
+
     type Rx = tokio::sync::mpsc::Receiver<Result<ServerMessage, tonic::Status>>;
 
     #[sqlx::test]
