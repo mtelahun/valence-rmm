@@ -508,6 +508,7 @@ mod tests {
                     ..Default::default()
                 })
                 .collect(),
+            winget: None,
             collected_at: Some(prost_types::Timestamp {
                 seconds: secs,
                 nanos: 0,
