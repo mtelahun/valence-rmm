@@ -11,6 +11,7 @@ use chrono::{DateTime, Utc};
 use prost::Message;
 use serde_json::json;
 use sqlx::{PgConnection, PgExecutor, PgPool};
+use tokio::sync::mpsc::error::TrySendError;
 use uuid::Uuid;
 use valencermm_proto::agent::v1::{
     server_message, ServerMessage, SoftwareInstallAck, SoftwareInstallCancel,
@@ -53,6 +54,8 @@ const BOOTSTRAP_TURN: chrono::Duration = chrono::Duration::minutes(60);
 /// How long after its start the Server waits for an Offline Endpoint: the Agent's longest reconnect
 /// backoff.
 const RECONNECT_GRACE: chrono::Duration = chrono::Duration::minutes(5);
+/// The error of a waiting install whose Operator lost access before its turn.
+const ACCESS_LOST: &str = "access to the Environment was lost";
 const BOOTSTRAP_PASS_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_IDS: usize = 50;
 const MAX_VERSION_LEN: usize = 64;
@@ -297,7 +300,7 @@ pub async fn request(
     let id = Uuid::now_v7();
     let (n, h, e) = (&new, &hostname, &explicit);
     let refuse = |status| async move {
-        insert(pool, id, n, h, e, &[], status, None, None, None).await?;
+        insert(pool, id, n, h, e, &[], status, None, None, None, None).await?;
         Ok::<_, RequestError>(id)
     };
 
@@ -375,6 +378,7 @@ pub async fn request(
         status,
         Some(environment_id),
         Some(token),
+        None,
         None,
     )
     .await
@@ -479,14 +483,16 @@ async fn check_bootstrap(
 }
 
 impl Bootstrap {
-    /// Stores the record as accepted in `status` (Running needs the Session's `token`), or as
-    /// Rejected (busy) when the Endpoint already has one in it. Returns the status stored.
+    /// Stores the record as accepted in `status` (Running needs the Session's `token`, Waiting the
+    /// `operator_id`), or as Rejected (busy) when the Endpoint already has one in it. Returns the
+    /// status stored.
     async fn accept(
         &self,
         pool: &PgPool,
         id: Uuid,
         status: SoftwareInstallStatus,
         token: Option<Uuid>,
+        operator_id: Option<Uuid>,
         bundle: &winget_bundle::Manifest,
     ) -> sqlx::Result<SoftwareInstallStatus> {
         let stored = insert(
@@ -499,6 +505,7 @@ impl Bootstrap {
             status,
             Some(self.environment_id),
             token,
+            operator_id,
             Some(&bundle.tag),
         )
         .await;
@@ -530,6 +537,7 @@ impl Bootstrap {
             None,
             None,
             None,
+            None,
         )
         .await?;
         Ok(status)
@@ -554,7 +562,10 @@ pub async fn bootstrap_winget(
         }
         Ok((outbound, token)) => {
             let running = SoftwareInstallStatus::Running;
-            if b.accept(pool, id, running, Some(*token), bundle).await? == running {
+            if b.accept(pool, id, running, Some(*token), None, bundle)
+                .await?
+                == running
+            {
                 send_bootstrap(pool, outbound, id, bundle).await?;
             }
         }
@@ -568,7 +579,7 @@ pub async fn queue_bootstrap(
     pool: &PgPool,
     sessions: &Sessions,
     endpoint_id: Uuid,
-    operator_username: String,
+    (operator_id, operator_username): (Uuid, String),
     bundle: &winget_bundle::Manifest,
 ) -> Result<(Uuid, SoftwareInstallStatus), RequestError> {
     let b = check_bootstrap(pool, sessions, endpoint_id, operator_username).await?;
@@ -581,7 +592,8 @@ pub async fn queue_bootstrap(
                 .await?
         }
         Ok(_) => {
-            b.accept(pool, id, SoftwareInstallStatus::Waiting, None, bundle)
+            let waiting = SoftwareInstallStatus::Waiting;
+            b.accept(pool, id, waiting, None, Some(operator_id), bundle)
                 .await?
         }
     };
@@ -589,14 +601,28 @@ pub async fn queue_bootstrap(
 }
 
 /// Sends a Running Install winget; one that never reached the Agent becomes Skipped (Offline), as
-/// in `request`. Returns whether it was sent.
+/// in `request`.
 async fn send_bootstrap(
     pool: &PgPool,
     outbound: &Outbound,
     id: Uuid,
     bundle: &winget_bundle::Manifest,
-) -> sqlx::Result<bool> {
-    let message = ServerMessage {
+) -> sqlx::Result<()> {
+    if outbound
+        .try_send(Ok(bootstrap_message(id, bundle)))
+        .is_err()
+    {
+        sqlx::query("UPDATE software_installs SET status = $2 WHERE id = $1")
+            .bind(id)
+            .bind(SoftwareInstallStatus::SkippedOffline as i16)
+            .execute(pool)
+            .await?;
+    }
+    Ok(())
+}
+
+fn bootstrap_message(id: Uuid, bundle: &winget_bundle::Manifest) -> ServerMessage {
+    ServerMessage {
         message: Some(server_message::Message::SoftwareInstall(
             SoftwareInstallRequest {
                 id: id.to_string(),
@@ -614,16 +640,7 @@ async fn send_bootstrap(
                     .collect(),
             },
         )),
-    };
-    let sent = outbound.try_send(Ok(message)).is_ok();
-    if !sent {
-        sqlx::query("UPDATE software_installs SET status = $2 WHERE id = $1")
-            .bind(id)
-            .bind(SoftwareInstallStatus::SkippedOffline as i16)
-            .execute(pool)
-            .await?;
     }
-    Ok(sent)
 }
 
 /// Runs `bootstrap_pass` for as long as the Server does. Nothing else runs passes, so two never
@@ -663,27 +680,19 @@ pub async fn bootstrap_pass(
     if free == 0 {
         return Ok(());
     }
-    let waiting: Vec<(Uuid, Uuid)> = sqlx::query_as(
-        "SELECT id, endpoint_id FROM software_installs WHERE status = $1 ORDER BY created_at, id",
+    let waiting: Vec<(Uuid, Uuid, Option<Uuid>)> = sqlx::query_as(
+        "SELECT id, endpoint_id, operator_id FROM software_installs
+         WHERE status = $1 ORDER BY created_at, id",
     )
     .bind(SoftwareInstallStatus::Waiting as i16)
     .fetch_all(pool)
     .await?;
     let reconnecting = now - started_at < RECONNECT_GRACE;
-    for (id, endpoint_id) in waiting {
+    for record in waiting {
         if free == 0 {
             break;
         }
-        match take_turn(
-            pool,
-            sessions,
-            state_dir,
-            (id, endpoint_id),
-            reconnecting,
-            now,
-        )
-        .await
-        {
+        match take_turn(pool, sessions, state_dir, record, reconnecting, now).await {
             Ok(true) => free -= 1,
             Ok(false) => {}
             Err(e) => log_err(Err(e)),
@@ -698,7 +707,7 @@ async fn take_turn(
     pool: &PgPool,
     sessions: &Sessions,
     state_dir: &Path,
-    (id, endpoint_id): (Uuid, Uuid),
+    (id, endpoint_id, operator_id): (Uuid, Uuid, Option<Uuid>),
     reconnecting: bool,
     now: DateTime<Utc>,
 ) -> sqlx::Result<bool> {
@@ -711,14 +720,43 @@ async fn take_turn(
             .await?;
         Ok(false)
     };
+    let environment_id: Option<Uuid> = sqlx::query_scalar(
+        "SELECT environment_id FROM endpoints WHERE id = $1 AND revoked_at IS NULL",
+    )
+    .bind(endpoint_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some(environment_id) = environment_id else {
+        // Deleted or Revoked: no Agent comes back, whether or not its Session is closed yet.
+        return end(SoftwareInstallStatus::SkippedOffline).await;
+    };
+    // Read again now: the request can be hours old.
+    let allowed = match operator_id {
+        Some(operator_id) => operator_has_access(pool, operator_id, environment_id).await?,
+        None => false,
+    };
+    if !allowed {
+        let failed = winget_result(SoftwareInstallResultKind::Failed, ACCESS_LOST);
+        finish_waiting(pool, id, failed, None).await?;
+        return Ok(false);
+    }
+    let offline = || async move {
+        if reconnecting {
+            return Ok(false);
+        }
+        end(SoftwareInstallStatus::SkippedOffline).await
+    };
     let (Some((outbound, token)), Some(protocol)) = (
         sessions.sender_with_token(endpoint_id),
         sessions.protocol_version(endpoint_id),
     ) else {
-        if reconnecting {
-            return Ok(false);
-        }
-        return end(SoftwareInstallStatus::SkippedOffline).await;
+        return offline().await;
+    };
+    // A place in the channel, freed by an early return. A full one is only slow: try again later.
+    let permit = match outbound.try_reserve() {
+        Ok(permit) => permit,
+        Err(TrySendError::Full(())) => return Ok(false),
+        Err(TrySendError::Closed(())) => return offline().await,
     };
     if busy_with_update_install(pool, endpoint_id).await? || running(pool, endpoint_id).await? {
         return Ok(false);
@@ -744,7 +782,10 @@ async fn take_turn(
     .await;
     match started {
         Ok(r) if r.rows_affected() == 0 => Ok(false),
-        Ok(_) => send_bootstrap(pool, &outbound, id, &bundle).await,
+        Ok(_) => {
+            permit.send(Ok(bootstrap_message(id, &bundle)));
+            Ok(true)
+        }
         // Another Software install started since the check: busy.
         Err(sqlx::Error::Database(db)) if db.is_unique_violation() => Ok(false),
         Err(e) => Err(e),
@@ -808,6 +849,7 @@ async fn insert(
     status: SoftwareInstallStatus,
     environment_id: Option<Uuid>,
     session_token: Option<Uuid>,
+    waiting_operator_id: Option<Uuid>,
     winget_release: Option<&str>,
 ) -> sqlx::Result<()> {
     // Everything held: nothing runs, so the record is done now.
@@ -841,8 +883,10 @@ async fn insert(
     sqlx::query(
         "INSERT INTO software_installs (id, endpoint_id, endpoint_hostname, operator_username,
                                         status, ids, action, held_ids, results, finished_at,
-                                        session_token, version, hold_intent_id)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, CASE WHEN $10 THEN now() END, $11, $12, $13)",
+                                        session_token, version, hold_intent_id,
+                                        operator_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, CASE WHEN $10 THEN now() END, $11, $12, $13,
+                 $14)",
     )
     .bind(id)
     .bind(new.endpoint_id)
@@ -857,6 +901,7 @@ async fn insert(
     .bind(session_token)
     .bind(&new.version)
     .bind(intent)
+    .bind(waiting_operator_id)
     .execute(&mut *tx)
     .await?;
     if environment_id.is_some() {
@@ -1736,6 +1781,7 @@ mod tests {
             &held,
             &held,
             S::Finished,
+            None,
             None,
             None,
             None,

@@ -2784,7 +2784,7 @@ impl OperatorService for OperatorApi {
                 &self.pool,
                 &self.sessions,
                 endpoint_id,
-                operator.username.clone(),
+                (operator.id, operator.username.clone()),
                 &bundle,
             )
             .await;
@@ -9558,6 +9558,158 @@ mod tests {
         );
         assert_eq!(software_install_count(&pool).await, 1);
         assert_eq!(audit_targets(&pool).await, [eps[0]]);
+    }
+
+    /// bob's waiting installs end when `lose_access` ran before the pass, and admin's still starts.
+    async fn waiting_ends_without_access(pool: PgPool, lose_access: &str) {
+        use SoftwareInstallStatus as S;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut client, pool, sessions) = start_with_bundle(pool, dir.path()).await;
+        let admin = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let (eps, far, bob) = upgrade_setup(&mut client, &pool, &admin, &["a", "b"]).await;
+        let env = env_of(&pool, eps[0]).await;
+        let far_env = env_of(&pool, far).await;
+        let mut live = Vec::new();
+        for ep in [eps[0], eps[1], far] {
+            set_os_family(&pool, ep, "windows").await;
+            live.push(Live::on(&sessions, ep));
+        }
+        // Four turns are taken.
+        let mut taken = Vec::new();
+        for _ in 0..4 {
+            let ep = Uuid::now_v7();
+            taken.push(Live::on(&sessions, ep));
+            sqlx::query(
+                "INSERT INTO software_installs (id, endpoint_id, endpoint_hostname,
+                                                operator_username, status, action)
+                 VALUES ($1, $2, 'x', 'x', 1, 3)",
+            )
+            .bind(Uuid::now_v7())
+            .bind(ep)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        for (env, token) in [(env, &bob), (far_env, &admin)] {
+            client
+                .bootstrap_winget_on_environment(bootstrap_env(env, token))
+                .await
+                .unwrap();
+        }
+        let changed = sqlx::query(lose_access).execute(&pool).await.unwrap();
+        assert_eq!(changed.rows_affected(), 1);
+
+        pass(&pool, &sessions, dir.path(), Utc::now()).await;
+        assert_eq!(sent(&mut live), [0, 0, 1]);
+        assert_eq!(
+            statuses(&pool, &live).await,
+            [S::Finished, S::Finished, S::Running]
+        );
+        let ended: Vec<(serde_json::Value, bool)> = sqlx::query_as(
+            "SELECT results, finished_at IS NOT NULL FROM software_installs
+             WHERE operator_username = 'bob'",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(ended.len(), 2);
+        for (results, finished) in ended {
+            assert!(finished);
+            assert_eq!(results.as_array().map(Vec::len), Some(1));
+            assert_eq!(results[0]["kind"], SoftwareInstallResultKind::Failed as i32);
+            assert_eq!(
+                results[0]["error_tail"],
+                "access to the Environment was lost"
+            );
+        }
+    }
+
+    #[sqlx::test]
+    async fn install_winget_waiting_ends_once_membership_is_lost(pool: PgPool) {
+        waiting_ends_without_access(pool, LOSE_BOB).await;
+    }
+
+    #[sqlx::test]
+    async fn install_winget_waiting_ends_when_its_operator_is_disabled(pool: PgPool) {
+        let stmt = "UPDATE operators SET disabled_at = now() WHERE username = 'bob'";
+        waiting_ends_without_access(pool, stmt).await;
+    }
+
+    #[sqlx::test]
+    async fn install_winget_waiting_ends_when_its_operator_is_deleted(pool: PgPool) {
+        waiting_ends_without_access(pool, "DELETE FROM operators WHERE username = 'bob'").await;
+    }
+
+    #[sqlx::test]
+    async fn install_winget_waiting_ends_with_its_endpoint(pool: PgPool) {
+        use SoftwareInstallStatus as S;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut client, pool, sessions) = start_with_bundle(pool, dir.path()).await;
+        let token = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let mut live = ready(&pool, &sessions, &["deleted", "revoked", "ready"]).await;
+        let env = env_of(&pool, live[0].ep).await;
+        client
+            .bootstrap_winget_on_environment(bootstrap_env(env, &token))
+            .await
+            .unwrap();
+        // Their Sessions are not closed yet, and the Server has just started.
+        for (sql, ep) in [
+            ("DELETE FROM endpoints WHERE id = $1", live[0].ep),
+            (
+                "UPDATE endpoints SET revoked_at = now() WHERE id = $1",
+                live[1].ep,
+            ),
+        ] {
+            sqlx::query(sql).bind(ep).execute(&pool).await.unwrap();
+        }
+        let now = Utc::now();
+        software_installs::bootstrap_pass(&pool, &sessions, dir.path(), now, now)
+            .await
+            .unwrap();
+        assert_eq!(sent(&mut live), [0, 0, 1]);
+        assert_eq!(
+            statuses(&pool, &live).await,
+            [S::SkippedOffline, S::SkippedOffline, S::Running]
+        );
+    }
+
+    #[sqlx::test]
+    async fn install_winget_waits_for_room_in_the_channel(pool: PgPool) {
+        use SoftwareInstallStatus as S;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut client, pool, sessions) = start_with_bundle(pool, dir.path()).await;
+        let token = login(&mut client, "admin", PASSWORD).await.unwrap();
+        // With two that cannot be sent first, all 5 turns still go to the others.
+        let names = ["a-closed", "b-full", "c", "d", "e", "f", "g"];
+        let mut live = ready(&pool, &sessions, &names).await;
+        let env = env_of(&pool, live[0].ep).await;
+        client
+            .bootstrap_winget_on_environment(bootstrap_env(env, &token))
+            .await
+            .unwrap();
+        live[0].rx.close();
+        let outbound = sessions.sender(live[1].ep).unwrap();
+        while outbound.try_send(Ok(ServerMessage::default())).is_ok() {}
+
+        // Just after the Server started, a closed channel can be an Agent about to reconnect.
+        let now = Utc::now();
+        software_installs::bootstrap_pass(&pool, &sessions, dir.path(), now, now)
+            .await
+            .unwrap();
+        // `sent` also takes what filled the channel: the install is not among it.
+        assert_eq!(sent(&mut live), [0, 0, 1, 1, 1, 1, 1]);
+        assert_eq!(
+            statuses(&pool, &live).await[..3],
+            [S::Waiting, S::Waiting, S::Running]
+        );
+
+        winget_ends(&pool, live[2].ep, SoftwareInstallResultKind::Installed).await;
+        pass(&pool, &sessions, dir.path(), now).await;
+        assert_eq!(sent(&mut live), [0, 1, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            statuses(&pool, &live).await[..2],
+            [S::SkippedOffline, S::Running]
+        );
     }
 
     #[sqlx::test]
