@@ -405,6 +405,9 @@ message SoftwareInstallOutcome {
   optional SoftwareUpdates updates = 5;
   // Linux only: "apt" or "dnf".
   optional string package_manager = 6;
+  // The encoded size of the Software updates left out of this outcome as too large to send. Here,
+  // not in a ListTooLarge, so a resent outcome cannot set the warning twice.
+  optional uint64 updates_too_large_bytes = 7;
 }
 
 enum RebootRequired {

@@ -332,6 +332,7 @@ fn settled(request: &Request, dir: &Path) -> SoftwareInstallOutcome {
         finished_at: now(),
         updates: None,
         package_manager: None,
+        updates_too_large_bytes: None,
     }
 }
 
@@ -575,6 +576,7 @@ where
             Some(_) => None,
         },
         package_manager: package_manager.map(str::to_owned),
+        updates_too_large_bytes: None,
     };
     Ok(write_outcome(task_dir, &outcome)?)
 }

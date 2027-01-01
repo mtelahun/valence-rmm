@@ -10,10 +10,12 @@ use sysinfo::{
 };
 use tokio::sync::mpsc;
 use tokio::time::{interval, MissedTickBehavior};
-use valencermm_proto::agent::v1::{agent_message, AgentMessage, CheckUpdatesDone};
+use valencermm_proto::agent::v1::{
+    agent_message, AgentMessage, CheckUpdatesDone, ListKind, ListTooLarge,
+};
 use valencermm_proto::common::v1::{
-    CpuInfo, DiskInfo, DiskSample, InterfaceSample, Inventory, NetworkInterface, OsInfo,
-    PendingUpdates, ProcessInfo, Sample, SoftwareItem, SoftwareUpdates, SoftwareUpdatesState,
+    CpuInfo, DiskInfo, DiskSample, InstalledSoftware, InterfaceSample, Inventory, NetworkInterface,
+    OsInfo, PendingUpdates, ProcessInfo, Sample, SoftwareUpdates, SoftwareUpdatesState,
 };
 
 /// Measures Samples. Disk and network counters are "since last refresh", so rates are those
@@ -303,32 +305,134 @@ pub async fn send_samples(tx: mpsc::Sender<AgentMessage>, every: Duration, watch
 /// over 4 MiB.
 const MAX_LIST_BYTES: usize = 1 << 20;
 
+fn fits(list: &impl prost::Message) -> bool {
+    list.encoded_len() <= MAX_LIST_BYTES
+}
+
 /// Whether `list` is small enough to send; logs the ones that are not.
 pub(crate) fn within_limit(name: &str, list: &impl prost::Message) -> bool {
-    let bytes = list.encoded_len();
-    let fits = bytes <= MAX_LIST_BYTES;
+    let fits = fits(list);
     if !fits {
+        let bytes = list.encoded_len();
         eprintln!("not sending the {name} list: {bytes} bytes, over the limit of {MAX_LIST_BYTES}");
     }
     fits
 }
 
-/// The Software updates last sent in this Session, shared by the timer and Check now, so that
-/// each sends only what changed. A winget or Homebrew that is not available is therefore sent
-/// once.
+/// What was last sent of one list in this Session.
+#[derive(Default)]
+enum Sent<T> {
+    #[default]
+    Nothing,
+    /// A list, or a failed check, without its time.
+    List(T),
+    TooLarge,
+}
+
+type Last<T> = Arc<tokio::sync::Mutex<Sent<T>>>;
+
+/// Sends `list`, unless `key` (the list without its time) is what was sent last. A list over the
+/// limit is not sent: the Server is told instead, and not again until a list has gone out.
+/// `always` sends either way. The lock is held across the send. False once the Session is closed.
+async fn send_list<T: prost::Message + PartialEq>(
+    tx: &mpsc::Sender<AgentMessage>,
+    last: &Last<T>,
+    (kind, name): (ListKind, &str),
+    list: T,
+    key: T,
+    wrap: fn(T) -> agent_message::Message,
+    always: bool,
+) -> bool {
+    let mut last = last.lock().await;
+    let (m, sent) = if within_limit(name, &list) {
+        if !always && matches!(&*last, Sent::List(l) if *l == key) {
+            return true;
+        }
+        (wrap(list), Sent::List(key))
+    } else {
+        if !always && matches!(*last, Sent::TooLarge) {
+            return true;
+        }
+        let too_large = ListTooLarge {
+            list: kind.into(),
+            bytes: list.encoded_len() as u64,
+        };
+        (
+            agent_message::Message::ListTooLarge(too_large),
+            Sent::TooLarge,
+        )
+    };
+    if tx.send(message(m)).await.is_err() {
+        return false;
+    }
+    *last = sent;
+    true
+}
+
+/// The pending Updates, installed software and Software updates last sent in this Session, shared
+/// by every path that sends them, so that each sends only what changed. A winget or Homebrew that
+/// is not available is therefore sent once.
 #[derive(Clone, Default)]
-pub struct SoftwareUpdatesSent {
-    last: Arc<tokio::sync::Mutex<Option<SoftwareUpdates>>>,
+pub struct ListsSent {
+    pending: Last<PendingUpdates>,
+    software: Last<InstalledSoftware>,
+    updates: Last<SoftwareUpdates>,
     /// The Agent's state folder, where the Homebrew check keeps when it last updated.
     state_dir: Arc<PathBuf>,
 }
 
-impl SoftwareUpdatesSent {
+impl ListsSent {
     pub fn new(state_dir: &Path) -> Self {
         Self {
             state_dir: Arc::new(state_dir.to_path_buf()),
             ..Default::default()
         }
+    }
+
+    /// Sends the pending Updates if they changed, or whatever they are when `always`.
+    async fn pending(
+        &self,
+        tx: &mpsc::Sender<AgentMessage>,
+        list: PendingUpdates,
+        always: bool,
+    ) -> bool {
+        send_list(
+            tx,
+            &self.pending,
+            (ListKind::PendingUpdates, "pending Updates"),
+            list.clone(),
+            list,
+            agent_message::Message::PendingUpdates,
+            always,
+        )
+        .await
+    }
+
+    /// Sends the installed software if it changed, or whatever it is when `always`. An unknown
+    /// list is not sent.
+    pub(crate) async fn software(
+        &self,
+        tx: &mpsc::Sender<AgentMessage>,
+        list: InstalledSoftware,
+        always: bool,
+    ) -> bool {
+        if !list.known {
+            return true;
+        }
+        let key = InstalledSoftware {
+            collected_at: None,
+            ..list.clone()
+        };
+        send_list(
+            tx,
+            &self.software,
+            (ListKind::InstalledSoftware, "Installed software"),
+            list,
+            key,
+            agent_message::Message::InstalledSoftware,
+            always,
+        )
+        .await
     }
 
     /// The Software updates from winget or Homebrew; None off Windows and macOS, and when the
@@ -348,14 +452,13 @@ impl SoftwareUpdatesSent {
         self.send(tx, self.check().await).await
     }
 
-    /// Forgets what was sent last, so the next check is sent whatever it finds. For reports
-    /// that reach the Server by another path.
+    /// Forgets the Software updates sent last, so the next check is sent whatever it finds. For
+    /// reports that reach the Server by another path.
     pub async fn clear(&self) {
-        *self.last.lock().await = None;
+        *self.updates.lock().await = Sent::Nothing;
     }
 
-    /// Sends `checked` unless it equals (ignoring `collected_at`) what was sent last. No
-    /// report (None) sends nothing and keeps the last state.
+    /// Sends `checked` if it changed. No report (None) sends nothing and keeps the last state.
     async fn send(
         &self,
         tx: &mpsc::Sender<AgentMessage>,
@@ -364,22 +467,20 @@ impl SoftwareUpdatesSent {
         let Some(updates) = checked else {
             return true;
         };
-        let strip = |u: &SoftwareUpdates| SoftwareUpdates {
+        let key = SoftwareUpdates {
             collected_at: None,
-            ..u.clone()
+            ..updates.clone()
         };
-        let mut last = self.last.lock().await;
-        if last.as_ref().map(strip) == Some(strip(&updates))
-            || !within_limit("Software updates", &updates)
-        {
-            return true;
-        }
-        let m = message(agent_message::Message::SoftwareUpdates(updates.clone()));
-        if tx.send(m).await.is_err() {
-            return false;
-        }
-        *last = Some(updates);
-        true
+        send_list(
+            tx,
+            &self.updates,
+            (ListKind::SoftwareUpdates, "Software updates"),
+            updates,
+            key,
+            agent_message::Message::SoftwareUpdates,
+            false,
+        )
+        .await
     }
 }
 
@@ -404,12 +505,10 @@ async fn report_required(tx: &mpsc::Sender<AgentMessage>, ids: &[String]) -> boo
 pub async fn send_inventory(
     tx: mpsc::Sender<AgentMessage>,
     every: Duration,
-    updates: SoftwareUpdatesSent,
+    lists: ListsSent,
     required: Arc<[String]>,
 ) {
     let mut last: Option<Inventory> = None;
-    let mut last_pending: Option<PendingUpdates> = None;
-    let mut last_software: Option<Vec<SoftwareItem>> = None;
     let mut tick = interval(every);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
@@ -431,26 +530,14 @@ pub async fn send_inventory(
             }
             last = Some(inv);
         }
-        if last_pending.as_ref() != Some(&pending) && within_limit("pending Updates", &pending) {
-            let m = message(agent_message::Message::PendingUpdates(pending.clone()));
-            if tx.send(m).await.is_err() {
-                return; // Session closed.
-            }
-            last_pending = Some(pending);
+        if !lists.pending(&tx, pending, false).await {
+            return; // Session closed.
         }
         let software = crate::software::collect().await;
-        if software.known
-            && last_software.as_ref() != Some(&software.items)
-            && within_limit("Installed software", &software)
+        if !lists.software(&tx, software, false).await
+            || !lists.report(&tx).await
+            || !report_required(&tx, &required).await
         {
-            let items = software.items.clone();
-            let m = message(agent_message::Message::InstalledSoftware(software));
-            if tx.send(m).await.is_err() {
-                return; // Session closed.
-            }
-            last_software = Some(items);
-        }
-        if !updates.report(&tx).await || !report_required(&tx, &required).await {
             return; // Session closed.
         }
     }
@@ -464,33 +551,32 @@ pub async fn send_inventory(
 pub async fn check_updates(
     tx: mpsc::Sender<AgentMessage>,
     request_id: String,
-    updates: SoftwareUpdatesSent,
+    lists: ListsSent,
     required: Arc<[String]>,
 ) {
     crate::updates::refresh().await;
     let macos = cfg!(target_os = "macos");
     // Checked first there, as it decides whether this worked.
-    // A list too large to send counts as a failed check.
-    let homebrew = if macos {
-        let checked = updates.check().await;
-        checked.filter(|u| within_limit("Software updates", u))
-    } else {
-        None
-    };
+    let homebrew = if macos { lists.check().await } else { None };
     let ok = match inventory().await {
         Ok((inv, _)) if macos => {
+            // A list too large to send counts as a failed check.
             homebrew_listed(homebrew.as_ref())
+                && homebrew.as_ref().is_some_and(fits)
                 && tx
                     .send(message(agent_message::Message::Inventory(inv)))
                     .await
                     .is_ok()
         }
-        Ok((inv, pending)) if pending.known && within_limit("pending Updates", &pending) => {
-            let _ = tx
-                .send(message(agent_message::Message::Inventory(inv)))
-                .await;
-            let m = message(agent_message::Message::PendingUpdates(pending));
-            tx.send(m).await.is_ok()
+        Ok((inv, pending)) if pending.known => {
+            // A list too large to send is only reported, without the Inventory.
+            let fits = fits(&pending);
+            if fits {
+                let _ = tx
+                    .send(message(agent_message::Message::Inventory(inv)))
+                    .await;
+            }
+            lists.pending(&tx, pending, true).await && fits
         }
         Ok(_) => false,
         Err(e) => {
@@ -499,9 +585,9 @@ pub async fn check_updates(
         }
     };
     if macos {
-        updates.send(&tx, homebrew).await;
+        lists.send(&tx, homebrew).await;
     } else {
-        updates.report(&tx).await;
+        lists.report(&tx).await;
     }
     let done = CheckUpdatesDone { request_id, ok };
     let _ = tx
@@ -542,7 +628,7 @@ mod tests {
     use prost::Message as _;
     use valencermm_proto::common::v1::SoftwareInstallOutcome;
     use valencermm_proto::common::v1::{
-        InstalledSoftware, PendingUpdate, SoftwareUpdate, WingetSetup,
+        InstalledSoftware, PendingUpdate, SoftwareItem, SoftwareUpdate, WingetSetup,
     };
 
     #[test]
@@ -632,10 +718,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_oversized_software_updates_list_is_not_remembered() {
+    async fn the_list_after_a_too_large_one_is_sent_though_it_was_sent_before() {
         use SoftwareUpdatesState::Known;
         let (tx, mut rx) = mpsc::channel(10);
-        let sent = SoftwareUpdatesSent::default();
+        let sent = ListsSent::default();
         let a = updates(Known, &["a"], 1);
         let big = updates(Known, &[&"x".repeat(MAX_LIST_BYTES)], 2);
         for checked in [a.clone(), big, a, updates(Known, &["b"], 3)] {
@@ -648,16 +734,150 @@ mod tests {
                 Some(agent_message::Message::SoftwareUpdates(u)) => {
                     got.push(u.items[0].id.clone());
                 }
+                Some(agent_message::Message::ListTooLarge(_)) => got.push("too large".into()),
                 other => panic!("unexpected {other:?}"),
             }
         }
-        assert_eq!(got, ["a", "b"]);
+        assert_eq!(got, ["a", "too large", "a", "b"]);
+    }
+
+    /// What was sent, by list: the text of its one entry, or the size of a too-large report.
+    fn drain(rx: &mut mpsc::Receiver<AgentMessage>) -> Vec<(ListKind, String)> {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|m| match m.message.unwrap() {
+                agent_message::Message::PendingUpdates(l) => {
+                    (ListKind::PendingUpdates, l.updates[0].title.clone())
+                }
+                agent_message::Message::InstalledSoftware(l) => {
+                    (ListKind::InstalledSoftware, l.items[0].name.clone())
+                }
+                agent_message::Message::SoftwareUpdates(l) => {
+                    (ListKind::SoftwareUpdates, l.items[0].id.clone())
+                }
+                agent_message::Message::ListTooLarge(t) => (t.list(), t.bytes.to_string()),
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect()
+    }
+
+    fn pending(title: &str) -> PendingUpdates {
+        PendingUpdates {
+            known: true,
+            updates: vec![PendingUpdate {
+                title: title.into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn software(name: &str, secs: i64) -> InstalledSoftware {
+        InstalledSoftware {
+            known: true,
+            items: vec![SoftwareItem {
+                name: name.into(),
+                ..Default::default()
+            }],
+            collected_at: Some(prost_types::Timestamp {
+                seconds: secs,
+                nanos: 0,
+            }),
+        }
+    }
+
+    // `always` false is the regular check; true is Check now and a Software install.
+    #[tokio::test]
+    async fn a_too_large_list_is_reported_once_and_the_list_after_it_is_sent() {
+        let (tx, mut rx) = mpsc::channel(16);
+        let sent = ListsSent::default();
+        let big = "x".repeat(MAX_LIST_BYTES);
+        let bigger = "x".repeat(MAX_LIST_BYTES + 1);
+        for name in ["a", &big, &bigger, "a"] {
+            assert!(sent.pending(&tx, pending(name), false).await);
+        }
+        for (name, secs) in [("a", 1), (&big, 2), (&bigger, 3), ("a", 4), ("a", 5)] {
+            assert!(sent.software(&tx, software(name, secs), false).await);
+        }
+        for name in ["a", &big, &bigger, "a"] {
+            let checked = updates(SoftwareUpdatesState::Known, &[name], 1);
+            assert!(sent.send(&tx, Some(checked)).await);
+        }
+
+        let want = |kind, size: usize| {
+            [
+                (kind, "a".into()),
+                (kind, size.to_string()),
+                (kind, "a".into()),
+            ]
+        };
+        assert_eq!(
+            drain(&mut rx),
+            [
+                want(ListKind::PendingUpdates, pending(&big).encoded_len()),
+                want(ListKind::InstalledSoftware, software(&big, 2).encoded_len()),
+                want(
+                    ListKind::SoftwareUpdates,
+                    updates(SoftwareUpdatesState::Known, &[&big], 1).encoded_len()
+                ),
+            ]
+            .concat()
+        );
+    }
+
+    #[tokio::test]
+    async fn the_regular_check_sees_what_other_paths_sent() {
+        let (tx, mut rx) = mpsc::channel(16);
+        let sent = ListsSent::default();
+        let big = "x".repeat(MAX_LIST_BYTES);
+        for (name, always) in [("a", false), (big.as_str(), true), ("a", false)] {
+            assert!(sent.pending(&tx, pending(name), always).await);
+            assert!(sent.software(&tx, software(name, 1), always).await);
+        }
+        for (name, always) in [(big.as_str(), false), ("a", true), (big.as_str(), false)] {
+            assert!(sent.pending(&tx, pending(name), always).await);
+            assert!(sent.software(&tx, software(name, 1), always).await);
+        }
+        // Another path always sends, even what was sent last.
+        for name in [big.as_str(), "a", "a"] {
+            assert!(sent.pending(&tx, pending(name), true).await);
+        }
+        let got: Vec<_> = drain(&mut rx)
+            .into_iter()
+            .map(|(_, text)| if text == "a" { "a" } else { "big" })
+            .collect();
+        let twice =
+            |texts: &[&'static str]| texts.iter().flat_map(|t| [*t, *t]).collect::<Vec<_>>();
+        let mut expected = twice(&["a", "big", "a", "big", "a", "big"]);
+        expected.extend(["big", "a", "a"]);
+        assert_eq!(got, expected);
+    }
+
+    #[tokio::test]
+    async fn a_failed_check_between_two_too_large_lists_reports_the_second() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let sent = ListsSent::default();
+        let big = updates(
+            SoftwareUpdatesState::Known,
+            &[&"x".repeat(MAX_LIST_BYTES)],
+            1,
+        );
+        let failed = SoftwareUpdates {
+            winget: Some(WingetSetup {
+                check_failed: true,
+                ..Default::default()
+            }),
+            ..updates(SoftwareUpdatesState::Unspecified, &[], 2)
+        };
+        for report in [&big, &failed, &big] {
+            assert!(sent.send(&tx, Some(report.clone())).await);
+        }
+        assert_eq!(std::iter::from_fn(|| rx.try_recv().ok()).count(), 3);
     }
 
     #[tokio::test]
     async fn a_failed_check_is_sent_once_and_the_same_list_again_after_it() {
         let (tx, mut rx) = mpsc::channel(8);
-        let sent = SoftwareUpdatesSent::default();
+        let sent = ListsSent::default();
         let good = updates(SoftwareUpdatesState::Known, &["A"], 1);
         let failed = SoftwareUpdates {
             winget: Some(WingetSetup {
@@ -681,7 +901,7 @@ mod tests {
     async fn an_oversized_list_neither_hides_nor_repeats_what_follows_a_failed_check() {
         use SoftwareUpdatesState::{Known, Unspecified};
         let (tx, mut rx) = mpsc::channel(10);
-        let sent = SoftwareUpdatesSent::default();
+        let sent = ListsSent::default();
         let good = updates(Known, &["a"], 1);
         let failed = SoftwareUpdates {
             winget: Some(WingetSetup {
@@ -691,19 +911,19 @@ mod tests {
             ..updates(Unspecified, &[], 2)
         };
         let big = updates(Known, &[&"x".repeat(MAX_LIST_BYTES)], 3);
-        // The oversized list sends nothing, and the good list after it still clears the failure.
+        // The oversized list is only reported, and the good list after it is sent again.
         for checked in [&good, &failed, &big, &good] {
             assert!(sent.send(&tx, Some(checked.clone())).await);
         }
 
         const ID: &str = "018f0000-0000-7000-8000-000000000001";
-        // An Install outcome loses its oversized updates, so the Server still has `good`.
+        // An Install outcome loses its oversized updates and carries their size instead.
         let dir = tempfile::tempdir().unwrap();
         let task = dir.path().join(format!("software-install-{ID}"));
         std::fs::create_dir(&task).unwrap();
         let outcome = SoftwareInstallOutcome {
             id: ID.into(),
-            updates: Some(big),
+            updates: Some(big.clone()),
             ..Default::default()
         };
         std::fs::write(task.join("outcome.bin"), outcome.encode_to_vec()).unwrap();
@@ -719,20 +939,23 @@ mod tests {
                 agent_message::Message::SoftwareUpdates(u) => u.state().as_str_name(),
                 agent_message::Message::SoftwareInstallOutcome(o) => {
                     assert!(o.updates.is_none());
+                    assert_eq!(o.updates_too_large_bytes, Some(big.encoded_len() as u64));
                     "outcome"
                 }
+                agent_message::Message::ListTooLarge(_) => "too large",
                 other => panic!("unexpected {other:?}"),
             })
             .collect();
         let known = Known.as_str_name();
-        assert_eq!(got, [known, Unspecified.as_str_name(), known, "outcome"]);
+        let failed = Unspecified.as_str_name();
+        assert_eq!(got, [known, failed, "too large", known, "outcome", known]);
     }
 
     #[tokio::test]
     async fn software_updates_are_sent_only_when_they_change() {
         use SoftwareUpdatesState::{Known, NotAvailable};
         let (tx, mut rx) = mpsc::channel(10);
-        let sent = SoftwareUpdatesSent::default();
+        let sent = ListsSent::default();
         let count = |rx: &mut mpsc::Receiver<AgentMessage>| {
             std::iter::from_fn(|| rx.try_recv().ok()).count()
         };
@@ -750,7 +973,7 @@ mod tests {
         assert_eq!(count(&mut rx), 1);
 
         // Not available is sent once per Session.
-        let sent = SoftwareUpdatesSent::default();
+        let sent = ListsSent::default();
         sent.send(&tx, Some(updates(NotAvailable, &[], 5))).await;
         sent.send(&tx, Some(updates(NotAvailable, &[], 6))).await;
         assert_eq!(count(&mut rx), 1);

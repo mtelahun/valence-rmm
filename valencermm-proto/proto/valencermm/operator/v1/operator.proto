@@ -988,6 +988,22 @@ message ListSamplesResponse {
   string next_page_token = 2;
 }
 
+// The limit a list passed.
+enum ListLimit {
+  LIST_LIMIT_UNSPECIFIED = 0;
+  // The Agent's: the list was too large to send (over 1 MiB).
+  LIST_LIMIT_AGENT_SIZE = 1;
+  // The Server's: the list had too many entries to store (over 20,000).
+  LIST_LIMIT_SERVER_ENTRIES = 2;
+}
+
+// A newer list than the one returned was too large.
+message TooLargeList {
+  ListLimit limit = 1;
+  // When the Server was told.
+  google.protobuf.Timestamp reported_at = 2;
+}
+
 message ListPendingUpdatesRequest {
   string endpoint_id = 1;
 }
@@ -998,6 +1014,8 @@ message ListPendingUpdatesResponse {
   // True iff refreshed_at is set.
   bool known = 2;
   repeated PendingUpdate updates = 3;
+  // Unset means no warning.
+  optional TooLargeList too_large = 4;
 }
 
 message PendingUpdate {
@@ -1022,6 +1040,8 @@ message ListInstalledSoftwareResponse {
   // when it changes and when its Session starts.
   google.protobuf.Timestamp reported_at = 1;
   repeated valencermm.common.v1.SoftwareItem items = 2;
+  // Unset means no warning.
+  optional TooLargeList too_large = 3;
 }
 
 message ListSoftwareUpdatesRequest {
@@ -1036,6 +1056,8 @@ message ListSoftwareUpdatesResponse {
   google.protobuf.Timestamp collected_at = 3;
   // Unset when not reported.
   valencermm.common.v1.WingetSetup winget = 4;
+  // Unset means no warning.
+  optional TooLargeList too_large = 5;
 }
 
 message SearchSoftwareUpdatesRequest {
