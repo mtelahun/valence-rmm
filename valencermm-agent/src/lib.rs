@@ -1,5 +1,6 @@
 //! ValenceRMM Agent.
 
+pub mod brew;
 pub mod commands;
 #[cfg(any(windows, test))]
 pub mod desktop_helper;

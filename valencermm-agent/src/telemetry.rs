@@ -1,5 +1,6 @@
 //! Inventory and Samples: collected on timers and sent over the Session.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -12,7 +13,7 @@ use tokio::time::{interval, MissedTickBehavior};
 use valencermm_proto::agent::v1::{agent_message, AgentMessage, CheckUpdatesDone};
 use valencermm_proto::common::v1::{
     CpuInfo, DiskInfo, DiskSample, InterfaceSample, Inventory, NetworkInterface, OsInfo,
-    PendingUpdates, ProcessInfo, Sample, SoftwareItem, SoftwareUpdates,
+    PendingUpdates, ProcessInfo, Sample, SoftwareItem, SoftwareUpdates, SoftwareUpdatesState,
 };
 
 /// Measures Samples. Disk and network counters are "since last refresh", so rates are those
@@ -299,24 +300,44 @@ pub async fn send_samples(tx: mpsc::Sender<AgentMessage>, every: Duration, watch
 }
 
 /// The Software updates last sent in this Session, shared by the timer and Check now, so that
-/// each sends only what changed. A winget that is not available is therefore sent once.
+/// each sends only what changed. A winget or Homebrew that is not available is therefore sent
+/// once.
 #[derive(Clone, Default)]
-pub struct SoftwareUpdatesSent(Arc<tokio::sync::Mutex<Option<SoftwareUpdates>>>);
+pub struct SoftwareUpdatesSent {
+    last: Arc<tokio::sync::Mutex<Option<SoftwareUpdates>>>,
+    /// The Agent's state folder, where the Homebrew check keeps when it last updated.
+    state_dir: Arc<PathBuf>,
+}
 
 impl SoftwareUpdatesSent {
-    /// Checks winget and sends the result if it changed. Does nothing off Windows. False once
-    /// the Session is closed.
-    async fn report(&self, tx: &mpsc::Sender<AgentMessage>) -> bool {
-        if !cfg!(windows) {
-            return true;
+    pub fn new(state_dir: &Path) -> Self {
+        Self {
+            state_dir: Arc::new(state_dir.to_path_buf()),
+            ..Default::default()
         }
-        self.send(tx, crate::winget::check().await).await
+    }
+
+    /// The Software updates from winget or Homebrew; None off Windows and macOS, and when the
+    /// check failed.
+    async fn check(&self) -> Option<SoftwareUpdates> {
+        if cfg!(windows) {
+            crate::winget::check().await
+        } else if cfg!(target_os = "macos") {
+            crate::brew::check(&self.state_dir).await
+        } else {
+            None
+        }
+    }
+
+    /// Checks and sends the result if it changed. False once the Session is closed.
+    async fn report(&self, tx: &mpsc::Sender<AgentMessage>) -> bool {
+        self.send(tx, self.check().await).await
     }
 
     /// Forgets what was sent last, so the next check is sent whatever it finds. For reports
     /// that reach the Server by another path.
     pub async fn clear(&self) {
-        *self.0.lock().await = None;
+        *self.last.lock().await = None;
     }
 
     /// Sends `checked` unless it equals (ignoring `collected_at`) what was sent last. No
@@ -333,7 +354,7 @@ impl SoftwareUpdatesSent {
             collected_at: None,
             ..u.clone()
         };
-        let mut last = self.0.lock().await;
+        let mut last = self.last.lock().await;
         if last.as_ref().map(strip) == Some(strip(&updates)) {
             return true;
         }
@@ -362,8 +383,8 @@ async fn report_required(tx: &mpsc::Sender<AgentMessage>, ids: &[String]) -> boo
 
 /// Sends the Inventory now, then every `every` if it changed (ignoring `collected_at`).
 /// The pending Updates and the installed software go in their own messages, also only when
-/// they changed; an unknown software list is not sent. On Windows the Software updates too, and
-/// the Required applications' state every time.
+/// they changed; an unknown software list is not sent. On Windows and macOS the Software updates
+/// too, and on Windows the Required applications' state every time.
 pub async fn send_inventory(
     tx: mpsc::Sender<AgentMessage>,
     every: Duration,
@@ -419,7 +440,8 @@ pub async fn send_inventory(
 /// Check now: refreshes metadata, re-checks, and sends Inventory and PendingUpdates if the
 /// check worked, re-checks the Software updates, then sends Done, then the Required
 /// applications. Sent in this order on one Session, so the Server has stored the lists before it
-/// sees Done.
+/// sees Done. On macOS, which has no pending Updates, it works if Homebrew gave a list, and the
+/// Inventory is sent without them.
 pub async fn check_updates(
     tx: mpsc::Sender<AgentMessage>,
     request_id: String,
@@ -427,7 +449,17 @@ pub async fn check_updates(
     required: Arc<[String]>,
 ) {
     crate::updates::refresh().await;
+    let macos = cfg!(target_os = "macos");
+    // Checked first there, as it decides whether this worked.
+    let homebrew = if macos { updates.check().await } else { None };
     let ok = match inventory().await {
+        Ok((inv, _)) if macos => {
+            homebrew_listed(homebrew.as_ref())
+                && tx
+                    .send(message(agent_message::Message::Inventory(inv)))
+                    .await
+                    .is_ok()
+        }
         Ok((inv, pending)) if pending.known => {
             let _ = tx
                 .send(message(agent_message::Message::Inventory(inv)))
@@ -441,13 +473,22 @@ pub async fn check_updates(
             false
         }
     };
-    updates.report(&tx).await;
+    if macos {
+        updates.send(&tx, homebrew).await;
+    } else {
+        updates.report(&tx).await;
+    }
     let done = CheckUpdatesDone { request_id, ok };
     let _ = tx
         .send(message(agent_message::Message::CheckUpdatesDone(done)))
         .await;
     // After Done, so a slow check can't hold up the Server's Check now wait.
     report_required(&tx, &required).await;
+}
+
+/// Whether Check now worked on macOS: Homebrew is there and gave a list.
+fn homebrew_listed(checked: Option<&SoftwareUpdates>) -> bool {
+    checked.is_some_and(|u| u.state() == SoftwareUpdatesState::Known)
 }
 
 fn same_apart_from_time(a: &Inventory, b: &Inventory) -> bool {
@@ -471,7 +512,7 @@ fn message(m: agent_message::Message) -> AgentMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use valencermm_proto::common::v1::{SoftwareUpdate, SoftwareUpdatesState, WingetSetup};
+    use valencermm_proto::common::v1::{SoftwareUpdate, WingetSetup};
 
     #[test]
     fn sampler_measures_this_machine() {
@@ -520,6 +561,14 @@ mod tests {
                 nanos: 0,
             }),
         }
+    }
+
+    #[test]
+    fn check_now_on_macos_works_only_with_a_homebrew_list() {
+        use SoftwareUpdatesState::{Known, NotAvailable};
+        assert!(homebrew_listed(Some(&updates(Known, &[], 1))));
+        assert!(!homebrew_listed(Some(&updates(NotAvailable, &[], 1))));
+        assert!(!homebrew_listed(None));
     }
 
     #[tokio::test]
