@@ -1538,7 +1538,7 @@ function Software({ endpoint, setEndpoint, windows, idle, failed }: { endpoint: 
           )}
         </>
       )}
-      {(linux || (windows && updates?.state === SoftwareUpdatesState.KNOWN)) && <SoftwareInstalls id={id} reloads={installLoads} installed={() => setInstallLoads((n) => n + 1)} failed={failed} />}
+      {(linux || windows) && <SoftwareInstalls id={id} reloads={installLoads} installed={() => setInstallLoads((n) => n + 1)} failed={failed} />}
     </section>
   );
 }
