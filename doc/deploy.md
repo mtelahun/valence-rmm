@@ -156,6 +156,18 @@ backup of that directory holds it too. The running Server uses it at once. The S
 - A fetch that fails leaves what was stored as it was. An Install winget running during a fetch of
   a release may end failed.
 
+What [Install winget across an Environment](guide/software.md#install-winget-across-an-environment)
+asks of the Server's connection:
+
+- The Server sends about 320 MB to each Endpoint that needs winget: about 32 GB for 100 Endpoints.
+- 5 Endpoints have a turn at a time and the rest wait. Installs of a single Endpoint are never held
+  back, so they can add to that.
+- Five downloads that share one line need about 7 Mbit/s of upload to finish within 30 minutes.
+- The 30-minute download limit and the 10-minute provisioning limit start only once an Endpoint's
+  turn comes.
+- If you fetch another release while Endpoints wait, they get the one stored when their turn comes.
+  The Audit log names the release stored at the request.
+
 ## 8. Backups
 
 Nightly: `pg_dump` plus `/var/lib/valencermm`, sent by restic to an S3-compatible bucket, keeping 14 daily snapshots. The state directory holds the CA key. Losing it means re-pairing every Endpoint.

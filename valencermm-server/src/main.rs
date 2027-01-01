@@ -7,7 +7,7 @@ use clap::{Parser, Subcommand};
 use valencermm_proto::agent::v1::agent_service_server::AgentServiceServer;
 use valencermm_server::{
     agent_service, agent_updates, ca, db, email, jobs, operator_service, operators, sessions,
-    webhooks, winget_bundle,
+    software_installs, webhooks, winget_bundle,
 };
 
 #[derive(Parser)]
@@ -165,6 +165,12 @@ async fn main() -> anyhow::Result<()> {
             );
             let sessions = Arc::new(sessions::Sessions::default());
             jobs::load_not_taking(&pool, &sessions).await?;
+            tokio::spawn(software_installs::run_bootstrap_queue(
+                pool.clone(),
+                sessions.clone(),
+                state_dir.clone(),
+                chrono::Utc::now(),
+            ));
             tokio::spawn(jobs::run(
                 pool.clone(),
                 retention,

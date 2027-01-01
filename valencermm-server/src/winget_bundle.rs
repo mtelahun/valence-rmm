@@ -25,6 +25,9 @@ use uuid::Uuid;
 
 use crate::{agent_updates, audit, webhooks};
 
+/// What an Operator reads when `stored` has none.
+pub const NONE: &str = "no winget bundle on the Server; see doc/deploy.md";
+
 /// The release fetched on a Server that has none: the tested one.
 pub const DEFAULT_RELEASE: &str = "v1.30.320";
 /// The oldest release accepted. The Agent has the same number as the oldest winget it keeps.

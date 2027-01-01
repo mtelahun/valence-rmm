@@ -184,6 +184,13 @@ service OperatorService {
   // as InstallSoftware. Refusals (Offline, not Windows, busy) are returned as a record in that
   // state; FAILED_PRECONDITION without a release on the Server or for an older Agent.
   rpc BootstrapWinget(BootstrapWingetRequest) returns (SoftwareInstallRecord);
+  // Requests Install winget once per Endpoint of an Environment, ordered by hostname then id. Each
+  // returned record's status is that Endpoint's outcome: Waiting when accepted (the Server sends a
+  // few at a time, each when its turn comes), else why it was refused (refusals are not errors).
+  // Needs the same access to the Environment as InstallSoftwareOnEnvironment. FAILED_PRECONDITION
+  // without a release on the Server.
+  rpc BootstrapWingetOnEnvironment(BootstrapWingetOnEnvironmentRequest)
+      returns (InstallSoftwareOnEnvironmentResponse);
   // Searches the winget catalog live on one Windows Endpoint; nothing is stored or audited.
   // Needs the same right as InstallSoftware. INVALID_ARGUMENT for a bad query,
   // FAILED_PRECONDITION when not Windows, without winget or with an old Agent, UNAVAILABLE when
@@ -1328,6 +1335,10 @@ message BootstrapWingetRequest {
   string endpoint_id = 1;
 }
 
+message BootstrapWingetOnEnvironmentRequest {
+  string environment_id = 1;
+}
+
 message InstallSoftwareRequest {
   string endpoint_id = 1;
   // winget ids: 1 to 128 characters of A-Z a-z 0-9 . _ + -, at most 50, duplicates collapsed.
@@ -1375,7 +1386,8 @@ message InstallSoftwareOnEnvironmentRequest {
 
 message InstallSoftwareOnEnvironmentResponse {
   // One per Endpoint, ordered by hostname then id. Never carries an Agent's results: an install
-  // the Agent already answered is returned as Running. Finished means every id was held.
+  // the Agent already answered is returned as Running (or, for BootstrapWingetOnEnvironment, as
+  // Waiting). Finished means every id was held.
   repeated SoftwareInstallRecord installs = 1;
   // The Endpoints not sent because the caller lost access to their Environment mid-run: nothing
   // was recorded, audited or sent for them.
@@ -1428,6 +1440,10 @@ enum SoftwareInstallStatus {
   // The Agent has no record of it: it never ran it, or its outcome is unknown. A later outcome
   // still replaces this.
   SOFTWARE_INSTALL_STATUS_LOST = 7;
+  // Accepted, nothing sent yet: it waits for its turn.
+  SOFTWARE_INSTALL_STATUS_WAITING = 8;
+  // The Agent is too old for the request; nothing was sent.
+  SOFTWARE_INSTALL_STATUS_AGENT_TOO_OLD = 9;
 }
 
 message SoftwareInstallRecord {
