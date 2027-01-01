@@ -24,6 +24,10 @@
   too old, and whether this Windows version supports installing it. The tab has an **Install
   winget** button. Needs the Agent at this version to report. See
   [the guide](doc/guide/software.md#software-updates).
+- The **Software** tab and `valencermm software updates` say when the last check for Software
+  updates failed, and offer the upgrade for a too old or unusable winget. The last good list is
+  kept. Needs the Agent at this version to report. See
+  [the guide](doc/guide/software.md#software-updates).
 - A Prompt before a Remote Shell starts: someone signed in must agree within 30 seconds. Off by
   default. Admins turn it on per Environment, and any Operator per Endpoint, which only an Admin
   can turn off again. Linux Endpoints cannot ask yet, so there a required Prompt refuses the shell

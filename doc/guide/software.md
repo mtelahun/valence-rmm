@@ -33,10 +33,15 @@ Only machine-wide applications from the winget source are listed. Applications p
 | winget too old (version X) | its winget is older than 1.11.510; the list and the install forms still show | **Install winget** |
 | winget not available on this Endpoint: not supported on this Windows version | it has no winget and cannot be given it | none |
 | winget too old (version X): not supported on this Windows version | its winget is old and cannot be upgraded here | none |
+| winget too old (version X). The last check for Software updates failed. | the check failed, and its winget is older than 1.11.510 | **Install winget** |
+| winget too old (version X): not supported on this Windows version. The last check for Software updates failed. | the same, and winget cannot be upgraded here | none |
+| winget cannot be used on this Endpoint. The last check for Software updates failed. | winget is there but does not say its version | **Install winget** |
+| winget cannot be used on this Endpoint: not supported on this Windows version. The last check for Software updates failed. | the same, and winget cannot be upgraded here | none |
+| The last check for Software updates failed. | its winget is new enough (a timeout or no network, for example), or the Agent could not read the Windows version | none |
 
 An Agent older than this version does not say why, so only "winget not available on this Endpoint" shows, without a button.
 
-If winget's update check itself fails, as it may with an old winget, the Agent sends nothing: the tab shows no new note or button (it stays empty if the Agent never reported), but `valencermm software bootstrap-winget` still works there.
+A check fails when winget is there but cannot list updates: it could not run, took too long, exited with an error or printed something unreadable. It changes only the note. A list from an earlier check stays, with its own date and its install controls, and [Compliance](patching.md#compliance) and installs are as before. The next successful check removes the note. An Agent older than this version reports nothing when a check fails.
 
 **CLI:**
 
@@ -44,7 +49,7 @@ If winget's update check itself fails, as it may with an old winget, the Agent s
 valencermm software updates web-01
 ```
 
-It prints the winget id, name, installed and available version. If winget is not available it says so, and if nothing needs updating it prints "No Software updates.". For a missing winget, or one that is too old (printed with its version, above the list), it also names the `valencermm software bootstrap-winget` command, or says that this Windows version is not supported. `--json` has this in `winget_setup`, which is null when the Agent did not report it.
+It prints the winget id, name, installed and available version. If winget is not available it says so, and if nothing needs updating it prints "No Software updates.". For a missing winget, or one that is too old (printed with its version, above the list), it also names the `valencermm software bootstrap-winget` command, or says that this Windows version is not supported. After a failed check it instead prints, one per line, what is wrong with a too old or unusable winget (with the command, or that this Windows version is not supported), "The last check for Software updates failed.", and the earlier list if there is one ("No Software updates, as of <time>." when that list was empty). `--json` has winget's state in `winget_setup`, which is null when the Agent did not report it: `check_failed` says whether the last check failed, and `fix_command` is the `bootstrap-winget` command where it would help, else null.
 
 ### Search Software updates across Endpoints
 
@@ -163,15 +168,15 @@ A winget Hold (`valencermm updates hold add --winget-id <id> ...`, see [Hold pac
 
 ## Install winget
 
-A Windows Endpoint without winget, or with one older than 1.11.510, can be given it.
+A Windows Endpoint without winget, with one older than 1.11.510, or with one that cannot say its version, can be given it.
 
 **Web UI:** on the Endpoint's **Software** tab, **Install winget** appears next to the note that
-winget is missing or too old. It asks you to confirm, naming the Endpoint, and sends nothing if you
+winget is missing, too old or cannot be used. It asks you to confirm, naming the Endpoint, and sends nothing if you
 cancel. The button is disabled, with the reason beside it, while the Endpoint is revoked or Offline,
 a Software install is running on it, or an Update Install is requested or running. A refusal from
 the Server is shown under it. The note goes away when the install succeeds; if the Agent's check
-after it failed, at the next hourly check or **Check now** (with winget missing the Software tab has
-no such button: use the one on the **Updates** tab).
+after it failed, the tab says so, and the note goes at the next successful check, hourly or with
+**Check now** (where the Software tab has no such button, use the one on the **Updates** tab).
 
 **CLI:**
 
