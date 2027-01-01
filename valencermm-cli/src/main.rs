@@ -2122,7 +2122,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 .await
                 .map_err(access)?
                 .into_inner();
-            println!("{}", render_software_updates(&r, macos, json));
+            println!("{}", render_software_updates(&r, &endpoint, macos, json));
         }
         Cmd::Software {
             command: SoftwareCmd::Catalog { endpoint, query },

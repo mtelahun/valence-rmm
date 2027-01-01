@@ -1027,6 +1027,8 @@ message ListSoftwareUpdatesResponse {
   repeated valencermm.common.v1.SoftwareUpdate items = 2;
   // When the list last changed; unset when never reported.
   google.protobuf.Timestamp collected_at = 3;
+  // Unset when not reported.
+  valencermm.common.v1.WingetSetup winget = 4;
 }
 
 message SearchSoftwareUpdatesRequest {

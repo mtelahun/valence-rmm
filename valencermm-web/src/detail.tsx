@@ -1,10 +1,11 @@
-import { Fragment } from "preact";
+import { Fragment, type ComponentChildren } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { timestampDate, timestampFromDate, type Timestamp } from "@bufbuild/protobuf/wkt";
-import { Interpreter, RebootPolicy, RebootRequired, RequiredApplicationState, ServiceStatus, SoftwareInstallAction, SoftwareInstallResultKind, SoftwareUpdatesState, UpdateResultStatus, UpdateSelection, type ProcessInfo, type Sample, type SoftwareInstallResult, type SoftwareItem } from "./gen/valencermm/common/v1/common_pb";
+import { Interpreter, RebootPolicy, RebootRequired, RequiredApplicationState, ServiceStatus, SoftwareInstallAction, SoftwareInstallResultKind, SoftwareUpdatesState, UpdateResultStatus, UpdateSelection, WingetState, type ProcessInfo, type Sample, type SoftwareInstallResult, type SoftwareItem } from "./gen/valencermm/common/v1/common_pb";
 import { AgentUpdateStatus, BehindReason, CommandStatus, ComplianceState, ConsoleTakeoverState, HoldOs, PrivateDesktopState, RemoteShellState, ScheduledRunState, SoftwareInstallStatus, UpdateInstallRebootState, UpdateInstallStatus, type AgentRelease, type CommandRecord, type Endpoint, type Environment, type Hold, type ScheduledWindow, type ListPendingUpdatesResponse, type ListSoftwareUpdatesResponse, type SearchSoftwareCatalogResponse, type SoftwareInstallRecord, type UpdateInstallRecord } from "./gen/valencermm/operator/v1/operator_pb";
 import { all, api, COMPLIANCE_LABELS, message, needsLogin, PERCENT_ERROR, SCHEDULED_RUN_LABELS, THRESHOLD_ERROR, thresholdMinutes, thresholdPercent, when } from "./api";
 import { pickPackage } from "./catalog";
+import { wingetConfirmText, wingetDisabledReason, wingetFinished, wingetNote, wingetRefused } from "./winget";
 
 // British: "a, b and c", without a comma before the "and".
 const LIST = new Intl.ListFormat("en-GB");
@@ -924,7 +925,7 @@ function Inventory({ endpoint }: { endpoint: Endpoint }) {
 }
 
 // What winget reports as updatable on a Windows Endpoint, with the controls that install them.
-function SoftwareUpdates({ id, linux, macos, result, idle, required, reload, installed, failed }: { id: string; linux: boolean; macos: boolean; result: ListSoftwareUpdatesResponse | undefined; idle: boolean; required: string[]; reload: () => void; installed: () => void; failed: (e: unknown) => void }) {
+function SoftwareUpdates({ id, linux, macos, result, winget, idle, required, reload, installed, failed }: { id: string; linux: boolean; macos: boolean; result: ListSoftwareUpdatesResponse | undefined; winget: ComponentChildren; idle: boolean; required: string[]; reload: () => void; installed: () => void; failed: (e: unknown) => void }) {
   const [selected, setSelected] = useState<string[]>([]);
   const [apps, setApps] = useState("");
   const [version, setVersion] = useState("");
@@ -1013,7 +1014,8 @@ function SoftwareUpdates({ id, linux, macos, result, idle, required, reload, ins
           Install and uninstall packages by name; upgrades are Updates; see <a href={`#/endpoints/${id}/patching`}>Patching</a>.
         </p>
       )}
-      {!linux && result?.state === SoftwareUpdatesState.NOT_AVAILABLE && <p class="muted">{macos ? "Homebrew not available on this Endpoint" : "winget not available on this Endpoint"}</p>}
+      {macos && result?.state === SoftwareUpdatesState.NOT_AVAILABLE && <p class="muted">Homebrew not available on this Endpoint</p>}
+      {!linux && winget}
       {!linux && result && known && result.items.length === 0 && <p class="muted">No Software updates, as reported {ago(result.collectedAt!)}.</p>}
       {!linux && result && known && result.items.length > 0 && (
         <>
@@ -1120,6 +1122,65 @@ function SoftwareUpdates({ id, linux, macos, result, idle, required, reload, ins
       )}
       {known && checked && <p class="muted">{checked}</p>}
       {known && error && <p class="error" role="alert">{error}</p>}
+    </>
+  );
+}
+
+/** The note that winget is missing or too old, with the Install winget button when `install`. */
+function WingetNote({ endpoint, text, install, softwareRunning, requested, failed }: { endpoint: Endpoint; text: string; install: boolean; softwareRunning: boolean; requested: (installId: string) => void; failed: (e: unknown) => void }) {
+  const id = endpoint.id;
+  const [updateUnfinished, setUpdateUnfinished] = useState(false);
+  const [refusals, setRefusals] = useState(0); // Bumped to reload the Update Installs at once.
+  const [sending, setSending] = useState(false);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    if (!install) return;
+    const load = () => {
+      api
+        .listUpdateInstalls({ endpointId: id })
+        .then((r) => setUpdateUnfinished(r.updateInstalls.some((i) => i.status === UpdateInstallStatus.REQUESTED || i.status === UpdateInstallStatus.RUNNING)))
+        .catch(failed);
+    };
+    load();
+    const timer = setInterval(load, updateUnfinished ? 5000 : 30_000); // A scheduled one can start at any time.
+    return () => {
+      clearInterval(timer);
+    };
+  }, [id, install, updateUnfinished, refusals]);
+
+  async function installWinget() {
+    if (!confirm(wingetConfirmText(endpoint.hostname))) return;
+    setSending(true);
+    setError("");
+    try {
+      const record = await api.bootstrapWinget({ endpointId: id });
+      requested(record.id);
+      if (wingetRefused(record.status)) {
+        setError(SOFTWARE_INSTALL_STATE[record.status]);
+        setRefusals((n) => n + 1);
+      }
+    } catch (err) {
+      if (needsLogin(err)) failed(err);
+      else setError(message(err));
+    } finally {
+      setSending(false);
+    }
+  }
+
+  const reason = wingetDisabledReason({ revoked: endpoint.revoked, online: endpoint.online, softwareRunning, updateUnfinished });
+  return (
+    <>
+      <p class="muted">{text}</p>
+      {install && (
+        <div class="toolbar" style="justify-content: flex-start">
+          <button onClick={() => void installWinget()} disabled={sending || !!reason} aria-describedby={reason ? "winget-disabled" : undefined}>
+            Install winget
+          </button>
+          {reason && <span id="winget-disabled" class="muted">{reason}</span>}
+        </div>
+      )}
+      {error && <p class="error" role="alert">{error}</p>}
     </>
   );
 }
@@ -1318,7 +1379,7 @@ const RESULT_KIND: Record<number, string> = {
   [SoftwareInstallResultKind.ALREADY_AVAILABLE]: "already available",
 };
 
-function SoftwareInstalls({ id, reloads, installed, failed }: { id: string; reloads: number; installed: () => void; failed: (e: unknown) => void }) {
+function SoftwareInstalls({ id, reloads, loaded, installed, failed }: { id: string; reloads: number; loaded: (installs: SoftwareInstallRecord[]) => void; installed: () => void; failed: (e: unknown) => void }) {
   const [installs, setInstalls] = useState<SoftwareInstallRecord[] | undefined>(undefined);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -1329,7 +1390,10 @@ function SoftwareInstalls({ id, reloads, installed, failed }: { id: string; relo
       // shortcut: first page only, no paging; add a "more" control when histories outgrow a page.
       api
         .listSoftwareInstalls({ endpointId: id })
-        .then((r) => setInstalls([...r.softwareInstalls].sort((a, b) => ms(b.createdAt) - ms(a.createdAt))))
+        .then((r) => {
+          setInstalls([...r.softwareInstalls].sort((a, b) => ms(b.createdAt) - ms(a.createdAt)));
+          loaded(r.softwareInstalls);
+        })
         .catch(failed);
     };
     load();
@@ -1462,6 +1526,8 @@ function Software({ endpoint, setEndpoint, windows, idle, failed }: { endpoint: 
   const [updates, setUpdates] = useState<ListSoftwareUpdatesResponse | undefined>(undefined);
   const [updateLoads, setUpdateLoads] = useState(0); // Bumped after a Check now to reload the list.
   const [installLoads, setInstallLoads] = useState(0); // Bumped after a request to reload the Software installs.
+  const [softwareRunning, setSoftwareRunning] = useState(false);
+  const wingetPending = useRef(new Set<string>()); // Install winget records not yet seen finished.
 
   useEffect(() => {
     if (!windows && !macos) return;
@@ -1489,12 +1555,27 @@ function Software({ endpoint, setEndpoint, windows, idle, failed }: { endpoint: 
       .catch(failed);
   }, [id]);
 
+  const note = windows ? wingetNote(updates?.winget, updates?.state === SoftwareUpdatesState.NOT_AVAILABLE) : undefined;
+  // Missing winget still has a history: the Install winget records, refusals included.
+  const wingetMissing = windows && updates?.winget?.state === WingetState.MISSING;
+
+  function installsLoaded(installs: SoftwareInstallRecord[]) {
+    setSoftwareRunning(installs.some((i) => i.status === SoftwareInstallStatus.RUNNING));
+    const seen = installs.map((i) => ({ id: i.id, winget: i.action === SoftwareInstallAction.BOOTSTRAP_WINGET, running: i.status === SoftwareInstallStatus.RUNNING }));
+    if (wingetFinished(wingetPending.current, seen)) setUpdateLoads((n) => n + 1);
+  }
+
+  function wingetRequested(installId: string) {
+    wingetPending.current.add(installId);
+    setInstallLoads((n) => n + 1);
+  }
+
   const needle = filter.trim().toLowerCase();
   const shown = result?.items.filter((i) => !needle || `${i.name}\n${i.publisher ?? ""}`.toLowerCase().includes(needle)) ?? [];
 
   return (
     <section>
-      {(windows || linux || macos) && <SoftwareUpdates id={id} linux={linux} macos={macos} result={updates} idle={idle} required={required} reload={() => setUpdateLoads((n) => n + 1)} installed={() => setInstallLoads((n) => n + 1)} failed={failed} />}
+      {(windows || linux || macos) && <SoftwareUpdates id={id} linux={linux} macos={macos} result={updates} winget={note && <WingetNote endpoint={endpoint} {...note} softwareRunning={softwareRunning} requested={wingetRequested} failed={failed} />} idle={idle} required={required} reload={() => setUpdateLoads((n) => n + 1)} installed={() => setInstallLoads((n) => n + 1)} failed={failed} />}
       {windows && endpoint.requiredApplications.length > 0 && <RequiredApplications endpoint={endpoint} setEndpoint={setEndpoint} idle={idle} installed={() => setInstallLoads((n) => n + 1)} failed={failed} />}
       <div class="toolbar">
         <h3>Installed software</h3>
@@ -1543,7 +1624,7 @@ function Software({ endpoint, setEndpoint, windows, idle, failed }: { endpoint: 
           )}
         </>
       )}
-      {(linux || (windows && updates?.state === SoftwareUpdatesState.KNOWN)) && <SoftwareInstalls id={id} reloads={installLoads} installed={() => setInstallLoads((n) => n + 1)} failed={failed} />}
+      {(linux || (windows && updates?.state === SoftwareUpdatesState.KNOWN) || wingetMissing) && <SoftwareInstalls id={id} reloads={installLoads} loaded={installsLoaded} installed={() => setInstallLoads((n) => n + 1)} failed={failed} />}
     </section>
   );
 }

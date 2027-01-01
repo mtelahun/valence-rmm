@@ -50,6 +50,8 @@ fn updates(state: SoftwareUpdatesState, items: Vec<SoftwareUpdate>) -> SoftwareU
     SoftwareUpdates {
         state: state as i32,
         items,
+        // Windows only.
+        winget: None,
         collected_at: Some(prost_types::Timestamp::from(SystemTime::now())),
     }
 }
@@ -450,7 +452,10 @@ mod tests {
             assert!(checked(&marker, outdated, 0).await.0.is_none());
         }
         let (list, _) = checked(&marker, (0, OUTDATED), 0).await;
-        assert_eq!(list.unwrap().state(), SoftwareUpdatesState::Known);
+        let list = list.unwrap();
+        assert_eq!(list.state(), SoftwareUpdatesState::Known);
+        // The winget setup is Windows's alone.
+        assert_eq!(list.winget, None);
     }
 
     #[tokio::test(start_paused = true)]

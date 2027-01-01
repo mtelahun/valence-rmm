@@ -6,6 +6,8 @@ Pending Updates, installing them by hand or on a schedule, keeping packages back
 
 The Agent reports its pending Updates, security ones marked.
 
+**Check now** fails at once as Offline if the Endpoint disconnects or its Agent reconnects during the wait.
+
 **Web UI:** the Endpoint's **Updates** tab.
 
 **CLI:**

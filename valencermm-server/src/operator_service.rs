@@ -15,7 +15,7 @@ use valencermm_proto::agent::v1::{CatalogSearchOutcome, CatalogSearchReply};
 use valencermm_proto::common::v1::{
     CatalogPackage, CommandResult, DiskSample, InterfaceSample, Interpreter, Inventory,
     RebootPolicy, RequiredApplication, Sample, ServiceState, SoftwareInstallAction, SoftwareItem,
-    SoftwareUpdate, UpdateResult, UpdateSelection, UpdateStatus,
+    SoftwareUpdate, UpdateResult, UpdateSelection, UpdateStatus, WingetSetup,
 };
 use valencermm_proto::operator::v1::operator_service_server::OperatorService;
 use valencermm_proto::operator::v1::*;
@@ -1987,15 +1987,16 @@ impl OperatorService for OperatorApi {
         let operator = authenticate(&self.pool, &req).await?;
         let id = parse_id(&req.into_inner().endpoint_id, "endpoint_id")?;
         self.require_endpoint(&operator, id).await?;
-        let (state, collected_at): (Option<i32>, Option<DateTime<Utc>>) = sqlx::query_as(
-            "SELECT software_updates_state, software_updates_collected_at FROM endpoints
-             WHERE id = $1",
-        )
-        .bind(id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(internal)?
-        .ok_or_else(no_endpoint)?;
+        let (state, collected_at, winget): (Option<i32>, Option<DateTime<Utc>>, Option<Vec<u8>>) =
+            sqlx::query_as(
+                "SELECT software_updates_state, software_updates_collected_at, winget_setup
+             FROM endpoints WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(internal)?
+            .ok_or_else(no_endpoint)?;
         let rows: Vec<(String, String, String, String, String)> = sqlx::query_as(
             "SELECT winget_id, name, installed, available, source FROM software_updates
              WHERE endpoint_id = $1 ORDER BY lower(name), winget_id",
@@ -2005,6 +2006,7 @@ impl OperatorService for OperatorApi {
         .await
         .map_err(internal)?;
         Ok(Response::new(ListSoftwareUpdatesResponse {
+            winget: winget.and_then(|w| WingetSetup::decode(w.as_slice()).ok()),
             state: state.unwrap_or_default(),
             items: rows
                 .into_iter()
@@ -5507,6 +5509,7 @@ mod tests {
     use argon2::Argon2;
     use tonic::transport::{Certificate, Channel, ClientTlsConfig};
     use valencermm_proto::common::v1::SoftwareUpdatesState;
+    use valencermm_proto::common::v1::WingetState;
     use valencermm_proto::operator::v1::operator_service_client::OperatorServiceClient;
 
     #[test]
@@ -8977,6 +8980,11 @@ mod tests {
                 state: SoftwareUpdatesState::Known as i32,
                 collected_at: Some(ts(Utc::now())),
                 items: Vec::new(),
+                winget: Some(WingetSetup {
+                    state: WingetState::NewEnough as i32,
+                    version: "1.30.320".into(),
+                    supported: true,
+                }),
             }),
             ..Default::default()
         };
@@ -8996,6 +9004,14 @@ mod tests {
         assert_eq!(kind, SoftwareInstallResultKind::Installed as i32);
         assert!(removed.is_empty() && reinstalled.is_empty());
         assert_eq!(state, SoftwareUpdatesState::Known as i32);
+        let stored: Option<Vec<u8>> =
+            sqlx::query_scalar("SELECT winget_setup FROM endpoints WHERE id = $1")
+                .bind(eps[0])
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let stored = WingetSetup::decode(stored.unwrap().as_slice()).unwrap();
+        assert_eq!(stored.state(), WingetState::NewEnough);
         let others: i64 = sqlx::query_scalar(
             "SELECT (SELECT count(*) FROM holds) + (SELECT count(*) FROM software_install_holds)
                     + (SELECT count(*) FROM alerts)",
@@ -10348,6 +10364,7 @@ mod tests {
                     })
                     .collect(),
                 collected_at: None,
+                winget: None,
             },
         )
         .await
@@ -10375,6 +10392,77 @@ mod tests {
             ),
             tonic::Code::NotFound
         );
+    }
+
+    #[sqlx::test]
+    async fn the_winget_setup_is_kept_until_a_report_without_it_and_refuses_nothing(pool: PgPool) {
+        let (mut client, pool, sessions) = start_with_sessions(pool).await;
+        let token = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let ep = env_and_endpoints(&pool, &["w"]).await[0];
+        windows_with_software_updates(&pool, ep, &[]).await;
+        let (_rx, _reg) = online(&sessions, ep);
+        let mut report = valencermm_proto::common::v1::SoftwareUpdates {
+            state: SoftwareUpdatesState::Known as i32,
+            items: vec![SoftwareUpdate {
+                id: "A.A".into(),
+                ..Default::default()
+            }],
+            collected_at: None,
+            winget: Some(WingetSetup {
+                state: WingetState::TooOld as i32,
+                version: "é".repeat(100),
+                supported: true,
+            }),
+        };
+        let ask = || {
+            authed(
+                ListSoftwareUpdatesRequest {
+                    endpoint_id: ep.to_string(),
+                },
+                &token,
+            )
+        };
+
+        crate::ingest::software_updates(&pool, ep, &report)
+            .await
+            .unwrap();
+        let r = client
+            .list_software_updates(ask())
+            .await
+            .unwrap()
+            .into_inner();
+        let winget = r.winget.unwrap();
+        assert_eq!(winget.state(), WingetState::TooOld);
+        assert_eq!(winget.version, "é".repeat(64));
+        assert!(winget.supported);
+        assert_eq!(r.items.len(), 1);
+        let install = client
+            .install_software(authed(
+                InstallSoftwareRequest {
+                    hold: false,
+                    endpoint_id: ep.to_string(),
+                    ids: vec!["A.A".into()],
+                    all: false,
+                    action: 0,
+                    version: None,
+                },
+                &token,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(install.status(), SoftwareInstallStatus::Running);
+
+        report.winget = None;
+        crate::ingest::software_updates(&pool, ep, &report)
+            .await
+            .unwrap();
+        let r = client
+            .list_software_updates(ask())
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(r.winget.is_none());
     }
 
     #[sqlx::test]

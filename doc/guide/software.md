@@ -25,7 +25,18 @@ On Windows Endpoints the Agent asks winget (the Windows Package Manager) which i
 
 Only machine-wide applications from the winget source are listed. Applications pending longer than `software_behind_days` make the Endpoint Behind ([Compliance](patching.md#compliance)), and an application removed by an automatic install opens an [Alert](monitoring-and-alerts.md). To install or upgrade them, see below. Linux Endpoints have no Software updates; macOS Endpoints report Homebrew's, [below](#software-updates-on-macos).
 
-**Web UI:** the Endpoint's **Software** tab, above **Installed software**. It shows nothing until the Agent has reported. If the Endpoint has no winget, it says "winget not available on this Endpoint". **Check now** there re-checks the list.
+**Web UI:** the Endpoint's **Software** tab, above **Installed software**. It shows nothing until the Agent has reported. **Check now** there re-checks the list. On a Windows Endpoint it also says when winget cannot be used:
+
+| Note | What it means | Button |
+|---|---|---|
+| winget not available on this Endpoint | it has no winget | [**Install winget**](#install-winget) |
+| winget too old (version X) | its winget is older than 1.11.510; the list and the install forms still show | **Install winget** |
+| winget not available on this Endpoint: not supported on this Windows version | it has no winget and cannot be given it | none |
+| winget too old (version X): not supported on this Windows version | its winget is old and cannot be upgraded here | none |
+
+An Agent older than this version does not say why, so only "winget not available on this Endpoint" shows, without a button.
+
+If winget's update check itself fails, as it may with an old winget, the Agent sends nothing: the tab shows no new note or button (it stays empty if the Agent never reported), but `valencermm software bootstrap-winget` still works there.
 
 **CLI:**
 
@@ -33,7 +44,7 @@ Only machine-wide applications from the winget source are listed. Applications p
 valencermm software updates web-01
 ```
 
-It prints the winget id, name, installed and available version. If winget is not available it says so, and if nothing needs updating it prints "No Software updates.".
+It prints the winget id, name, installed and available version. If winget is not available it says so, and if nothing needs updating it prints "No Software updates.". For a missing winget, or one that is too old (printed with its version, above the list), it also names the `valencermm software bootstrap-winget` command, or says that this Windows version is not supported. `--json` has this in `winget_setup`, which is null when the Agent did not report it.
 
 ### Software updates on macOS
 
@@ -163,7 +174,17 @@ A winget Hold (`valencermm updates hold add --winget-id <id> ...`, see [Hold pac
 
 ## Install winget
 
-A Windows Endpoint without winget, or with one older than 1.11.510, can be given it from the CLI:
+A Windows Endpoint without winget, or with one older than 1.11.510, can be given it.
+
+**Web UI:** on the Endpoint's **Software** tab, **Install winget** appears next to the note that
+winget is missing or too old. It asks you to confirm, naming the Endpoint, and sends nothing if you
+cancel. The button is disabled, with the reason beside it, while the Endpoint is revoked or Offline,
+a Software install is running on it, or an Update Install is requested or running. A refusal from
+the Server is shown under it. The note goes away when the install succeeds; if the Agent's check
+after it failed, at the next hourly check or **Check now** (with winget missing the Software tab has
+no such button: use the one on the **Updates** tab).
+
+**CLI:**
 
 ```bash
 valencermm software bootstrap-winget <endpoint> [--wait]
