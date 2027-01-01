@@ -348,8 +348,14 @@ impl SoftwareUpdatesSent {
         self.send(tx, self.check().await).await
     }
 
-    /// Sends `checked` unless it equals (ignoring `collected_at`) what was sent last. A failed
-    /// check (None) sends nothing and keeps the last state.
+    /// Forgets what was sent last, so the next check is sent whatever it finds. For reports
+    /// that reach the Server by another path.
+    pub async fn clear(&self) {
+        *self.last.lock().await = None;
+    }
+
+    /// Sends `checked` unless it equals (ignoring `collected_at`) what was sent last. No
+    /// report (None) sends nothing and keeps the last state.
     async fn send(
         &self,
         tx: &mpsc::Sender<AgentMessage>,
@@ -531,7 +537,13 @@ fn message(m: agent_message::Message) -> AgentMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use valencermm_proto::common::v1::{InstalledSoftware, PendingUpdate, SoftwareUpdate};
+    use crate::session::send_software_install_outcomes;
+    use crate::software_install::SoftwareInstaller;
+    use prost::Message as _;
+    use valencermm_proto::common::v1::SoftwareInstallOutcome;
+    use valencermm_proto::common::v1::{
+        InstalledSoftware, PendingUpdate, SoftwareUpdate, WingetSetup,
+    };
 
     #[test]
     fn sampler_measures_this_machine() {
@@ -640,6 +652,80 @@ mod tests {
             }
         }
         assert_eq!(got, ["a", "b"]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_check_is_sent_once_and_the_same_list_again_after_it() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let sent = SoftwareUpdatesSent::default();
+        let good = updates(SoftwareUpdatesState::Known, &["A"], 1);
+        let failed = SoftwareUpdates {
+            winget: Some(WingetSetup {
+                check_failed: true,
+                ..Default::default()
+            }),
+            ..updates(SoftwareUpdatesState::Unspecified, &[], 2)
+        };
+        for report in [&good, &failed, &failed, &good] {
+            assert!(sent.send(&tx, Some(report.clone())).await);
+        }
+        assert_eq!(std::iter::from_fn(|| rx.try_recv().ok()).count(), 3);
+
+        // An Install outcome carried another report, so the Server may no longer have this one.
+        sent.clear().await;
+        assert!(sent.send(&tx, Some(good)).await);
+        assert_eq!(std::iter::from_fn(|| rx.try_recv().ok()).count(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_oversized_list_neither_hides_nor_repeats_what_follows_a_failed_check() {
+        use SoftwareUpdatesState::{Known, Unspecified};
+        let (tx, mut rx) = mpsc::channel(10);
+        let sent = SoftwareUpdatesSent::default();
+        let good = updates(Known, &["a"], 1);
+        let failed = SoftwareUpdates {
+            winget: Some(WingetSetup {
+                check_failed: true,
+                ..Default::default()
+            }),
+            ..updates(Unspecified, &[], 2)
+        };
+        let big = updates(Known, &[&"x".repeat(MAX_LIST_BYTES)], 3);
+        // The oversized list sends nothing, and the good list after it still clears the failure.
+        for checked in [&good, &failed, &big, &good] {
+            assert!(sent.send(&tx, Some(checked.clone())).await);
+        }
+
+        const ID: &str = "018f0000-0000-7000-8000-000000000001";
+        // An Install outcome loses its oversized updates, so the Server still has `good`.
+        let dir = tempfile::tempdir().unwrap();
+        let task = dir.path().join(format!("software-install-{ID}"));
+        std::fs::create_dir(&task).unwrap();
+        let outcome = SoftwareInstallOutcome {
+            id: ID.into(),
+            updates: Some(big),
+            ..Default::default()
+        };
+        std::fs::write(task.join("outcome.bin"), outcome.encode_to_vec()).unwrap();
+        let installer = SoftwareInstaller::new(dir.path());
+        installer.first_report(ID); // Skips collecting the Installed software.
+        send_software_install_outcomes(&tx, &installer, &sent)
+            .await
+            .unwrap();
+        assert!(sent.send(&tx, Some(good)).await);
+
+        let got: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|m| match m.message.unwrap() {
+                agent_message::Message::SoftwareUpdates(u) => u.state().as_str_name(),
+                agent_message::Message::SoftwareInstallOutcome(o) => {
+                    assert!(o.updates.is_none());
+                    "outcome"
+                }
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        let known = Known.as_str_name();
+        assert_eq!(got, [known, Unspecified.as_str_name(), known, "outcome"]);
     }
 
     #[tokio::test]

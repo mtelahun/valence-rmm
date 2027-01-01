@@ -31,7 +31,9 @@ use crate::{updates, winget};
 mod bootstrap;
 mod linux;
 
-pub(crate) use bootstrap::system_setup as winget_setup;
+pub(crate) use bootstrap::{
+    failed_check_setup, setup, system_setup as winget_setup, System, Windows,
+};
 
 const DIR_PREFIX: &str = "software-install-";
 /// Each application gets this long; then its process tree is killed.

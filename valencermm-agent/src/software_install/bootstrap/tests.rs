@@ -11,6 +11,7 @@ const SUBJECT: &str =
     "CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US";
 struct Fake {
     installation: (&'static str, u32),
+    unreadable_installation: bool,
     /// What `winget --version` says, one per call.
     versions: Mutex<Vec<Option<&'static str>>>,
     signature: String,
@@ -22,6 +23,7 @@ impl Fake {
     fn new() -> Self {
         Self {
             installation: ("Server", 26100),
+            unreadable_installation: false,
             versions: Mutex::new(vec![Some("v1.30.320\r\n")]),
             signature: format!("Valid|{SUBJECT}"),
             provision: Some((0, String::new())),
@@ -40,6 +42,7 @@ impl Fake {
 
 impl Windows for Fake {
     fn installation(&self) -> anyhow::Result<(String, u32)> {
+        anyhow::ensure!(!self.unreadable_installation, "unreadable");
         Ok((self.installation.0.into(), self.installation.1))
     }
 
@@ -165,6 +168,7 @@ async fn the_reported_setup_says_missing_too_old_or_new_enough_and_whether_suppo
             state: state as i32,
             version: version.into(),
             supported,
+            check_failed: false,
         });
         assert_eq!(
             setup(&fake, found).await,
@@ -444,4 +448,47 @@ mod off_windows {
         assert!(results[0].error_tail.contains("Windows"));
         assert!(!files_dir(&task).exists());
     }
+}
+
+#[tokio::test]
+async fn a_failed_check_is_reported_with_the_winget_state() {
+    use valencermm_proto::common::v1::SoftwareUpdatesState;
+    use WingetState::{NewEnough, TooOld, Unspecified, Unusable};
+    for (unreadable_installation, version, state, reported, supported) in [
+        (false, Some("v1.10.0\r\n"), TooOld, "1.10.0", true),
+        (false, Some("v1.11.510\r\n"), NewEnough, "1.11.510", true),
+        (false, None, Unusable, "", true),
+        (false, Some(""), Unusable, "", true),
+        (false, Some("Unknown error\r\n"), Unusable, "", true),
+        (true, Some("v1.10.0"), Unspecified, "", false),
+    ] {
+        // No result (could not run or timed out), a non-zero exit and unreadable output.
+        for upgrade in [None, Some((1, String::new())), Some((0, "?".to_owned()))] {
+            let fake = Fake {
+                unreadable_installation,
+                versions: Mutex::new(vec![version]),
+                ..Fake::new()
+            };
+            let report = crate::winget::report(&fake, upgrade.clone()).await;
+            assert_eq!(
+                report.state(),
+                SoftwareUpdatesState::Unspecified,
+                "{upgrade:?}"
+            );
+            assert!(report.items.is_empty());
+            let expected = WingetSetup {
+                state: state as i32,
+                version: reported.into(),
+                supported,
+                check_failed: true,
+            };
+            assert_eq!(report.winget, Some(expected), "{upgrade:?}");
+        }
+    }
+}
+
+#[test]
+fn a_timed_out_check_and_the_version_read_end_within_five_minutes() {
+    // The Server waits 6 minutes for Check now, which also collects the Inventory.
+    assert!(crate::winget::TIMEOUT + VERSION_TIMEOUT <= Duration::from_secs(5 * 60));
 }

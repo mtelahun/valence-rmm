@@ -1000,7 +1000,7 @@ function SoftwareUpdates({ id, linux, macos, result, winget, idle, required, rel
   const removalIds = removals.split(/[\s,]+/).filter(Boolean);
 
   // A Linux Endpoint needs no Software updates state: it has no panel, only the two forms.
-  if (!linux && (!result || result.state === SoftwareUpdatesState.UNSPECIFIED)) {
+  if (!linux && (!result || (result.state === SoftwareUpdatesState.UNSPECIFIED && !winget))) {
     return null; // Loading, or not reported yet.
   }
   const known = linux || result?.state === SoftwareUpdatesState.KNOWN;

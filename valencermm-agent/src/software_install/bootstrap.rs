@@ -48,7 +48,7 @@ pub(super) fn files_dir(task_dir: &Path) -> PathBuf {
 }
 
 /// What the install asks of Windows.
-pub(super) trait Windows {
+pub(crate) trait Windows {
     /// The registry's `InstallationType` and `CurrentBuildNumber`.
     fn installation(&self) -> anyhow::Result<(String, u32)>;
     /// What `winget --version` of the winget found prints, or None.
@@ -58,7 +58,7 @@ pub(super) trait Windows {
     async fn powershell(&self, script: &str, deadline: Instant) -> Option<(i32, String)>;
 }
 
-pub(super) struct System;
+pub(crate) struct System;
 
 impl Windows for System {
     fn installation(&self) -> anyhow::Result<(String, u32)> {
@@ -135,33 +135,63 @@ fn supported(installation_type: &str, build: u32) -> bool {
 
 /// Whether `winget --version` output (`v1.11.510`, perhaps `v1.12.0-preview`) is new enough.
 fn new_enough(out: &str) -> bool {
+    against_minimum(out).is_some_and(|o| o.is_ge())
+}
+
+/// How `winget --version` output compares with [`MIN_WINGET`]. None when it holds no version.
+fn against_minimum(out: &str) -> Option<std::cmp::Ordering> {
     let version = out.trim();
     let version = version.strip_prefix('v').unwrap_or(version);
     let version = version.split('-').next().unwrap_or(version);
-    compare_versions(version, MIN_WINGET).is_some_and(|o| o.is_ge())
+    compare_versions(version, MIN_WINGET)
 }
 
 /// The winget setup reported with the Software updates, `found` saying whether there is a
 /// winget at all. None when Windows or the winget found cannot say.
-async fn setup<W: Windows>(windows: &W, found: bool) -> Option<WingetSetup> {
-    let (installation_type, build) = windows.installation().ok()?;
-    let mut winget = WingetSetup {
-        state: WingetState::Missing as i32,
-        version: String::new(),
-        supported: supported(&installation_type, build),
-    };
+pub(crate) async fn setup<W: Windows>(windows: &W, found: bool) -> Option<WingetSetup> {
+    let mut winget = missing(windows)?;
     if found {
-        let out = windows.winget_version().await?;
-        let state = if new_enough(&out) {
-            WingetState::NewEnough
-        } else {
-            WingetState::TooOld
-        };
-        winget.state = state as i32;
-        let version = out.trim();
-        winget.version = version.strip_prefix('v').unwrap_or(version).into();
+        set_version(&mut winget, &windows.winget_version().await?);
     }
     Some(winget)
+}
+
+/// [`setup`] for a winget whose update check failed, which is reported whatever can be read.
+pub(crate) async fn failed_check_setup<W: Windows>(windows: &W) -> WingetSetup {
+    let Some(mut winget) = missing(windows) else {
+        return WingetSetup {
+            check_failed: true,
+            ..Default::default()
+        };
+    };
+    winget.check_failed = true;
+    match windows.winget_version().await {
+        Some(out) if against_minimum(&out).is_some() => set_version(&mut winget, &out),
+        _ => winget.state = WingetState::Unusable as i32,
+    }
+    winget
+}
+
+/// The setup before winget is looked at. None when Windows cannot say what it is.
+fn missing<W: Windows>(windows: &W) -> Option<WingetSetup> {
+    let (installation_type, build) = windows.installation().ok()?;
+    Some(WingetSetup {
+        state: WingetState::Missing as i32,
+        supported: supported(&installation_type, build),
+        ..Default::default()
+    })
+}
+
+/// Fills in the state and version from `winget --version` output.
+fn set_version(winget: &mut WingetSetup, out: &str) {
+    let state = if new_enough(out) {
+        WingetState::NewEnough
+    } else {
+        WingetState::TooOld
+    };
+    winget.state = state as i32;
+    let version = out.trim();
+    winget.version = version.strip_prefix('v').unwrap_or(version).into();
 }
 
 /// [`setup`] for this machine.

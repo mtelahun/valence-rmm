@@ -120,6 +120,8 @@ message WingetSetup {
   string version = 2;
   // Whether Install winget works on this Windows version.
   bool supported = 3;
+  // The last check for Software updates failed; the report's state is then UNSPECIFIED.
+  bool check_failed = 4;
 }
 
 enum WingetState {
@@ -127,6 +129,8 @@ enum WingetState {
   WINGET_STATE_MISSING = 1;
   WINGET_STATE_TOO_OLD = 2;
   WINGET_STATE_NEW_ENOUGH = 3;
+  // winget is there but cannot say its version.
+  WINGET_STATE_UNUSABLE = 4;
 }
 
 enum SoftwareUpdatesState {
