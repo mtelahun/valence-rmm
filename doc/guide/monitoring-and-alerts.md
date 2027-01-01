@@ -6,7 +6,7 @@ What the Agent measures, the conditions that open an Alert, and how to handle on
 
 Every 30 seconds the Agent sends a Sample: CPU, memory, disk and network use. The Server keeps raw Samples for 7 days and 5-minute averages for 90 days.
 
-**Web UI:** the charts on the Endpoint's **Overview** tab, with a time range. **Processes** on the same tab fetches the live process list on demand (nothing is stored).
+**Web UI:** the charts on the Endpoint's **Overview** tab, with a time range. **Processes** on the same tab fetches the live process list on demand (nothing is stored). The request fails at once as Offline if the Endpoint disconnects or its Agent reconnects during the wait.
 
 **CLI:**
 

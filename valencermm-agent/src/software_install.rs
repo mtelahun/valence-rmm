@@ -31,6 +31,8 @@ use crate::{updates, winget};
 mod bootstrap;
 mod linux;
 
+pub(crate) use bootstrap::system_setup as winget_setup;
+
 const DIR_PREFIX: &str = "software-install-";
 /// Each application gets this long; then its process tree is killed.
 const PER_APP: Duration = Duration::from_secs(30 * 60);

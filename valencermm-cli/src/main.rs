@@ -2165,7 +2165,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 .await
                 .map_err(access)?
                 .into_inner();
-            println!("{}", render_software_updates(&r, json));
+            println!("{}", render_software_updates(&r, &endpoint, json));
         }
         Cmd::Software {
             command: SoftwareCmd::Catalog { endpoint, query },
