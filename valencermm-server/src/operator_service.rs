@@ -8972,10 +8972,19 @@ mod tests {
                     state: WingetState::NewEnough as i32,
                     version: "1.30.320".into(),
                     supported: true,
+                    check_failed: false,
                 }),
             }),
             ..Default::default()
         };
+        // The check had failed before the Install winget; its outcome's report clears that.
+        crate::ingest::software_updates(
+            &pool,
+            eps[0],
+            &failed_check(WingetState::TooOld, "1.10.0"),
+        )
+        .await
+        .unwrap();
         software_installs::record_outcome(&pool, eps[0], &outcome)
             .await
             .unwrap();
@@ -9000,6 +9009,7 @@ mod tests {
                 .unwrap();
         let stored = WingetSetup::decode(stored.unwrap().as_slice()).unwrap();
         assert_eq!(stored.state(), WingetState::NewEnough);
+        assert!(!stored.check_failed);
         let others: i64 = sqlx::query_scalar(
             "SELECT (SELECT count(*) FROM holds) + (SELECT count(*) FROM software_install_holds)
                     + (SELECT count(*) FROM alerts)",
@@ -10400,6 +10410,7 @@ mod tests {
                 state: WingetState::TooOld as i32,
                 version: "é".repeat(100),
                 supported: true,
+                check_failed: false,
             }),
         };
         let ask = || {
@@ -10451,6 +10462,120 @@ mod tests {
             .unwrap()
             .into_inner();
         assert!(r.winget.is_none());
+    }
+
+    fn failed_check(
+        state: valencermm_proto::common::v1::WingetState,
+        version: &str,
+    ) -> valencermm_proto::common::v1::SoftwareUpdates {
+        valencermm_proto::common::v1::SoftwareUpdates {
+            winget: Some(valencermm_proto::common::v1::WingetSetup {
+                state: state as i32,
+                version: version.into(),
+                supported: true,
+                check_failed: true,
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[sqlx::test]
+    async fn a_failed_check_keeps_the_last_list_and_changes_only_the_winget_setup(pool: PgPool) {
+        use valencermm_proto::common::v1::WingetState;
+        let (mut client, pool, sessions) = start_with_sessions(pool).await;
+        let token = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let eps = env_and_endpoints(&pool, &["known", "never"]).await;
+        windows_with_software_updates(&pool, eps[0], &[]).await;
+        let (_rx, _reg) = online(&sessions, eps[0]);
+        let good = valencermm_proto::common::v1::SoftwareUpdates {
+            state: SoftwareUpdatesState::Known as i32,
+            items: vec![SoftwareUpdate {
+                id: "A.A".into(),
+                ..Default::default()
+            }],
+            collected_at: Some(ts(Utc::now())),
+            winget: None,
+        };
+        crate::ingest::software_updates(&pool, eps[0], &good)
+            .await
+            .unwrap();
+        let ask = |ep: Uuid| {
+            authed(
+                ListSoftwareUpdatesRequest {
+                    endpoint_id: ep.to_string(),
+                },
+                &token,
+            )
+        };
+        let before = client
+            .list_software_updates(ask(eps[0]))
+            .await
+            .unwrap()
+            .into_inner();
+        let now = Utc::now();
+        let compliance = compliance::load(&pool, &eps[..1], now).await.unwrap();
+
+        let failed = failed_check(WingetState::TooOld, "1.10.0");
+        crate::ingest::software_updates(&pool, eps[0], &failed)
+            .await
+            .unwrap();
+        let after = client
+            .list_software_updates(ask(eps[0]))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(after.winget, failed.winget);
+        assert_eq!(after.state, before.state);
+        assert_eq!(after.items, before.items);
+        assert_eq!(after.collected_at, before.collected_at);
+        assert_eq!(
+            compliance::load(&pool, &eps[..1], now).await.unwrap(),
+            compliance
+        );
+        let install = client
+            .install_software(authed(
+                InstallSoftwareRequest {
+                    hold: false,
+                    endpoint_id: eps[0].to_string(),
+                    ids: vec!["A.A".into()],
+                    all: false,
+                    action: 0,
+                    version: None,
+                },
+                &token,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(install.status(), SoftwareInstallStatus::Running);
+
+        // A later ordinary report clears the failure.
+        crate::ingest::software_updates(&pool, eps[0], &good)
+            .await
+            .unwrap();
+        let r = client
+            .list_software_updates(ask(eps[0]))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(r.winget.is_none());
+
+        // Never reported, with nothing known about winget and a long version.
+        let failed = failed_check(WingetState::Unspecified, &"9".repeat(100));
+        crate::ingest::software_updates(&pool, eps[1], &failed)
+            .await
+            .unwrap();
+        let r = client
+            .list_software_updates(ask(eps[1]))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(r.state(), SoftwareUpdatesState::Unspecified);
+        assert!(r.collected_at.is_none() && r.items.is_empty());
+        let winget = r.winget.unwrap();
+        assert!(winget.check_failed);
+        assert_eq!(winget.state(), WingetState::Unspecified);
+        assert_eq!(winget.version, "9".repeat(64));
     }
 
     #[sqlx::test]

@@ -313,8 +313,14 @@ impl SoftwareUpdatesSent {
         self.send(tx, crate::winget::check().await).await
     }
 
-    /// Sends `checked` unless it equals (ignoring `collected_at`) what was sent last. A failed
-    /// check (None) sends nothing and keeps the last state.
+    /// Forgets what was sent last, so the next check is sent whatever it finds. For reports
+    /// that reach the Server by another path.
+    pub async fn clear(&self) {
+        *self.0.lock().await = None;
+    }
+
+    /// Sends `checked` unless it equals (ignoring `collected_at`) what was sent last. No
+    /// report (None) sends nothing and keeps the last state.
     async fn send(
         &self,
         tx: &mpsc::Sender<AgentMessage>,
@@ -465,7 +471,7 @@ fn message(m: agent_message::Message) -> AgentMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use valencermm_proto::common::v1::{SoftwareUpdate, SoftwareUpdatesState};
+    use valencermm_proto::common::v1::{SoftwareUpdate, SoftwareUpdatesState, WingetSetup};
 
     #[test]
     fn sampler_measures_this_machine() {
@@ -514,6 +520,29 @@ mod tests {
                 nanos: 0,
             }),
         }
+    }
+
+    #[tokio::test]
+    async fn a_failed_check_is_sent_once_and_the_same_list_again_after_it() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let sent = SoftwareUpdatesSent::default();
+        let good = updates(SoftwareUpdatesState::Known, &["A"], 1);
+        let failed = SoftwareUpdates {
+            winget: Some(WingetSetup {
+                check_failed: true,
+                ..Default::default()
+            }),
+            ..updates(SoftwareUpdatesState::Unspecified, &[], 2)
+        };
+        for report in [&good, &failed, &failed, &good] {
+            assert!(sent.send(&tx, Some(report.clone())).await);
+        }
+        assert_eq!(std::iter::from_fn(|| rx.try_recv().ok()).count(), 3);
+
+        // An Install outcome carried another report, so the Server may no longer have this one.
+        sent.clear().await;
+        assert!(sent.send(&tx, Some(good)).await);
+        assert_eq!(std::iter::from_fn(|| rx.try_recv().ok()).count(), 1);
     }
 
     #[tokio::test]
