@@ -149,7 +149,7 @@ pub async fn load(
     let software: Vec<(Uuid, String, DateTime<Utc>)> = sqlx::query_as(
         "SELECT u.endpoint_id, u.winget_id, u.first_seen_at FROM software_updates u
          JOIN endpoints e ON e.id = u.endpoint_id
-         WHERE u.endpoint_id = ANY($1) AND e.software_updates_state = 2",
+         WHERE u.endpoint_id = ANY($1) AND e.software_updates_state = 2 AND u.source = 'winget'",
     )
     .bind(ids)
     .fetch_all(pool)

@@ -1,6 +1,6 @@
 # Patching
 
-Pending Updates, installing them by hand or on a schedule, keeping packages back with Holds, and Compliance. Patching works on Linux (apt, dnf) and Windows Endpoints; macOS Endpoints report no Updates.
+Pending Updates, installing them by hand or on a schedule, keeping packages back with Holds, and Compliance. Patching works on Linux (apt, dnf) and Windows Endpoints; macOS Endpoints report no Updates (their [Homebrew Software updates](software.md#software-updates-on-macos) are reported, not installed, and never count towards Behind).
 
 ## See pending Updates
 
@@ -17,7 +17,7 @@ valencermm updates list web-01      # security Updates first
 valencermm updates check web-01     # refresh package metadata and re-check now (Online only)
 ```
 
-On Windows, Check now also re-checks the Software updates ([Software](software.md)).
+On Windows, Check now also re-checks the Software updates ([Software](software.md)). On macOS it re-checks Homebrew's Software updates and says that macOS reports no Updates; on a Mac without Homebrew, or when the Homebrew check fails, it reports that the check did not work.
 
 ## Install Updates on one Endpoint
 
@@ -89,4 +89,4 @@ The Server rates each Linux and Windows Endpoint:
 
 Compliance is a column and filter on **Endpoints**, a section on each Endpoint's **Overview**, and `--compliance` on `valencermm endpoint list`. A Behind Endpoint opens a *behind* Alert. Change the thresholds with the policy (`--behind-days`, `--behind-windows`, `--stale-days`, `--software-behind-days`, or the policy form).
 
-**Software updates and Compliance.** `--software-behind-days <S|off>` (1 to 3650, or `off`, the default; the policy form's *Days a Software update may stay pending before the Endpoint is Behind*, empty is off) makes an Endpoint Behind when one of its Software updates has been listed for more than S days. The Server counts from the first report that listed the application; a newer available version of the same application does not restart the count, but an application that leaves the list and returns starts again. Applications under a winget [Hold](#hold-packages-back) do not count. Only Windows Endpoints with a known Software updates list can be Behind for this reason, and it does not depend on the **Software updates** install setting. Behind then opens the usual *behind* Alert. Updates that are listed when you upgrade the Server count from the upgrade.
+**Software updates and Compliance.** `--software-behind-days <S|off>` (1 to 3650, or `off`, the default; the policy form's *Days a Software update may stay pending before the Endpoint is Behind*, empty is off) makes an Endpoint Behind when one of its Software updates has been listed for more than S days. The Server counts from the first report that listed the application; a newer available version of the same application does not restart the count, but an application that leaves the list and returns starts again. Applications under a winget [Hold](#hold-packages-back) do not count. Only Windows Endpoints with a known Software updates list can be Behind for this reason (Homebrew's never count), and it does not depend on the **Software updates** install setting. Behind then opens the usual *behind* Alert. Updates that are listed when you upgrade the Server count from the upgrade.

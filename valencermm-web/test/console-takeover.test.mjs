@@ -240,7 +240,8 @@ test("each state is shown in words, and leaving asks only during a takeover", as
     await say({ type: "ended", reason });
     await shows(page, text);
     await shows(page, "Ended.");
-    assert.equal(await asksBeforeLeaving(page), false);
+    // The listener goes in an effect cleanup, which can run just after the text shows.
+    await until(async () => !(await asksBeforeLeaving(page)), "leaving without being asked");
   }
   // Nothing went to the computer while waiting for the person.
   assert.equal((await received()).takeover.early, 0);

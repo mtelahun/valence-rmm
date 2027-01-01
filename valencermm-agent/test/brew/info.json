@@ -1,0 +1,14 @@
+{
+  "formulae": [
+    {"name": "aws-c-auth", "full_name": "aws-c-auth", "tap": "homebrew/core"},
+    {"name": "bicep", "full_name": "azure/bicep/bicep", "tap": "azure/bicep"},
+    {"name": "docker", "full_name": "docker", "tap": "homebrew/core"},
+    {"name": "node@24", "full_name": "node@24", "tap": "homebrew/core"},
+    {"name": "tree", "full_name": "tree", "tap": "homebrew/core"}
+  ],
+  "casks": [
+    {"token": "docker", "full_token": "docker", "name": ["Docker Desktop", "Docker"], "tap": "homebrew/cask", "auto_updates": null},
+    {"token": "firefox", "full_token": "firefox", "name": ["Mozilla Firefox"], "tap": "homebrew/cask", "auto_updates": true},
+    {"token": "session-manager-plugin", "full_token": "session-manager-plugin", "name": [], "tap": "homebrew/cask", "auto_updates": false}
+  ]
+}
