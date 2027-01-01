@@ -648,21 +648,34 @@ fn access_lost_rows(t: &mut Table, endpoint_ids: &[String]) {
     }
 }
 
+/// How one Endpoint's part of `software bootstrap-winget --environment --wait` ended.
+pub enum BootstrapEnd {
+    /// Refused at the request.
+    Refused,
+    /// Accepted, and the record is the ended one.
+    Ended,
+    /// Accepted, but asking how it ended failed with this error.
+    Unknown(String),
+}
+
 /// How `software bootstrap-winget --environment --wait` ended: one row per Endpoint, and whether
-/// every accepted install succeeded and no access was lost. `rs` are the ended records; those
-/// `accepted` at the request have their id shown and decide the exit code.
+/// every accepted install succeeded and no access was lost. Accepted ones have their id shown and
+/// decide the exit code.
 pub fn render_environment_bootstrap(
-    rs: &[(SoftwareInstallRecord, bool)],
+    rs: &[(SoftwareInstallRecord, BootstrapEnd)],
     access_lost: &[String],
     json: bool,
 ) -> (String, bool) {
     let mut t = Table::new(&["Endpoint", "Outcome", "Install id"]);
-    for (r, accepted) in rs {
-        let outcome: Vec<String> = r
-            .results
-            .iter()
-            .map(|x| software_install_outcome(x, false))
-            .collect();
+    for (r, end) in rs {
+        let outcome: Vec<String> = match end {
+            BootstrapEnd::Unknown(error) => vec![format!("result unknown: {}", safe(error))],
+            _ => r
+                .results
+                .iter()
+                .map(|x| software_install_outcome(x, false))
+                .collect(),
+        };
         t.row(vec![
             safe(&r.endpoint_hostname),
             if outcome.is_empty() {
@@ -670,18 +683,19 @@ pub fn render_environment_bootstrap(
             } else {
                 outcome.join("; ").replace("\n  ", "; ")
             },
-            if *accepted {
-                r.id.clone()
-            } else {
-                String::new()
+            match end {
+                BootstrapEnd::Refused => String::new(),
+                _ => r.id.clone(),
             },
         ]);
     }
     access_lost_rows(&mut t, access_lost);
     let ok = access_lost.is_empty()
-        && rs
-            .iter()
-            .all(|(r, accepted)| !accepted || software_install_succeeded(r));
+        && rs.iter().all(|(r, end)| match end {
+            BootstrapEnd::Refused => true,
+            BootstrapEnd::Ended => software_install_succeeded(r),
+            BootstrapEnd::Unknown(_) => false,
+        });
     (t.render(json), ok)
 }
 
@@ -1158,6 +1172,7 @@ mod tests {
     #[test]
     fn install_winget_across_an_environment() {
         use valencermm_proto::common::v1::SoftwareInstallResultKind as K;
+        use BootstrapEnd::{Ended, Refused};
         use SoftwareInstallStatus as S;
         let record = |host: &str, status: S, kind: Option<K>| SoftwareInstallRecord {
             id: format!("id-{host}"),
@@ -1211,9 +1226,9 @@ mod tests {
         let history = render_software_installs(&requested, false);
         assert!(history.contains("waiting for its turn") && history.contains("Agent too old"));
 
-        let there = || (record("a", S::Finished, Some(K::AlreadyAvailable)), true);
-        let new = || (record("c", S::Finished, Some(K::Installed)), true);
-        let skipped = || (old.clone(), false);
+        let there = || (record("a", S::Finished, Some(K::AlreadyAvailable)), Ended);
+        let new = || (record("c", S::Finished, Some(K::Installed)), Ended);
+        let skipped = || (old.clone(), Refused);
         let (table, ok) = render_environment_bootstrap(&[there(), skipped(), new()], &[], false);
         assert_eq!(
             cells(&table),
@@ -1231,9 +1246,9 @@ mod tests {
         let (table, ok) = render_environment_bootstrap(
             &[
                 there(),
-                (record("d", S::Finished, Some(K::NotSupported)), true),
-                (record("e", S::Finished, Some(K::Failed)), true),
-                (record("f", S::SkippedOffline, None), true),
+                (record("d", S::Finished, Some(K::NotSupported)), Ended),
+                (record("e", S::Finished, Some(K::Failed)), Ended),
+                (record("f", S::SkippedOffline, None), Ended),
             ],
             &lost,
             false,
@@ -1256,7 +1271,7 @@ mod tests {
             record("g", S::Finished, Some(K::Cancelled)),
             record("h", S::Lost, None),
         ] {
-            assert!(!render_environment_bootstrap(&[there(), (bad, true)], &[], false).1);
+            assert!(!render_environment_bootstrap(&[there(), (bad, Ended)], &[], false).1);
         }
         assert!(!render_environment_bootstrap(&[there()], &lost, false).1);
         let (json, _) = render_environment_bootstrap(&[there()], &lost, true);

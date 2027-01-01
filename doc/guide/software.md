@@ -218,13 +218,19 @@ limits, survives a Server restart, and blocks nothing else on the Endpoint: Upda
 installs run as usual, and the Endpoint gets its turn after them. When the turn comes, an Endpoint
 that is Offline ends **skipped (offline)** (in the first 5 minutes after a Server start it waits for
 the Agent to reconnect), and one whose Agent is now too old ends **Agent too old**. If the Server
-holds no release any more, the install ends **failed**. You can
-[cancel a waiting install](#cancel-a-running-install).
+holds no release any more, the install ends **failed**. Your access is checked again as well: if you
+lost access to the Environment, or your account was disabled or deleted, before the turn came,
+nothing is sent and the install ends **failed** with "access to the Environment was lost". You can
+[cancel a waiting install](#cancel-a-running-install). Do so if an Endpoint keeps waiting behind
+another install that never ends.
 
 Without `--wait` the command prints each Endpoint's outcome, with the install id of a waiting one,
 and exits 0 once the Server handled the request, even with refusals. With `--wait` it waits until
 every accepted install ended, which can take hours in a large Environment, and then prints how each
-one ended. It exits 0 only if all of them ended installed, upgraded or already available. Endpoints
+one ended. It keeps trying while the Server cannot be reached, for example during a restart. Any
+other error, such as an expired sign-in, ends the wait for that Endpoint only: its row shows
+**result unknown** with the error and the install id, and the exit code is non-zero. Otherwise it
+exits 0 only if all of them ended installed, upgraded or already available. Endpoints
 refused at the request are shown but do not change the exit code; a loss of access makes it
 non-zero. Stopping the command does not stop the installs.
 

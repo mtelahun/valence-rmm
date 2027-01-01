@@ -22,7 +22,7 @@ use output::{
     render_software_update_groups, render_software_update_matches, render_software_updates,
     render_software_upgrade, render_software_versions, render_updates,
     required_applications_details, safe, software_install_accepted, software_install_succeeded,
-    software_install_unfinished, time, watched_services_details, Table,
+    software_install_unfinished, time, watched_services_details, BootstrapEnd, Table,
 };
 use session::{connect, server_url, Api, Saved};
 
@@ -203,8 +203,9 @@ enum AlertCmd {
 #[derive(Subcommand)]
 enum SoftwareCmd {
     /// Install winget on one Windows Endpoint, or on each one of an Environment, from the release
-    /// the Server holds (`valencermm-server winget-bundle fetch`). Windows 10 1809 or later, and Windows Server 2022 or later with a
-    /// desktop. A winget at 1.11.510 or later is left as it is. Never reboots.
+    /// the Server holds (`valencermm-server winget-bundle fetch`). Windows 10 1809 or later, and
+    /// Windows Server 2022 or later with a desktop. A winget at 1.11.510 or later is left as it is.
+    /// Never reboots.
     BootstrapWinget {
         /// Endpoint id or hostname.
         #[arg(required_unless_present = "environment")]
@@ -2088,14 +2089,10 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     );
                     return Ok(ExitCode::SUCCESS);
                 }
-                let mut ended = Vec::new();
-                for i in r.installs {
-                    ended.push(if software_install_accepted(&i) {
-                        (ended_software_install(&mut api, i.id).await?, true)
-                    } else {
-                        (i, false)
-                    });
-                }
+                let ended = follow_bootstraps(r.installs, async |id| {
+                    get_software_install(&mut api, id).await
+                })
+                .await;
                 let (table, ok) = render_environment_bootstrap(&ended, lost, json);
                 println!("{table}");
                 return Ok(if ok {
@@ -3185,23 +3182,38 @@ async fn wait_for(api: &mut Api, id: String, json: bool) -> anyhow::Result<ExitC
     }
 }
 
-/// Polls until the Software install neither waits for its turn nor runs.
-async fn ended_software_install(
-    api: &mut Api,
-    id: String,
-) -> anyhow::Result<SoftwareInstallRecord> {
-    loop {
-        let r = api
-            .client
-            .get_software_install(api.req(GetSoftwareInstallRequest { id: id.clone() }))
-            .await
-            .map_err(status)?
-            .into_inner();
-        if !software_install_unfinished(&r) {
-            return Ok(r);
+async fn get_software_install(api: &mut Api, id: String) -> Result<SoftwareInstallRecord, Status> {
+    let r = api
+        .client
+        .get_software_install(api.req(GetSoftwareInstallRequest { id }))
+        .await?;
+    Ok(r.into_inner())
+}
+
+/// Polls each accepted Install winget of an Environment until it ends, which can take hours: a
+/// Server that cannot be reached is asked again, and any other error ends only that Endpoint's
+/// polling.
+async fn follow_bootstraps(
+    installs: Vec<SoftwareInstallRecord>,
+    mut poll: impl AsyncFnMut(String) -> Result<SoftwareInstallRecord, Status>,
+) -> Vec<(SoftwareInstallRecord, BootstrapEnd)> {
+    let mut ended = Vec::new();
+    for install in installs {
+        if !software_install_accepted(&install) {
+            ended.push((install, BootstrapEnd::Refused));
+            continue;
         }
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        ended.push(loop {
+            match poll(install.id.clone()).await {
+                Ok(r) if !software_install_unfinished(&r) => break (r, BootstrapEnd::Ended),
+                Err(e) if e.code() != tonic::Code::Unavailable => {
+                    break (install, BootstrapEnd::Unknown(status(e).to_string()))
+                }
+                _ => tokio::time::sleep(Duration::from_secs(2)).await,
+            }
+        });
     }
+    ended
 }
 
 async fn wait_for_software_install(
@@ -3209,7 +3221,15 @@ async fn wait_for_software_install(
     id: String,
     json: bool,
 ) -> anyhow::Result<ExitCode> {
-    let r = ended_software_install(api, id).await?;
+    let r = loop {
+        let r = get_software_install(api, id.clone())
+            .await
+            .map_err(status)?;
+        if !software_install_unfinished(&r) {
+            break r;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    };
     println!("{}", render_software_install(&r, json));
     Ok(if software_install_succeeded(&r) {
         ExitCode::SUCCESS
@@ -4473,6 +4493,58 @@ mod tests {
         assert!(!ok(&["--match", "curl*"]));
         assert!(!ok(&["--winget-id", "Foo.Bar", "--os", "apt"]));
         assert!(!ok(&["--winget-id", "Foo.Bar", "--match", "x"]));
+    }
+
+    #[tokio::test]
+    async fn software_bootstrap_winget_wait_outlives_failed_polls() {
+        use valencermm_proto::common::v1::{SoftwareInstallResult, SoftwareInstallResultKind};
+        let record = |host: &str, status: SoftwareInstallStatus| SoftwareInstallRecord {
+            id: format!("id-{host}"),
+            endpoint_hostname: host.into(),
+            status: status as i32,
+            ..Default::default()
+        };
+        let installed = |host: &str| SoftwareInstallRecord {
+            results: vec![SoftwareInstallResult {
+                winget_id: "winget".into(),
+                kind: SoftwareInstallResultKind::Installed as i32,
+                ..Default::default()
+            }],
+            ..record(host, SoftwareInstallStatus::Finished)
+        };
+        let requested = |hosts: &[&str]| -> Vec<_> {
+            hosts
+                .iter()
+                .map(|h| record(h, SoftwareInstallStatus::Waiting))
+                .collect()
+        };
+
+        // The Server restarts.
+        let mut polls = 0;
+        let ended = follow_bootstraps(requested(&["a"]), async |_| {
+            polls += 1;
+            match polls {
+                1 => Err(Status::unavailable("restarting")),
+                _ => Ok(installed("a")),
+            }
+        })
+        .await;
+        assert_eq!(polls, 2);
+        let (table, ok) = render_environment_bootstrap(&ended, &[], false);
+        assert!(ok && table.contains("installed"), "{table}");
+
+        // One Endpoint's install can no longer be read.
+        let ended = follow_bootstraps(requested(&["a", "b", "c"]), async |id| match id.as_str() {
+            "id-b" => Err(Status::permission_denied("no access")),
+            id => Ok(installed(&id[3..])),
+        })
+        .await;
+        let (table, ok) = render_environment_bootstrap(&ended, &[], false);
+        assert!(!ok);
+        let lines: Vec<&str> = table.lines().collect();
+        assert_eq!(lines.len(), 4, "{table}");
+        assert!(lines[1].contains("installed") && lines[3].contains("installed"));
+        assert!(lines[2].contains("no access (PermissionDenied)") && lines[2].contains("id-b"));
     }
 
     #[test]
