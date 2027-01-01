@@ -1284,7 +1284,11 @@ const SOFTWARE_INSTALL_STATE: Record<number, string> = {
   [SoftwareInstallStatus.REJECTED_BUSY]: "Rejected (busy)",
   [SoftwareInstallStatus.NOTHING_TO_INSTALL]: "Nothing to install",
   [SoftwareInstallStatus.LOST]: "Lost",
+  [SoftwareInstallStatus.WAITING]: "Waiting for its turn",
+  [SoftwareInstallStatus.AGENT_TOO_OLD]: "Agent too old",
 };
+
+const unfinished = (i: SoftwareInstallRecord) => i.status === SoftwareInstallStatus.RUNNING || i.status === SoftwareInstallStatus.WAITING;
 
 const RESULT_KIND: Record<number, string> = {
   [SoftwareInstallResultKind.INSTALLED]: "installed",
@@ -1313,7 +1317,7 @@ function SoftwareInstalls({ id, reloads, installed, failed }: { id: string; relo
   const [installs, setInstalls] = useState<SoftwareInstallRecord[] | undefined>(undefined);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const active = installs?.some((i) => i.status === SoftwareInstallStatus.RUNNING) ?? false;
+  const active = installs?.some(unfinished) ?? false;
 
   useEffect(() => {
     const load = () => {
@@ -1345,12 +1349,13 @@ function SoftwareInstalls({ id, reloads, installed, failed }: { id: string; relo
     }
   }
 
-  async function cancel(installId: string, uninstall: boolean) {
-    if (!confirm(`Cancel this ${uninstall ? "uninstall" : "Software install"}? The application running now finishes first; the rest are not started.`)) return;
+  async function cancel(install: SoftwareInstallRecord) {
+    const effect = install.status === SoftwareInstallStatus.WAITING ? "It is still waiting for its turn, so nothing is installed." : "The application running now finishes first; the rest are not started.";
+    if (!confirm(`Cancel this ${install.action === SoftwareInstallAction.UNINSTALL ? "uninstall" : "Software install"}? ${effect}`)) return;
     setBusy(true);
     setError("");
     try {
-      await api.cancelSoftwareInstall({ endpointId: id, id: installId });
+      await api.cancelSoftwareInstall({ endpointId: id, id: install.id });
       installed();
     } catch (err) {
       if (needsLogin(err)) failed(err);
@@ -1416,9 +1421,9 @@ function SoftwareInstalls({ id, reloads, installed, failed }: { id: string; relo
                           {i.status === SoftwareInstallStatus.RUNNING ? "cancel requested" : i.status === SoftwareInstallStatus.LOST ? "cancel was requested" : "cancelled"} by {i.cancelledBy} at {when(i.cancelledAt)}
                         </div>
                       )}
-                      {i.status === SoftwareInstallStatus.RUNNING && i.cancelledBy === undefined && (
+                      {unfinished(i) && i.cancelledBy === undefined && (
                         <div>
-                          <button onClick={() => void cancel(i.id, i.action === SoftwareInstallAction.UNINSTALL)} disabled={busy}>Cancel</button>
+                          <button onClick={() => void cancel(i)} disabled={busy}>Cancel</button>
                         </div>
                       )}
                     </td>

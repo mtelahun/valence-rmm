@@ -6,7 +6,7 @@
   "scripts": {
     "generate": "buf generate ../valencermm-proto/proto",
     "dev": "npm run generate && vite",
-    "build": "npm run generate && tsc --noEmit && node --test test/blanking.test.mjs test/catalog.test.mjs && vite build",
+    "build": "npm run generate && tsc --noEmit && node --test test/blanking.test.mjs test/catalog.test.mjs test/software-outcomes.test.mjs && vite build",
     "test:browser": "npm run build && node --test --test-concurrency=1 test/browser.test.mjs test/console-takeover.test.mjs"
   },
   "dependencies": {
