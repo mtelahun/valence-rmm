@@ -8,6 +8,8 @@ The software list the Agent last reported: name, version, publisher, architectur
 
 The Agent does not send a list over 1 MiB (encoded), whether of installed software, Software updates or pending Updates. The Server keeps the last list, and the Agent's log names the skipped one and its size; nothing on the web page or in the CLI says so.
 
+Nor does the Server store an installed software or Software updates list of more than 20,000 entries, not even in part: it keeps the last list and logs the Endpoint and the number of entries. Nothing on the web page or in the CLI says so.
+
 **Web UI:** the Endpoint's **Software** tab, under **Installed software**, filtered by name or publisher. To search across Endpoints, go to **Software** in the top bar: type part of a package name, optionally pick an Environment, and tick **Group by version** to count Endpoints per version.
 
 **CLI:**

@@ -116,7 +116,8 @@ pub async fn pending_updates(
     tx.commit().await
 }
 
-/// At most this many installed software entries are stored per Endpoint; the rest are dropped.
+/// A longer installed software or Software updates list is not stored at all; an install outcome's
+/// results are capped at this many.
 pub const MAX_SOFTWARE_ITEMS: usize = 20_000;
 
 /// Replaces the Endpoint's installed software with a known list and records when it was
@@ -129,7 +130,14 @@ pub async fn installed_software(
     if !list.known {
         return Ok(());
     }
-    let items = &list.items[..list.items.len().min(MAX_SOFTWARE_ITEMS)];
+    let items = &list.items;
+    if items.len() > MAX_SOFTWARE_ITEMS {
+        eprintln!(
+            "endpoint {endpoint_id}: installed software list of {} entries not stored",
+            items.len()
+        );
+        return Ok(());
+    }
     let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
     let versions: Vec<&str> = items.iter().map(|i| i.version.as_str()).collect();
     let publishers: Vec<Option<&str>> = items.iter().map(|i| i.publisher.as_deref()).collect();
@@ -240,8 +248,15 @@ pub async fn software_updates<'a>(
         }
         return Ok(());
     }
+    if state == SoftwareUpdatesState::Known && list.items.len() > MAX_SOFTWARE_ITEMS {
+        eprintln!(
+            "endpoint {endpoint_id}: Software updates list of {} entries not stored",
+            list.items.len()
+        );
+        return Ok(());
+    }
     let items = if state == SoftwareUpdatesState::Known {
-        &list.items[..list.items.len().min(MAX_SOFTWARE_ITEMS)]
+        &list.items[..]
     } else {
         &[]
     };
@@ -841,19 +856,82 @@ mod tests {
     }
 
     #[sqlx::test]
-    async fn a_software_list_is_capped(pool: PgPool) {
-        let ep = endpoint(&pool).await;
-        let names: Vec<(String, String)> = (0..MAX_SOFTWARE_ITEMS + 5)
-            .map(|i| (format!("pkg{i}"), "1".to_string()))
+    async fn an_installed_software_list_over_the_limit_is_not_stored(pool: PgPool) {
+        let (ep, fresh) = (endpoint(&pool).await, endpoint(&pool).await);
+        let names: Vec<String> = (0..=MAX_SOFTWARE_ITEMS)
+            .map(|i| format!("pkg{i}"))
             .collect();
-        let refs: Vec<(&str, &str)> = names
-            .iter()
-            .map(|(n, v)| (n.as_str(), v.as_str()))
-            .collect();
-        installed_software(&pool, ep, &software(&refs))
+        let refs: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), "1")).collect();
+        installed_software(&pool, ep, &software(&refs[..MAX_SOFTWARE_ITEMS]))
             .await
             .unwrap();
-        assert_eq!(software_rows(&pool, ep).await.len(), MAX_SOFTWARE_ITEMS);
+        let rows = software_rows(&pool, ep).await;
+        assert_eq!(rows.len(), MAX_SOFTWARE_ITEMS);
+        let reported = software_reported_at(&pool, ep).await;
+        let over: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), "2")).collect();
+        for e in [ep, fresh] {
+            installed_software(&pool, e, &software(&over))
+                .await
+                .unwrap();
+        }
+        assert_eq!(software_rows(&pool, ep).await, rows);
+        assert_eq!(software_reported_at(&pool, ep).await, reported);
+        assert!(software_rows(&pool, fresh).await.is_empty());
+        assert_eq!(software_reported_at(&pool, fresh).await, None);
+    }
+
+    #[sqlx::test]
+    async fn a_software_updates_list_over_the_limit_is_not_stored(pool: PgPool) {
+        let (ep, fresh) = (endpoint(&pool).await, endpoint(&pool).await);
+        let ids: Vec<String> = (0..MAX_SOFTWARE_ITEMS * 2 + 1)
+            .map(|i| format!("A.{i}"))
+            .collect();
+        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let (first, over) = refs.split_at(MAX_SOFTWARE_ITEMS);
+        let setup = |version: &str| {
+            Some(WingetSetup {
+                state: WingetState::NewEnough as i32,
+                version: version.into(),
+                ..Default::default()
+            })
+        };
+        let stored = |ep: Uuid| {
+            let pool = pool.clone();
+            async move {
+                let rows: Vec<(String, DateTime<Utc>)> = sqlx::query_as(
+                    "SELECT winget_id, first_seen_at FROM software_updates
+                     WHERE endpoint_id = $1 ORDER BY winget_id",
+                )
+                .bind(ep)
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+                let winget: Option<Vec<u8>> =
+                    sqlx::query_scalar("SELECT winget_setup FROM endpoints WHERE id = $1")
+                        .bind(ep)
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap();
+                (rows, updates_state(&pool, ep).await, winget)
+            }
+        };
+        let mut list = updates(SoftwareUpdatesState::Known, first);
+        list.winget = setup("1.0");
+        software_updates(&pool, ep, &list).await.unwrap();
+        let before = stored(ep).await;
+        assert_eq!(before.0.len(), MAX_SOFTWARE_ITEMS);
+
+        let mut list = updates(SoftwareUpdatesState::Known, over);
+        list.winget = setup("2.0");
+        list.collected_at = Some(prost_types::Timestamp {
+            seconds: 1_800_000_000,
+            nanos: 0,
+        });
+        for e in [ep, fresh] {
+            software_updates(&pool, e, &list).await.unwrap();
+        }
+        assert_eq!(stored(ep).await, before);
+        assert_eq!(stored(fresh).await, (vec![], (None, None), None));
     }
 
     fn security_list(updates: &[(&str, &str, bool)]) -> PendingUpdates {
