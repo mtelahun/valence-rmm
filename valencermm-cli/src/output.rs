@@ -456,6 +456,8 @@ pub fn software_install_status_text(status: i32) -> &'static str {
         Ok(SoftwareInstallStatus::RejectedBusy) => "rejected (busy)",
         Ok(SoftwareInstallStatus::NothingToInstall) => "nothing to install",
         Ok(SoftwareInstallStatus::Lost) => "lost",
+        Ok(SoftwareInstallStatus::Waiting) => "waiting for its turn",
+        Ok(SoftwareInstallStatus::AgentTooOld) => "Agent too old",
         _ => "unknown",
     }
 }
@@ -463,6 +465,14 @@ pub fn software_install_status_text(status: i32) -> &'static str {
 /// One application's result; a failed or removed one carries the HRESULT, a failed Linux one the
 /// last error lines. On Linux (`linux`) an already installed package is not "up to date".
 pub fn software_install_result_text(r: &SoftwareInstallResult, linux: bool) -> String {
+    format!(
+        "{}: {}",
+        safe(&r.winget_id),
+        software_install_outcome(r, linux)
+    )
+}
+
+fn software_install_outcome(r: &SoftwareInstallResult, linux: bool) -> String {
     let hresult = r.hresult.map(|h| format!(" (HRESULT 0x{:08X})", h as u32));
     let kind = match SoftwareInstallResultKind::try_from(r.kind) {
         Ok(SoftwareInstallResultKind::Installed) => "installed",
@@ -498,19 +508,20 @@ pub fn software_install_result_text(r: &SoftwareInstallResult, linux: bool) -> S
         .lines()
         .map(|l| format!("\n  {}", safe(l)))
         .collect();
-    format!(
-        "{}: {kind}{}{reboot}{tail}",
-        safe(&r.winget_id),
-        hresult.unwrap_or_default()
+    format!("{kind}{}{reboot}{tail}", hresult.unwrap_or_default())
+}
+
+/// Whether the install still runs or waits for its turn.
+pub fn software_install_unfinished(r: &SoftwareInstallRecord) -> bool {
+    matches!(
+        SoftwareInstallStatus::try_from(r.status),
+        Ok(SoftwareInstallStatus::Running | SoftwareInstallStatus::Waiting)
     )
 }
 
-/// Whether the Server accepted the request, so that it runs or ran.
+/// Whether the Server accepted the request, so that it runs, ran or waits for its turn.
 pub fn software_install_accepted(r: &SoftwareInstallRecord) -> bool {
-    matches!(
-        SoftwareInstallStatus::try_from(r.status),
-        Ok(SoftwareInstallStatus::Running | SoftwareInstallStatus::Finished)
-    )
+    software_install_unfinished(r) || r.status == SoftwareInstallStatus::Finished as i32
 }
 
 /// Whether the record is not an uninstall: a Server from before uninstall existed ignores the
@@ -593,16 +604,17 @@ pub fn render_software_install(r: &SoftwareInstallRecord, json: bool) -> String 
     details(&fields, json)
 }
 
-/// One row per Endpoint: its outcome, and the install id when one started. The `refused`
-/// Endpoints, known only by id, come last.
+/// One row per Endpoint: its outcome, and the install id when one started or waits. The `refused`
+/// and `access_lost` Endpoints, known only by id, come last.
 pub fn render_environment_software_installs(
     rs: &[SoftwareInstallRecord],
     refused: &[String],
+    access_lost: &[String],
     json: bool,
 ) -> String {
     let mut t = Table::new(&["Endpoint", "Outcome", "Install id"]);
     for r in rs {
-        let started = r.status == SoftwareInstallStatus::Running as i32;
+        let started = software_install_unfinished(r);
         t.row(vec![
             safe(&r.endpoint_hostname),
             match SoftwareInstallStatus::try_from(r.status) {
@@ -622,7 +634,55 @@ pub fn render_environment_software_installs(
             String::new(),
         ]);
     }
+    access_lost_rows(&mut t, access_lost);
     t.render(json)
+}
+
+fn access_lost_rows(t: &mut Table, endpoint_ids: &[String]) {
+    for id in endpoint_ids {
+        t.row(vec![
+            safe(id),
+            "access to the Environment was lost".into(),
+            String::new(),
+        ]);
+    }
+}
+
+/// How `software bootstrap-winget --environment --wait` ended: one row per Endpoint, and whether
+/// every accepted install succeeded and no access was lost. `rs` are the ended records; those
+/// `accepted` at the request have their id shown and decide the exit code.
+pub fn render_environment_bootstrap(
+    rs: &[(SoftwareInstallRecord, bool)],
+    access_lost: &[String],
+    json: bool,
+) -> (String, bool) {
+    let mut t = Table::new(&["Endpoint", "Outcome", "Install id"]);
+    for (r, accepted) in rs {
+        let outcome: Vec<String> = r
+            .results
+            .iter()
+            .map(|x| software_install_outcome(x, false))
+            .collect();
+        t.row(vec![
+            safe(&r.endpoint_hostname),
+            if outcome.is_empty() {
+                software_install_status_text(r.status).into()
+            } else {
+                outcome.join("; ").replace("\n  ", "; ")
+            },
+            if *accepted {
+                r.id.clone()
+            } else {
+                String::new()
+            },
+        ]);
+    }
+    access_lost_rows(&mut t, access_lost);
+    let ok = access_lost.is_empty()
+        && rs
+            .iter()
+            .all(|(r, accepted)| !accepted || software_install_succeeded(r));
+    (t.render(json), ok)
 }
 
 /// The outcomes of `software install --upgrade`.
@@ -630,7 +690,7 @@ pub fn render_software_upgrade(winget_id: &str, r: &UpgradeSoftwareResponse, jso
     if !json && r.installs.is_empty() && r.refused_endpoint_ids.is_empty() {
         return format!("No Endpoint in reach lists {winget_id} as a Software update.");
     }
-    render_environment_software_installs(&r.installs, &r.refused_endpoint_ids, json)
+    render_environment_software_installs(&r.installs, &r.refused_endpoint_ids, &[], json)
 }
 
 /// The history, newest first as given.
@@ -1096,6 +1156,115 @@ mod tests {
     }
 
     #[test]
+    fn install_winget_across_an_environment() {
+        use valencermm_proto::common::v1::SoftwareInstallResultKind as K;
+        use SoftwareInstallStatus as S;
+        let record = |host: &str, status: S, kind: Option<K>| SoftwareInstallRecord {
+            id: format!("id-{host}"),
+            endpoint_hostname: host.into(),
+            status: status as i32,
+            action: SoftwareInstallAction::BootstrapWinget as i32,
+            results: kind
+                .map(|k| SoftwareInstallResult {
+                    winget_id: "winget".into(),
+                    kind: k as i32,
+                    error_tail: if k == K::Failed { "one\ntwo" } else { "" }.into(),
+                    ..Default::default()
+                })
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        };
+        let cells = |table: &str| -> Vec<Vec<String>> {
+            table
+                .lines()
+                .skip(1)
+                .map(|l| {
+                    l.split("  ")
+                        .map(str::trim)
+                        .filter(|c| !c.is_empty())
+                        .map(String::from)
+                        .collect()
+                })
+                .collect()
+        };
+        let lost = ["ep-9".to_string()];
+
+        let waiting = record("a", S::Waiting, None);
+        assert!(software_install_accepted(&waiting) && software_install_unfinished(&waiting));
+        let old = record("b", S::AgentTooOld, None);
+        assert!(!software_install_accepted(&old) && !software_install_unfinished(&old));
+        let requested = [waiting, old.clone()];
+        assert_eq!(
+            cells(&render_environment_software_installs(
+                &requested,
+                &[],
+                &lost,
+                false
+            )),
+            [
+                vec!["a", "waiting for its turn", "id-a"],
+                vec!["b", "Agent too old"],
+                vec!["ep-9", "access to the Environment was lost"],
+            ]
+        );
+        let history = render_software_installs(&requested, false);
+        assert!(history.contains("waiting for its turn") && history.contains("Agent too old"));
+
+        let there = || (record("a", S::Finished, Some(K::AlreadyAvailable)), true);
+        let new = || (record("c", S::Finished, Some(K::Installed)), true);
+        let skipped = || (old.clone(), false);
+        let (table, ok) = render_environment_bootstrap(&[there(), skipped(), new()], &[], false);
+        assert_eq!(
+            cells(&table),
+            [
+                vec!["a", "already available", "id-a"],
+                vec!["b", "Agent too old"],
+                vec!["c", "installed", "id-c"],
+            ]
+        );
+        assert!(ok);
+        // Nothing accepted, or no Endpoints.
+        assert!(render_environment_bootstrap(&[skipped()], &[], false).1);
+        assert!(render_environment_bootstrap(&[], &[], false).1);
+
+        let (table, ok) = render_environment_bootstrap(
+            &[
+                there(),
+                (record("d", S::Finished, Some(K::NotSupported)), true),
+                (record("e", S::Finished, Some(K::Failed)), true),
+                (record("f", S::SkippedOffline, None), true),
+            ],
+            &lost,
+            false,
+        );
+        assert_eq!(
+            cells(&table),
+            [
+                vec!["a", "already available", "id-a"],
+                vec!["d", "not supported on this Windows version", "id-d"],
+                vec!["e", "failed; one; two", "id-e"],
+                vec!["f", "skipped (offline)", "id-f"],
+                vec!["ep-9", "access to the Environment was lost"],
+            ]
+        );
+        assert!(!ok);
+        for bad in [
+            record("d", S::Finished, Some(K::NotSupported)),
+            record("e", S::Finished, Some(K::Failed)),
+            record("f", S::SkippedOffline, None),
+            record("g", S::Finished, Some(K::Cancelled)),
+            record("h", S::Lost, None),
+        ] {
+            assert!(!render_environment_bootstrap(&[there(), (bad, true)], &[], false).1);
+        }
+        assert!(!render_environment_bootstrap(&[there()], &lost, false).1);
+        let (json, _) = render_environment_bootstrap(&[there()], &lost, true);
+        let json: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(json.as_array().map(Vec::len), Some(2));
+    }
+
+    #[test]
     fn software_install_wait_decision_and_text() {
         use valencermm_proto::common::v1::SoftwareInstallResultKind as K;
         let record = |status: SoftwareInstallStatus, kinds: &[K]| SoftwareInstallRecord {
@@ -1196,7 +1365,7 @@ mod tests {
         started.endpoint_hostname = "web-01".into();
         let mut busy = record(S::RejectedBusy, &[]);
         busy.endpoint_hostname = "web-02".into();
-        let table = render_environment_software_installs(&[started, busy], &[], false);
+        let table = render_environment_software_installs(&[started, busy], &[], &[], false);
         let lines: Vec<&str> = table.lines().collect();
         assert_eq!(lines.len(), 3, "{table}");
         assert!(lines[0].contains("Endpoint") && lines[0].contains("Install id"));
@@ -1212,7 +1381,7 @@ mod tests {
         let mut refused = record(S::NotAvailable, &[]);
         refused.action = SoftwareInstallAction::Uninstall as i32;
         refused.endpoint_hostname = "web-02".into();
-        let table = render_environment_software_installs(&[started, refused], &[], false);
+        let table = render_environment_software_installs(&[started, refused], &[], &[], false);
         let lines: Vec<&str> = table.lines().collect();
         assert!(
             lines[1].contains("started") && lines[1].contains("u-1"),
