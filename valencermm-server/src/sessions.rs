@@ -141,7 +141,7 @@ impl Sessions {
                 started: Utc::now(),
             },
         );
-        self.end_catalog_searches(endpoint_id);
+        self.end_waiting_requests(endpoint_id);
         drop(live);
         if let Some(old) = old {
             // notify_one stores a permit, so the old Session sees it even if not yet waiting.
@@ -234,14 +234,18 @@ impl Sessions {
         endpoint_id: Uuid,
         wait: Duration,
     ) -> Result<Vec<ProcessInfo>, LiveError> {
-        let outbound = self.sender(endpoint_id).ok_or(LiveError::Offline)?;
         let request_id = Uuid::now_v7().to_string();
         let key = (endpoint_id, request_id.clone());
         let (tx, rx) = oneshot::channel();
-        self.pending_process_lists
-            .lock()
-            .unwrap()
-            .insert(key.clone(), tx);
+        let outbound = {
+            let live = self.live.lock().unwrap();
+            let handle = live.get(&endpoint_id).ok_or(LiveError::Offline)?;
+            self.pending_process_lists
+                .lock()
+                .unwrap()
+                .insert(key.clone(), tx);
+            handle.outbound.clone()
+        };
         let _slot = Slot {
             map: &self.pending_process_lists,
             key,
@@ -256,7 +260,9 @@ impl Sessions {
             Err(_) => Err(LiveError::Offline),
             Ok(()) => match tokio::time::timeout(wait, rx).await {
                 Ok(Ok(processes)) => Ok(processes),
-                Ok(Err(_)) | Err(_) => Err(LiveError::Timeout),
+                // The sender was dropped: the Session ended.
+                Ok(Err(_)) => Err(LiveError::Offline),
+                Err(_) => Err(LiveError::Timeout),
             },
         }
     }
@@ -326,14 +332,18 @@ impl Sessions {
         endpoint_id: Uuid,
         wait: Duration,
     ) -> Result<bool, LiveError> {
-        let outbound = self.sender(endpoint_id).ok_or(LiveError::Offline)?;
         let request_id = Uuid::now_v7().to_string();
         let key = (endpoint_id, request_id.clone());
         let (tx, rx) = oneshot::channel();
-        self.pending_update_checks
-            .lock()
-            .unwrap()
-            .insert(key.clone(), tx);
+        let outbound = {
+            let live = self.live.lock().unwrap();
+            let handle = live.get(&endpoint_id).ok_or(LiveError::Offline)?;
+            self.pending_update_checks
+                .lock()
+                .unwrap()
+                .insert(key.clone(), tx);
+            handle.outbound.clone()
+        };
         let _slot = Slot {
             map: &self.pending_update_checks,
             key,
@@ -348,7 +358,9 @@ impl Sessions {
             Err(_) => Err(LiveError::Offline),
             Ok(()) => match tokio::time::timeout(wait, rx).await {
                 Ok(Ok(ok)) => Ok(ok),
-                Ok(Err(_)) | Err(_) => Err(LiveError::Timeout),
+                // The sender was dropped: the Session ended.
+                Ok(Err(_)) => Err(LiveError::Offline),
+                Err(_) => Err(LiveError::Timeout),
             },
         }
     }
@@ -366,14 +378,22 @@ impl Sessions {
         let mut live = self.live.lock().unwrap();
         if live.get(&endpoint_id).is_some_and(|h| h.id == session_id) {
             live.remove(&endpoint_id);
-            self.end_catalog_searches(endpoint_id);
+            self.end_waiting_requests(endpoint_id);
         }
     }
 
-    /// Drops the waiting searches of an Endpoint whose Session ended: no reply can come. Called
-    /// with `live` locked, so a search is never added between the two.
-    fn end_catalog_searches(&self, endpoint_id: Uuid) {
+    /// Drops the waiting requests of an Endpoint whose Session ended: no reply can come. Called
+    /// with `live` locked, so a request is never added between the two.
+    fn end_waiting_requests(&self, endpoint_id: Uuid) {
+        self.pending_process_lists
+            .lock()
+            .unwrap()
+            .retain(|(id, _), _| *id != endpoint_id);
         self.pending_catalog_searches
+            .lock()
+            .unwrap()
+            .retain(|(id, _), _| *id != endpoint_id);
+        self.pending_update_checks
             .lock()
             .unwrap()
             .retain(|(id, _), _| *id != endpoint_id);
@@ -420,7 +440,11 @@ impl Sessions {
     pub fn disconnect(&self, endpoint_id: Uuid) {
         self.remote_control.end_all(endpoint_id);
         self.not_taking.lock().unwrap().remove(&endpoint_id);
-        if let Some(old) = self.live.lock().unwrap().remove(&endpoint_id) {
+        let mut live = self.live.lock().unwrap();
+        let old = live.remove(&endpoint_id);
+        self.end_waiting_requests(endpoint_id);
+        drop(live);
+        if let Some(old) = old {
             old.close.notify_one();
         }
     }
@@ -528,6 +552,119 @@ mod tests {
                 .unwrap_or_else(|_| panic!("still waiting, reconnect: {reconnect}"));
             assert_eq!(ended.unwrap(), Err(LiveError::Offline));
         }
+    }
+
+    /// A waiting process list and update check: each request's task and its id.
+    struct Waiting {
+        list: tokio::task::JoinHandle<Result<Vec<ProcessInfo>, LiveError>>,
+        list_id: String,
+        check: tokio::task::JoinHandle<Result<bool, LiveError>>,
+        check_id: String,
+    }
+
+    /// A process list and an update check, both received by the Agent and waiting for its reply.
+    async fn waiting(
+        sessions: &Arc<Sessions>,
+        ep: Uuid,
+        rx: &mut mpsc::Receiver<Result<ServerMessage, Status>>,
+    ) -> Waiting {
+        let long = Duration::from_secs(60);
+        let s = sessions.clone();
+        let list = tokio::spawn(async move { s.request_process_list(ep, long).await });
+        let list_id = match rx.recv().await.unwrap().unwrap().message {
+            Some(server_message::Message::ProcessListRequest(r)) => r.request_id,
+            other => panic!("expected a process list request, got {other:?}"),
+        };
+        let s = sessions.clone();
+        let check = tokio::spawn(async move { s.request_check_updates(ep, long).await });
+        let check_id = match rx.recv().await.unwrap().unwrap().message {
+            Some(server_message::Message::CheckUpdatesRequest(r)) => r.request_id,
+            other => panic!("expected an update check request, got {other:?}"),
+        };
+        Waiting {
+            list,
+            list_id,
+            check,
+            check_id,
+        }
+    }
+
+    /// Answers both waiting requests and checks that the replies arrive.
+    async fn answer(sessions: &Sessions, ep: Uuid, waiting: Waiting) {
+        sessions.complete_process_list(
+            ep,
+            ProcessList {
+                request_id: waiting.list_id,
+                processes: Vec::new(),
+            },
+        );
+        sessions.complete_check_updates(
+            ep,
+            CheckUpdatesDone {
+                request_id: waiting.check_id,
+                ok: true,
+            },
+        );
+        assert_eq!(waiting.list.await.unwrap(), Ok(Vec::new()));
+        assert_eq!(waiting.check.await.unwrap(), Ok(true));
+    }
+
+    #[tokio::test]
+    async fn a_process_list_and_an_update_check_end_when_their_session_does() {
+        for end in ["remove", "register", "disconnect"] {
+            let sessions = Arc::new(Sessions::default());
+            let ep = Uuid::now_v7();
+            let (tx, mut rx) = mpsc::channel(4);
+            let reg = sessions.register(ep, tx, 13);
+            let Waiting { list, check, .. } = waiting(&sessions, ep, &mut rx).await;
+            let (new, _new_rx) = mpsc::channel(4);
+            match end {
+                "remove" => sessions.remove(ep, reg.id),
+                "register" => drop(sessions.register(ep, new, 13)),
+                _ => sessions.disconnect(ep),
+            }
+            let outer = Duration::from_secs(1);
+            let list = tokio::time::timeout(outer, list)
+                .await
+                .unwrap_or_else(|_| panic!("process list still waiting after {end}"));
+            assert_eq!(list.unwrap(), Err(LiveError::Offline), "{end}");
+            let check = tokio::time::timeout(outer, check)
+                .await
+                .unwrap_or_else(|_| panic!("update check still waiting after {end}"));
+            assert_eq!(check.unwrap(), Err(LiveError::Offline), "{end}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_old_sessions_removal_leaves_requests_on_the_new_one_waiting() {
+        let sessions = Arc::new(Sessions::default());
+        let ep = Uuid::now_v7();
+        let (tx, _rx) = mpsc::channel(4);
+        let old = sessions.register(ep, tx, 13);
+        let (new, mut new_rx) = mpsc::channel(4);
+        let _reg = sessions.register(ep, new, 13);
+        let requests = waiting(&sessions, ep, &mut new_rx).await;
+        sessions.remove(ep, old.id);
+        answer(&sessions, ep, requests).await;
+    }
+
+    #[tokio::test]
+    async fn ending_one_endpoints_session_leaves_another_endpoints_requests_waiting() {
+        let sessions = Arc::new(Sessions::default());
+        let (ep, other) = (Uuid::now_v7(), Uuid::now_v7());
+        let (other_tx, mut other_rx) = mpsc::channel(4);
+        let _other = sessions.register(other, other_tx, 13);
+        let requests = waiting(&sessions, other, &mut other_rx).await;
+        let (tx, _rx) = mpsc::channel(4);
+        let reg = sessions.register(ep, tx, 13);
+        let (new, _new_rx) = mpsc::channel(4);
+        let _new = sessions.register(ep, new, 13);
+        sessions.remove(ep, reg.id);
+        sessions.disconnect(ep);
+        let (tx, _rx) = mpsc::channel(4);
+        let reg = sessions.register(ep, tx, 13);
+        sessions.remove(ep, reg.id);
+        answer(&sessions, other, requests).await;
     }
 
     #[tokio::test]
