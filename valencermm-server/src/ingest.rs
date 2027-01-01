@@ -857,8 +857,9 @@ mod tests {
         let rows = software_rows(&pool, ep).await;
         assert_eq!(rows.len(), MAX_SOFTWARE_ITEMS);
         let reported = software_reported_at(&pool, ep).await;
+        let over: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), "2")).collect();
         for e in [ep, fresh] {
-            installed_software(&pool, e, &software(&refs))
+            installed_software(&pool, e, &software(&over))
                 .await
                 .unwrap();
         }

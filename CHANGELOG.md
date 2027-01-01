@@ -49,7 +49,8 @@
 ### Fixed
 
 - The Server no longer stores the first 20,000 entries of a longer installed software or Software
-  updates list as if they were the whole list: it keeps the last list and logs one line.
+  updates list as if they were the whole list: it keeps the last list and logs one line. No Agent
+  update is needed.
 - A software or Update list too large for the Server no longer ends the Session again and again,
   taking the Endpoint Offline: the Agent does not send a list over 1 MiB, and the Server keeps the
   last one. Endpoints get this once their Agent is updated.
