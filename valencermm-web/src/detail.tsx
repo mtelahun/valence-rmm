@@ -2,10 +2,11 @@ import { Fragment, type ComponentChildren } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { timestampDate, timestampFromDate, type Timestamp } from "@bufbuild/protobuf/wkt";
 import { Interpreter, RebootPolicy, RebootRequired, RequiredApplicationState, ServiceStatus, SoftwareInstallAction, SoftwareInstallResultKind, SoftwareUpdatesState, UpdateResultStatus, UpdateSelection, type ProcessInfo, type Sample, type SoftwareInstallResult, type SoftwareItem } from "./gen/valencermm/common/v1/common_pb";
-import { AgentUpdateStatus, BehindReason, CommandStatus, ComplianceState, ConsoleTakeoverState, HoldOs, PrivateDesktopState, RemoteShellState, ScheduledRunState, SoftwareInstallStatus, UpdateInstallRebootState, UpdateInstallStatus, type AgentRelease, type CommandRecord, type Endpoint, type Environment, type Hold, type ScheduledWindow, type ListPendingUpdatesResponse, type ListSoftwareUpdatesResponse, type SearchSoftwareCatalogResponse, type SoftwareInstallRecord, type UpdateInstallRecord } from "./gen/valencermm/operator/v1/operator_pb";
+import { AgentUpdateStatus, BehindReason, CommandStatus, ComplianceState, ConsoleTakeoverState, HoldOs, PrivateDesktopState, RemoteShellState, ScheduledRunState, SoftwareInstallStatus, UpdateInstallRebootState, UpdateInstallStatus, type AgentRelease, type CommandRecord, type Endpoint, type Environment, type Hold, type ScheduledWindow, type ListPendingUpdatesResponse, type ListSoftwareUpdatesResponse, type SearchSoftwareCatalogResponse, type SoftwareInstallRecord, type TooLargeList, type UpdateInstallRecord } from "./gen/valencermm/operator/v1/operator_pb";
 import { all, api, COMPLIANCE_LABELS, message, needsLogin, PERCENT_ERROR, SCHEDULED_RUN_LABELS, THRESHOLD_ERROR, thresholdMinutes, thresholdPercent, when } from "./api";
 import { pickPackage } from "./catalog";
 import { wingetConfirmText, wingetDisabledReason, wingetFinished, wingetNote, wingetRefused } from "./winget";
+import { tooLargeText } from "./too-large";
 
 // British: "a, b and c", without a comma before the "and".
 const LIST = new Intl.ListFormat("en-GB");
@@ -377,7 +378,9 @@ function Updates({ endpoint, failed }: { endpoint: Endpoint; failed: (e: unknown
         </p>
       )}
       {!result && <p class="muted">Loading…</p>}
-      {result && (
+      {result?.tooLarge && <p class="muted">{tooLargeText(result.tooLarge.limit, result.refreshedAt ? when(result.refreshedAt) : result.updates.length > 0 ? "an earlier check" : undefined)}</p>}
+      {/* With no earlier list, nothing may claim that it is empty. */}
+      {result && (!result.tooLarge || result.refreshedAt || result.updates.length > 0) && (
         <>
           <p class="muted">{result.refreshedAt ? `Update lists refreshed ${ago(result.refreshedAt)}` : "Update lists unknown"}</p>
           {result.updates.length === 0 ? (
@@ -1000,7 +1003,7 @@ function SoftwareUpdates({ id, linux, macos, result, winget, idle, required, rel
   const removalIds = removals.split(/[\s,]+/).filter(Boolean);
 
   // A Linux Endpoint needs no Software updates state: it has no panel, only the two forms.
-  if (!linux && (!result || (result.state === SoftwareUpdatesState.UNSPECIFIED && !winget))) {
+  if (!linux && (!result || (result.state === SoftwareUpdatesState.UNSPECIFIED && !winget && !result.tooLarge))) {
     return null; // Loading, or not reported yet.
   }
   const known = linux || result?.state === SoftwareUpdatesState.KNOWN;
@@ -1014,8 +1017,9 @@ function SoftwareUpdates({ id, linux, macos, result, winget, idle, required, rel
           Install and uninstall packages by name; upgrades are Updates; see <a href={`#/endpoints/${id}/patching`}>Patching</a>.
         </p>
       )}
-      {macos && result?.state === SoftwareUpdatesState.NOT_AVAILABLE && <p class="muted">Homebrew not available on this Endpoint</p>}
+      {macos && result?.state === SoftwareUpdatesState.NOT_AVAILABLE && !result.tooLarge && <p class="muted">Homebrew not available on this Endpoint</p>}
       {!linux && winget}
+      {!linux && result?.tooLarge && <p class="muted">{tooLargeText(result.tooLarge.limit, known ? when(result.collectedAt) : undefined)}</p>}
       {!linux && result && known && result.items.length === 0 && <p class="muted">No Software updates, as reported {ago(result.collectedAt!)}.</p>}
       {!linux && result && known && result.items.length > 0 && (
         <>
@@ -1527,7 +1531,7 @@ function Software({ endpoint, setEndpoint, windows, idle, failed }: { endpoint: 
   const linux = endpoint.inventory?.os?.family === "linux";
   const macos = endpoint.inventory?.os?.family === "macos";
   const [required, setRequired] = useState<string[]>([]); // The Environment's Required applications, for the uninstall warning.
-  const [result, setResult] = useState<{ items: SoftwareItem[]; at: Timestamp | undefined } | undefined>(undefined);
+  const [result, setResult] = useState<{ items: SoftwareItem[]; at: Timestamp | undefined; tooLarge: TooLargeList | undefined } | undefined>(undefined);
   const [filter, setFilter] = useState("");
   const [updates, setUpdates] = useState<ListSoftwareUpdatesResponse | undefined>(undefined);
   const [updateLoads, setUpdateLoads] = useState(0); // Bumped after a Check now to reload the list.
@@ -1557,12 +1561,12 @@ function Software({ endpoint, setEndpoint, windows, idle, failed }: { endpoint: 
     api
       .listInstalledSoftware({ endpointId: id })
       .then((r) => {
-        setResult({ items: r.items, at: r.reportedAt });
+        setResult({ items: r.items, at: r.reportedAt, tooLarge: r.tooLarge });
       })
       .catch(failed);
   }, [id]);
 
-  const note = windows ? wingetNote(updates?.winget, updates?.state === SoftwareUpdatesState.NOT_AVAILABLE) : undefined;
+  const note = windows ? wingetNote(updates?.winget, updates?.state === SoftwareUpdatesState.NOT_AVAILABLE && !updates.tooLarge) : undefined;
 
   function installsLoaded(installs: SoftwareInstallRecord[]) {
     setSoftwareRunning(installs.some((i) => i.status === SoftwareInstallStatus.RUNNING));
@@ -1598,7 +1602,8 @@ function Software({ endpoint, setEndpoint, windows, idle, failed }: { endpoint: 
         )}
       </div>
       {!result && <p class="muted">Loading…</p>}
-      {result && !result.at && <p class="muted">The Agent hasn't reported its installed software yet.</p>}
+      {result?.tooLarge && <p class="muted">{tooLargeText(result.tooLarge.limit, result.at && when(result.at))}</p>}
+      {result && !result.at && !result.tooLarge && <p class="muted">The Agent hasn't reported its installed software yet.</p>}
       {result?.at && (
         <>
           <p class="muted">
