@@ -339,12 +339,21 @@ pub fn render_software_versions(versions: &[VersionCount], json: bool) -> String
     t.render(json)
 }
 
+/// The search tables' id column. Its JSON key stays `winget_id`, for what already reads it.
+fn id_heading(json: bool) -> &'static str {
+    if json {
+        "winget id"
+    } else {
+        "id"
+    }
+}
+
 /// Software update search results, one row per Endpoint and application.
 pub fn render_software_update_matches(matches: &[SoftwareUpdateMatch], json: bool) -> String {
     let mut t = Table::new(&[
         "hostname",
         "environment",
-        "winget id",
+        id_heading(json),
         "name",
         "installed -> available",
         "reported",
@@ -364,7 +373,7 @@ pub fn render_software_update_matches(matches: &[SoftwareUpdateMatch], json: boo
 
 /// Software update search results per application, in API order.
 pub fn render_software_update_groups(groups: &[SoftwareUpdateGroup], json: bool) -> String {
-    let mut t = Table::new(&["winget id", "name", "endpoints", "available"]);
+    let mut t = Table::new(&[id_heading(json), "name", "endpoints", "available"]);
     for g in groups {
         t.row(vec![
             safe(&g.winget_id),
@@ -378,7 +387,7 @@ pub fn render_software_update_groups(groups: &[SoftwareUpdateGroup], json: bool)
 
 /// The note after a Software update search about Endpoints it could not cover.
 pub fn left_out_line(n: u32) -> String {
-    format!("{n} Endpoint(s) left out: no known Software updates list (not Windows, no winget, or never reported).")
+    format!("{n} Endpoint(s) left out: no known Software updates list (no winget or Homebrew, or never reported).")
 }
 
 /// What a winget catalog search found on an Endpoint.
@@ -408,11 +417,23 @@ pub fn render_catalog(r: &SearchSoftwareCatalogResponse, json: bool) -> String {
     out
 }
 
-/// The Software updates winget reported; a never-reported list or an Endpoint without winget
-/// says so.
+/// What a Check now on a macOS Endpoint found: the Server's Update counts are not of anything
+/// checked there.
+pub fn render_macos_check(json: bool) -> String {
+    let done = "Check done. macOS reports no Updates.";
+    if json {
+        serde_json::json!({ "result": done }).to_string()
+    } else {
+        done.into()
+    }
+}
+
+/// The Software updates winget or, on macOS, Homebrew reported; a never-reported list or an
+/// Endpoint without either says so.
 pub fn render_software_updates(
     r: &ListSoftwareUpdatesResponse,
     endpoint: &str,
+    macos: bool,
     json: bool,
 ) -> String {
     let mut t = Table::new(&["id", "name", "installed", "available"]);
@@ -448,6 +469,9 @@ pub fn render_software_updates(
     let list = match state {
         SoftwareUpdatesState::Unspecified => {
             "The Agent has never reported Software updates.".into()
+        }
+        SoftwareUpdatesState::NotAvailable if macos => {
+            "Homebrew not available on this Endpoint.".into()
         }
         SoftwareUpdatesState::NotAvailable => "winget is not available on this Endpoint.".into(),
         SoftwareUpdatesState::Known if r.items.is_empty() => "No Software updates.".into(),
@@ -1066,6 +1090,7 @@ mod tests {
             name: "Git".into(),
             installed: "2.9".into(),
             available: "2.10".into(),
+            source: "winget".into(),
             ..Default::default()
         }];
         let t = render_software_update_matches(&m, false);
@@ -1082,13 +1107,18 @@ mod tests {
             endpoint_count: 3,
             newest_available: "2.10".into(),
             endpoint_ids: Vec::new(),
+            source: "winget".into(),
         }];
         let t = render_software_update_groups(&g, false);
         let row: Vec<_> = t.lines().nth(1).unwrap().split_whitespace().collect();
         assert_eq!(row, ["Git.Git", "Git", "3", "2.10"]);
+        assert!(t.starts_with("id "));
         let j: Value = serde_json::from_str(&render_software_update_groups(&g, true)).unwrap();
         assert_eq!(j[0]["winget_id"], "Git.Git");
-        assert!(left_out_line(2).starts_with("2 Endpoint(s) left out"));
+        assert_eq!(
+            left_out_line(2),
+            "2 Endpoint(s) left out: no known Software updates list (no winget or Homebrew, or never reported)."
+        );
     }
 
     #[test]
@@ -1106,23 +1136,34 @@ mod tests {
             collected_at: ts(1_767_225_600),
             winget: None,
         };
-        let t = render_software_updates(&r, "pc-1", false);
+        let t = render_software_updates(&r, "pc-1", false, false);
         assert!(t.starts_with("Software updates collected 2026-01-01 00:00:00Z\nid"));
         assert!(t.contains("WinFsp.WinFsp  WinFsp 2025  2.1        2.2"));
-        let j: Value = serde_json::from_str(&render_software_updates(&r, "pc-1", true)).unwrap();
+        let j: Value =
+            serde_json::from_str(&render_software_updates(&r, "pc-1", false, true)).unwrap();
         assert_eq!(j["items"][0]["id"], "WinFsp.WinFsp");
         r.items.clear();
         assert_eq!(
-            render_software_updates(&r, "pc-1", false),
+            render_software_updates(&r, "pc-1", false, false),
             "No Software updates."
         );
         r.state = SoftwareUpdatesState::NotAvailable as i32;
         assert_eq!(
-            render_software_updates(&r, "pc-1", false),
+            render_software_updates(&r, "pc-1", false, false),
             "winget is not available on this Endpoint."
         );
+        assert_eq!(
+            render_software_updates(&r, "mac-1", true, false),
+            "Homebrew not available on this Endpoint."
+        );
         r.state = SoftwareUpdatesState::Unspecified as i32;
-        assert!(render_software_updates(&r, "pc-1", false).contains("never reported"));
+        assert!(render_software_updates(&r, "pc-1", false, false).contains("never reported"));
+        assert_eq!(
+            render_macos_check(false),
+            "Check done. macOS reports no Updates."
+        );
+        let j: Value = serde_json::from_str(&render_macos_check(true)).unwrap();
+        assert_eq!(j["result"], "Check done. macOS reports no Updates.");
     }
 
     #[test]
@@ -1143,7 +1184,7 @@ mod tests {
                     supported,
                 }),
             };
-            render_software_updates(&r, "pc-1", json)
+            render_software_updates(&r, "pc-1", false, json)
         };
         let text = |state, supported| render(state, supported, false);
         assert_eq!(
@@ -1179,7 +1220,10 @@ mod tests {
             })
         );
         let unreported = ListSoftwareUpdatesResponse::default();
-        assert!(json(render_software_updates(&unreported, "pc-1", true))["winget_setup"].is_null());
+        assert!(
+            json(render_software_updates(&unreported, "pc-1", false, true))["winget_setup"]
+                .is_null()
+        );
     }
 
     #[test]

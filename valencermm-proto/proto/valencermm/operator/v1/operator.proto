@@ -1062,9 +1062,11 @@ message SoftwareUpdateMatch {
   string available = 7;
   // When the Endpoint's Software updates last changed; unset when unknown.
   google.protobuf.Timestamp reported_at = 8;
+  // `winget`, or for Homebrew `homebrew` or the tap.
+  string source = 9;
 }
 
-// Distinct Endpoints with a Software update for the application.
+// Distinct Endpoints with a Software update for the application. One per id and source.
 message SoftwareUpdateGroup {
   string winget_id = 1;
   string name = 2;
@@ -1073,6 +1075,8 @@ message SoftwareUpdateGroup {
   string newest_available = 4;
   // Those Endpoints, ordered by id. Empty unless the request set `with_endpoint_ids`.
   repeated string endpoint_ids = 5;
+  // As in SoftwareUpdateMatch. Only `winget` ones can be upgraded.
+  string source = 6;
 }
 
 message SearchSoftwareUpdatesResponse {
@@ -1081,7 +1085,7 @@ message SearchSoftwareUpdatesResponse {
   string next_page_token = 2;
   // Set when the request groups by application; newest available first, then winget id.
   repeated SoftwareUpdateGroup groups = 3;
-  // Endpoints in reach (after the Environment filter) with no known list: not Windows, no winget,
+  // Endpoints in reach (after the Environment filter) with no known list: no winget or Homebrew,
   // or never reported. Counted whatever the text.
   uint32 endpoints_without_list = 4;
 }

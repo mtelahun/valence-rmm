@@ -455,7 +455,7 @@ function SoftwareUpdates({ onSessionEnded }: { onSessionEnded: () => void }) {
         </p>
       )}
       {!query ? (
-        <p class="muted">Search Software updates by winget id or name; leave it empty for all.</p>
+        <p class="muted">Search Software updates by id or name; leave it empty for all.</p>
       ) : result === undefined ? (
         loading && <p class="muted">Loading…</p>
       ) : (query.groupByApplication ? result.groups : result.matches).length === 0 ? (
@@ -471,7 +471,7 @@ function SoftwareUpdates({ onSessionEnded }: { onSessionEnded: () => void }) {
           <table>
             <thead>
               <tr>
-                <th>Winget id</th>
+                <th>Id</th>
                 <th>Name</th>
                 <th>Endpoints</th>
                 <th>Available</th>
@@ -480,19 +480,21 @@ function SoftwareUpdates({ onSessionEnded }: { onSessionEnded: () => void }) {
             </thead>
             <tbody>
               {result.groups.map((g) => (
-                <tr key={g.wingetId}>
+                <tr key={`${g.wingetId}\0${g.source}`}>
                   <td>{g.wingetId}</td>
                   <td>{g.name}</td>
                   <td>{g.endpointCount}</td>
                   <td>{g.newestAvailable}</td>
                   <td>
-                    <button
-                      type="button"
-                      aria-label={`Upgrade on these Endpoints: ${g.wingetId}`}
-                      onClick={() => setUpgrading(g)}
-                    >
-                      Upgrade on these Endpoints
-                    </button>
+                    {g.source === "winget" && (
+                      <button
+                        type="button"
+                        aria-label={`Upgrade on these Endpoints: ${g.wingetId}`}
+                        onClick={() => setUpgrading(g)}
+                      >
+                        Upgrade on these Endpoints
+                      </button>
+                    )}
                   </td>
                 </tr>
               ))}
@@ -506,7 +508,7 @@ function SoftwareUpdates({ onSessionEnded }: { onSessionEnded: () => void }) {
               <tr>
                 <th>Hostname</th>
                 <th>Environment</th>
-                <th>Winget id</th>
+                <th>Id</th>
                 <th>Name</th>
                 <th>Installed</th>
                 <th>Available</th>
@@ -538,8 +540,8 @@ function SoftwareUpdates({ onSessionEnded }: { onSessionEnded: () => void }) {
       )}
       {result && (
         <p class="muted">
-          {result.endpointsWithoutList} Endpoint(s) left out: no known Software updates list (not
-          Windows, no winget, or never reported).
+          {result.endpointsWithoutList} Endpoint(s) left out: no known Software updates list (no
+          winget or Homebrew, or never reported).
         </p>
       )}
     </>

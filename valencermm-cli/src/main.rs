@@ -17,10 +17,10 @@ use valencermm_proto::operator::v1::*;
 use output::{
     alert_details, bytes, details, endpoint_required_applications_details, left_out_line,
     not_an_uninstall, parse_duration, parse_until, render_alerts, render_catalog,
-    render_environment_bootstrap, render_environment_software_installs, render_notifications,
-    render_software, render_software_install, render_software_installs, render_software_matches,
-    render_software_update_groups, render_software_update_matches, render_software_updates,
-    render_software_upgrade, render_software_versions, render_updates,
+    render_environment_bootstrap, render_environment_software_installs, render_macos_check,
+    render_notifications, render_software, render_software_install, render_software_installs,
+    render_software_matches, render_software_update_groups, render_software_update_matches,
+    render_software_updates, render_software_upgrade, render_software_versions, render_updates,
     required_applications_details, safe, software_install_accepted, software_install_succeeded,
     software_install_unfinished, time, watched_services_details, BootstrapEnd, Table,
 };
@@ -231,7 +231,7 @@ enum SoftwareCmd {
         /// Count Endpoints per version instead of listing them.
         #[arg(long, conflicts_with = "version")]
         by_version: bool,
-        /// Search Software updates (winget id or name; the text may be empty) instead of installed
+        /// Search Software updates (id or name; the text may be empty) instead of installed
         /// software.
         #[arg(long, conflicts_with_all = ["version", "by_version"])]
         updates: bool,
@@ -239,7 +239,7 @@ enum SoftwareCmd {
         #[arg(long, requires = "updates")]
         by_application: bool,
     },
-    /// The Software updates winget reported for an Endpoint (Windows).
+    /// The Software updates winget or Homebrew reported for an Endpoint.
     Updates { endpoint: String },
     /// Search the winget catalog live on a Windows Endpoint, for the id to install. The
     /// Endpoint must be Online.
@@ -2158,14 +2158,16 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             command: SoftwareCmd::Updates { endpoint },
         } => {
             let mut api = Api::from_saved().await?;
-            let endpoint_id = endpoint_by_ref(&mut api, &endpoint).await?.id;
+            let ep = endpoint_by_ref(&mut api, &endpoint).await?;
+            let macos = is_macos(&ep);
+            let endpoint_id = ep.id;
             let r = api
                 .client
                 .list_software_updates(api.req(ListSoftwareUpdatesRequest { endpoint_id }))
                 .await
                 .map_err(access)?
                 .into_inner();
-            println!("{}", render_software_updates(&r, &endpoint, json));
+            println!("{}", render_software_updates(&r, &endpoint, macos, json));
         }
         Cmd::Software {
             command: SoftwareCmd::Catalog { endpoint, query },
@@ -2758,15 +2760,18 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             let mut api = Api::from_saved().await?;
             match command {
                 UpdatesCmd::Check { endpoint } => {
-                    let endpoint_id = endpoint_by_ref(&mut api, &endpoint).await?.id;
+                    let ep = endpoint_by_ref(&mut api, &endpoint).await?;
+                    let macos = is_macos(&ep);
+                    let endpoint_id = ep.id;
                     let r = api
                         .client
                         .check_updates(api.req(CheckUpdatesRequest { endpoint_id }))
                         .await
                         .map_err(status)?
                         .into_inner();
-                    println!(
-                        "{}",
+                    let found = if macos {
+                        render_macos_check(json)
+                    } else {
                         details(
                             &[
                                 ("regular", r.regular.to_string()),
@@ -2775,7 +2780,8 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                             ],
                             json,
                         )
-                    );
+                    };
+                    println!("{found}");
                 }
                 UpdatesCmd::List { endpoint } => {
                     let endpoint_id = endpoint_by_ref(&mut api, &endpoint).await?.id;
@@ -3433,6 +3439,11 @@ async fn endpoints(api: &mut Api, filter: ListEndpointsRequest) -> anyhow::Resul
         }
         page_token = r.next_page_token;
     }
+}
+
+fn is_macos(e: &Endpoint) -> bool {
+    let os = e.inventory.as_ref().and_then(|i| i.os.as_ref());
+    os.is_some_and(|o| o.family == "macos")
 }
 
 /// An Endpoint given by id, or by a hostname that only one Endpoint has.

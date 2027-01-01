@@ -94,6 +94,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy -p valencermm-agent --all-targets --locked -- -D warnings
       - run: cargo test -p valencermm-agent --lib --locked
+      # The Homebrew check against the runner's own brew, as the Agent runs it: as root, with
+      # nothing in the environment.
+      - name: Check Homebrew as root
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          agent=$(cargo test -p valencermm-agent --lib --locked --no-run --message-format=json |
+            jq -r 'select(.reason == "compiler-artifact" and .profile.test) | .executable // empty')
+          sudo env -i "$agent" brew::tests::real_check_as_root --ignored --exact --nocapture | tee brew.log
+          grep -q '1 passed' brew.log
       - if: runner.os == 'Windows'
         run: cargo test -p valencermm-agent --test desktop_helper --locked -- --nocapture
       # A debug build, run through its own startup: it once overflowed the stack here.
