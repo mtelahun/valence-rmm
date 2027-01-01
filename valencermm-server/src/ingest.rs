@@ -1021,8 +1021,10 @@ mod tests {
         for e in [ep, fresh] {
             software_updates(&pool, e, &list).await.unwrap();
         }
-        assert_eq!(stored(ep).await, before);
-        assert_eq!(stored(fresh).await, (vec![], (None, None), None));
+        // The list and its dates stay; the setup is the report's own.
+        let reported = setup("2.0").map(|w| w.encode_to_vec());
+        assert_eq!(stored(ep).await, (before.0, before.1, reported.clone()));
+        assert_eq!(stored(fresh).await, (vec![], (None, None), reported));
     }
 
     fn security_list(updates: &[(&str, &str, bool)]) -> PendingUpdates {
