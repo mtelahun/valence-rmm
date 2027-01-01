@@ -215,10 +215,11 @@ pub async fn required_applications(
 fn winget_setup(winget: Option<&WingetSetup>) -> Option<Vec<u8>> {
     let mut winget = winget
         .filter(|w| {
-            !matches!(
-                WingetState::try_from(w.state),
-                Err(_) | Ok(WingetState::Unspecified)
-            )
+            w.check_failed
+                || !matches!(
+                    WingetState::try_from(w.state),
+                    Err(_) | Ok(WingetState::Unspecified)
+                )
         })?
         .clone();
     winget.version = winget.version.chars().take(64).collect();
@@ -235,6 +236,16 @@ pub async fn software_updates<'a>(
 ) -> sqlx::Result<()> {
     let state = list.state();
     if state == SoftwareUpdatesState::Unspecified {
+        // A failed check changes only winget's setup; the last good list stays.
+        if list.winget.as_ref().is_some_and(|w| w.check_failed) {
+            let mut tx = db.begin().await?;
+            sqlx::query("UPDATE endpoints SET winget_setup = $2 WHERE id = $1")
+                .bind(endpoint_id)
+                .bind(winget_setup(list.winget.as_ref()))
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+        }
         return Ok(());
     }
     if state == SoftwareUpdatesState::Known && list.items.len() > MAX_SOFTWARE_ITEMS {

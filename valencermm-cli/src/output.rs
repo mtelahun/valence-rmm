@@ -446,6 +446,7 @@ pub fn render_software_updates(
         ]);
     }
     let state = r.state();
+    let command = format!("valencermm software bootstrap-winget {endpoint}");
     if json {
         let items: Value = serde_json::from_str(&t.render(true)).expect("rendered JSON parses");
         let collected_at = r
@@ -460,12 +461,50 @@ pub fn render_software_updates(
                 "state": w.state().as_str_name(),
                 "version": w.version,
                 "supported": w.supported,
+                "check_failed": w.check_failed,
+                "fix_command": (w.supported
+                    && matches!(
+                        w.state(),
+                        WingetState::Missing | WingetState::TooOld | WingetState::Unusable
+                    ))
+                .then_some(&command),
             })),
         }))
         .expect("strings serialize");
     }
-    let command = format!("valencermm software bootstrap-winget {endpoint}");
     let unsupported = "not supported on this Windows version";
+    if let Some(w) = r.winget.as_ref().filter(|w| w.check_failed) {
+        let offer = if w.supported {
+            format!(". Upgrade it with: {command}")
+        } else {
+            format!(": {unsupported}.")
+        };
+        let mut lines = Vec::new();
+        match w.state() {
+            WingetState::TooOld => lines.push(format!(
+                "winget too old (version {}){offer}",
+                safe(&w.version)
+            )),
+            WingetState::Unusable => {
+                lines.push(format!("winget cannot be used on this Endpoint{offer}"))
+            }
+            WingetState::Missing | WingetState::NewEnough | WingetState::Unspecified => {}
+        }
+        lines.push("The last check for Software updates failed.".into());
+        // The list from an earlier check, if there is one.
+        if state == SoftwareUpdatesState::Known {
+            let collected = time(r.collected_at.as_ref());
+            lines.push(if r.items.is_empty() {
+                format!("No Software updates, as of {collected}.")
+            } else {
+                format!(
+                    "Software updates collected {collected}\n{}",
+                    t.render(false)
+                )
+            });
+        }
+        return lines.join("\n");
+    }
     let list = match state {
         SoftwareUpdatesState::Unspecified => {
             "The Agent has never reported Software updates.".into()
@@ -497,7 +536,8 @@ pub fn render_software_updates(
             "winget too old (version {}): {unsupported}.\n{list}",
             safe(&w.version)
         ),
-        WingetState::NewEnough | WingetState::Unspecified => list,
+        // Unusable only comes with a failed check, handled above.
+        WingetState::NewEnough | WingetState::Unusable | WingetState::Unspecified => list,
     }
 }
 
@@ -1167,6 +1207,87 @@ mod tests {
     }
 
     #[test]
+    fn software_updates_say_when_the_last_check_failed() {
+        use valencermm_proto::common::v1::SoftwareUpdate;
+        const F: &str = "The last check for Software updates failed.";
+        let collected = "2026-01-01 00:00:00Z";
+        let report = |winget_state: WingetState, supported, state: SoftwareUpdatesState| {
+            ListSoftwareUpdatesResponse {
+                state: state as i32,
+                items: Vec::new(),
+                collected_at: (state != SoftwareUpdatesState::Unspecified)
+                    .then(|| ts(1_767_225_600).unwrap()),
+                winget: Some(WingetSetup {
+                    state: winget_state as i32,
+                    version: "1.10.0".into(),
+                    supported,
+                    check_failed: true,
+                }),
+            }
+        };
+        let upgrade = "Upgrade it with: valencermm software bootstrap-winget pc-1";
+        let unsupported = "not supported on this Windows version.";
+        for (winget_state, supported, line) in [
+            (
+                WingetState::TooOld,
+                true,
+                format!("winget too old (version 1.10.0). {upgrade}\n"),
+            ),
+            (
+                WingetState::TooOld,
+                false,
+                format!("winget too old (version 1.10.0): {unsupported}\n"),
+            ),
+            (
+                WingetState::Unusable,
+                true,
+                format!("winget cannot be used on this Endpoint. {upgrade}\n"),
+            ),
+            (
+                WingetState::Unusable,
+                false,
+                format!("winget cannot be used on this Endpoint: {unsupported}\n"),
+            ),
+            (WingetState::NewEnough, true, String::new()),
+            (WingetState::NewEnough, false, String::new()),
+            (WingetState::Unspecified, false, String::new()),
+        ] {
+            let text =
+                |r: &ListSoftwareUpdatesResponse| render_software_updates(r, "pc-1", false, false);
+            for state in [
+                SoftwareUpdatesState::Unspecified,
+                SoftwareUpdatesState::NotAvailable,
+            ] {
+                let r = report(winget_state, supported, state);
+                assert_eq!(text(&r), format!("{line}{F}"));
+            }
+            let mut r = report(winget_state, supported, SoftwareUpdatesState::Known);
+            assert_eq!(
+                text(&r),
+                format!("{line}{F}\nNo Software updates, as of {collected}.")
+            );
+            r.items.push(SoftwareUpdate {
+                id: "A.A".into(),
+                ..Default::default()
+            });
+            assert!(text(&r).starts_with(&format!(
+                "{line}{F}\nSoftware updates collected {collected}\nid"
+            )));
+            assert!(text(&r).contains("A.A"));
+
+            let j: Value =
+                serde_json::from_str(&render_software_updates(&r, "pc-1", false, true)).unwrap();
+            assert_eq!(j["winget_setup"]["check_failed"], true);
+            let offered =
+                supported && matches!(winget_state, WingetState::TooOld | WingetState::Unusable);
+            assert_eq!(
+                j["winget_setup"]["fix_command"].as_str(),
+                offered.then_some("valencermm software bootstrap-winget pc-1")
+            );
+        }
+    }
+
+    #[test]
     fn software_updates_say_when_winget_is_missing_or_too_old() {
         let render = |state: WingetState, supported, json| {
             let missing = state == WingetState::Missing;
@@ -1182,6 +1303,7 @@ mod tests {
                     state: state as i32,
                     version: if missing { "" } else { "1.10.0" }.into(),
                     supported,
+                    check_failed: false,
                 }),
             };
             render_software_updates(&r, "pc-1", false, json)
@@ -1217,6 +1339,8 @@ mod tests {
             json(render(WingetState::TooOld, true, true))["winget_setup"],
             serde_json::json!({
                 "state": "WINGET_STATE_TOO_OLD", "version": "1.10.0", "supported": true,
+                "check_failed": false,
+                "fix_command": "valencermm software bootstrap-winget pc-1",
             })
         );
         let unreported = ListSoftwareUpdatesResponse::default();

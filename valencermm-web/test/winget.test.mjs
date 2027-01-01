@@ -15,6 +15,24 @@ test("each reported setup has its note, and the button only where Install winget
   assert.equal(wingetNote(setup(NEW_ENOUGH, false), false), undefined);
 });
 
+test("a failed check says so, and offers Install winget for a too old or unusable winget", () => {
+  const UNUSABLE = 4;
+  const UNSPECIFIED = 0;
+  const F = "The last check for Software updates failed.";
+  const unsupported = ": not supported on this Windows version";
+  const note = (state, supported, notAvailable = false) => wingetNote({ ...setup(state, supported), checkFailed: true }, notAvailable);
+  assert.deepEqual(note(TOO_OLD, true), { text: `winget too old (version 1.10.0). ${F}`, install: true });
+  assert.deepEqual(note(TOO_OLD, false), { text: `winget too old (version 1.10.0)${unsupported}. ${F}`, install: false });
+  assert.deepEqual(note(UNUSABLE, true), { text: `winget cannot be used on this Endpoint. ${F}`, install: true });
+  assert.deepEqual(note(UNUSABLE, false), { text: `winget cannot be used on this Endpoint${unsupported}. ${F}`, install: false });
+  for (const supported of [true, false]) {
+    assert.deepEqual(note(NEW_ENOUGH, supported), { text: F, install: false });
+    assert.deepEqual(note(UNSPECIFIED, supported), { text: F, install: false });
+  }
+  // A stored "not available" list from before gives way to the newer report.
+  assert.deepEqual(note(UNUSABLE, true, true), { text: `winget cannot be used on this Endpoint. ${F}`, install: true });
+});
+
 test("an Endpoint that reports no setup shows what it did before", () => {
   assert.deepEqual(wingetNote(undefined, true), { text: "winget not available on this Endpoint", install: false });
   assert.equal(wingetNote(undefined, false), undefined);

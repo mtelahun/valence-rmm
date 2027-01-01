@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use crate::software_install::winget_setup;
+use crate::software_install::{failed_check_setup, setup, winget_setup, System, Windows};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::time::Instant;
@@ -16,8 +16,9 @@ use valencermm_proto::common::v1::{
     CatalogPackage, SoftwareUpdate, SoftwareUpdates, SoftwareUpdatesState,
 };
 
-/// The whole check (source update and upgrade list) gives up after this long.
-const TIMEOUT: Duration = Duration::from_secs(300);
+/// For the update check. `winget --version` follows it with 60 s of its own, and both must leave
+/// part of the Server's 6 minute Check now wait for the rest.
+pub(crate) const TIMEOUT: Duration = Duration::from_secs(4 * 60);
 /// A catalog search gives up after this long.
 pub const SEARCH_TIMEOUT: Duration = Duration::from_secs(30);
 /// Most rows of one catalog search.
@@ -25,8 +26,8 @@ const MAX_ROWS: usize = 50;
 /// winget's exit code when a search matches nothing.
 const NO_MATCH: i32 = 0x8A15_0014_u32 as i32;
 
-/// The Software updates, or None when the check failed (it could not run, timed out, exited
-/// non-zero or printed something unreadable). Only meaningful on Windows.
+/// The Software updates, or the failed check with winget's state (see [`report`]). None without
+/// `ProgramW6432`. Only meaningful on Windows.
 pub async fn check() -> Option<SoftwareUpdates> {
     let collected_at = || Some(prost_types::Timestamp::from(SystemTime::now()));
     let arch = if cfg!(target_arch = "aarch64") {
@@ -46,7 +47,7 @@ pub async fn check() -> Option<SoftwareUpdates> {
     let deadline = Instant::now() + TIMEOUT;
     // A stale source is better than no report, so this one's result doesn't matter.
     run(&winget, &["source", "update"], deadline).await;
-    let (0, out) = run(
+    let upgrade = run(
         &winget,
         &[
             "upgrade",
@@ -57,16 +58,38 @@ pub async fn check() -> Option<SoftwareUpdates> {
         ],
         deadline,
     )
-    .await?
-    else {
-        return None;
+    .await;
+    Some(report(&System, upgrade).await)
+}
+
+/// The report for what `winget upgrade` gave. A failed check (no result, a non-zero exit or
+/// unreadable output) has an UNSPECIFIED state, so a Server that doesn't know it ignores it.
+pub(crate) async fn report<W: Windows>(
+    windows: &W,
+    upgrade: Option<(i32, String)>,
+) -> SoftwareUpdates {
+    let items = match upgrade {
+        Some((0, out)) => parse_upgrade(&out),
+        _ => None,
     };
-    Some(SoftwareUpdates {
-        state: SoftwareUpdatesState::Known as i32,
-        items: parse_upgrade(&out)?,
-        collected_at: collected_at(),
-        winget: winget_setup(true).await,
-    })
+    let (state, items, winget) = match items {
+        Some(items) => (
+            SoftwareUpdatesState::Known,
+            items,
+            setup(windows, true).await,
+        ),
+        None => (
+            SoftwareUpdatesState::Unspecified,
+            Vec::new(),
+            Some(failed_check_setup(windows).await),
+        ),
+    };
+    SoftwareUpdates {
+        state: state as i32,
+        items,
+        collected_at: Some(prost_types::Timestamp::from(SystemTime::now())),
+        winget,
+    }
 }
 
 /// The absolute path of this machine's `winget.exe`, if it has one.
