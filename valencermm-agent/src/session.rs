@@ -378,14 +378,17 @@ async fn send_software_install_outcomes(
     tx: &mpsc::Sender<AgentMessage>,
     installer: &SoftwareInstaller,
 ) -> anyhow::Result<()> {
-    for outcome in installer.unsent() {
+    for mut outcome in installer.unsent() {
         if installer.first_report(&outcome.id) {
             let software = crate::software::collect().await;
-            if software.known {
+            if software.known && telemetry::within_limit("Installed software", &software) {
                 tx.send(message(agent_message::Message::InstalledSoftware(software)))
                     .await?;
             }
         }
+        // The outcome always goes; checked here to cover one already on disk.
+        let fits = |u: &_| telemetry::within_limit("Software updates", u);
+        outcome.updates = outcome.updates.filter(fits);
         tx.send(message(agent_message::Message::SoftwareInstallOutcome(
             outcome,
         )))
