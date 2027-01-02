@@ -11,7 +11,7 @@ Part B is step 5 of [#416](https://github.com/mtelahun/valence-rmm/issues/416), 
 
 - Decisions: [the map](https://github.com/mtelahun/valence-rmm/issues/409), mainly [the method](https://github.com/mtelahun/valence-rmm/issues/416) and [notices](https://github.com/mtelahun/valence-rmm/issues/417). Research: [capture](https://github.com/mtelahun/valence-rmm/blob/research/remote-gui-capture/doc/research/remote-gui-capture.md), [input](https://github.com/mtelahun/valence-rmm/blob/research/remote-gui-input/doc/research/remote-gui-input.md), [viewers](https://github.com/mtelahun/valence-rmm/blob/research/remote-oss-stacks/doc/research/remote-oss-stacks.md).
 - Builds on [Remote Shell](remote-shell.md). Whatever this document does not mention works as it does there.
-- Written against `origin/main` at `8b71e48` (v0.6.0).
+- Written against `origin/main` at `8b71e48` (v0.6.0). Released in 0.7.0.
 
 ## What it does
 

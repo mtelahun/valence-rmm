@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.7.0 - 2027-01-02
 
 ### Upgrading
 
@@ -28,6 +28,9 @@
   `valencermm software bootstrap-winget --environment`. The Server sends to 5 Endpoints at a time;
   the rest wait for their turn and can be cancelled. See
   [the guide](doc/guide/software.md#install-winget-across-an-environment).
+- macOS Endpoints report outdated Homebrew formulae and casks as Software updates. They are only
+  listed: nothing installs or upgrades them. Needs the Agent at this version. See
+  [the guide](doc/guide/software.md#software-updates-on-macos).
 - An Endpoint's **Software** tab and `valencermm software updates` say when winget is missing or
   too old, and whether this Windows version supports installing it. The tab has an **Install
   winget** button. Needs the Agent at this version to report. See
@@ -51,11 +54,15 @@
   read, and closes the connection if it cannot. See [the guide](doc/guide/private-desktop.md).
 - The Server side of Private Desktop, and Agent protocol 12.
 - Agents on Windows Server 2022 and 2025 now offer Private Desktop. Remote Desktop must be on, and
-  its port blocked from other computers: the Agent connects on loopback only. Neither the Agent's
-  part nor the page has been checked by hand on Windows.
+  its port blocked from other computers: the Agent connects on loopback only. It was tested on
+  GitHub's Windows Server 2022 and 2025 machines, not by hand.
 
 ### Fixed
 
+- `h2`, `lettre`, `serde_json` and `url` are updated to versions without their published security
+  advisories.
+- A process list or **Check now** that is waiting fails at once when the Endpoint's Session ends,
+  instead of waiting for its time limit.
 - The Server no longer stores the first 20,000 entries of a longer installed software or Software
   updates list as if they were the whole list: it keeps the last list and logs one line. No Agent
   update is needed.
