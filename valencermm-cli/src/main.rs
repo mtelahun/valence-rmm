@@ -16,13 +16,14 @@ use valencermm_proto::operator::v1::*;
 
 use output::{
     alert_details, bytes, details, endpoint_required_applications_details, left_out_line,
-    not_an_uninstall, parse_duration, parse_until, render_alerts, render_catalog,
-    render_environment_bootstrap, render_environment_software_installs, render_macos_check,
-    render_notifications, render_software, render_software_install, render_software_installs,
-    render_software_matches, render_software_update_groups, render_software_update_matches,
-    render_software_updates, render_software_upgrade, render_software_versions, render_updates,
-    required_applications_details, safe, software_install_accepted, software_install_succeeded,
-    software_install_unfinished, time, watched_services_details, BootstrapEnd, Table,
+    not_an_uninstall, parse_duration, parse_until, pending_too_large, render_alerts,
+    render_catalog, render_environment_bootstrap, render_environment_software_installs,
+    render_macos_check, render_notifications, render_software, render_software_install,
+    render_software_installs, render_software_matches, render_software_update_groups,
+    render_software_update_matches, render_software_updates, render_software_upgrade,
+    render_software_versions, render_updates, required_applications_details, safe,
+    software_install_accepted, software_install_succeeded, software_install_unfinished, time,
+    watched_services_details, BootstrapEnd, Table,
 };
 use session::{connect, server_url, Api, Saved};
 
@@ -2792,6 +2793,9 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                         .map_err(status)?
                         .into_inner();
                     println!("{}", render_updates(&r, json));
+                    if let Some(warning) = pending_too_large(&r).filter(|_| json) {
+                        eprintln!("{warning}");
+                    }
                 }
                 UpdatesCmd::Install {
                     endpoint,

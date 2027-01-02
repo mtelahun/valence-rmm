@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use prost::Message as _;
 use rcgen::{CertificateParams, KeyPair};
 use tokio::sync::mpsc;
 use tokio::time::{interval, sleep, Instant, MissedTickBehavior};
@@ -198,12 +199,12 @@ pub async fn session_once(
         interval_or(ack.sample_interval, 30),
         ack.watched_services,
     )));
-    let software_updates = telemetry::SoftwareUpdatesSent::new(&paired.dir);
+    let lists = telemetry::ListsSent::new(&paired.dir);
     let required: Arc<[String]> = ack.required_applications.into();
     let _inventory = AbortOnDrop(tokio::spawn(telemetry::send_inventory(
         tx.clone(),
         interval_or(ack.inventory_interval, 3600),
-        software_updates.clone(),
+        lists.clone(),
         required.clone(),
     )));
 
@@ -215,7 +216,7 @@ pub async fn session_once(
     let mut sent: HashSet<String> = HashSet::new();
     send_new_results(&tx, outbox, &mut sent).await?;
     send_update_install_outcome(&tx, installer).await?;
-    send_software_install_outcomes(&tx, software_installer, &software_updates).await?;
+    send_software_install_outcomes(&tx, software_installer, &lists).await?;
 
     loop {
         tokio::select! {
@@ -223,11 +224,11 @@ pub async fn session_once(
                 tx.send(message(agent_message::Message::Heartbeat(Heartbeat {}))).await?;
                 // Resent until acknowledged: the Server ignores duplicates.
                 send_update_install_outcome(&tx, installer).await?;
-                send_software_install_outcomes(&tx, software_installer, &software_updates).await?;
+                send_software_install_outcomes(&tx, software_installer, &lists).await?;
             }
             _ = outbox.added.notified() => send_new_results(&tx, outbox, &mut sent).await?,
             _ = installer.ready.notified() => send_update_install_outcome(&tx, installer).await?,
-            _ = software_installer.ready.notified() => send_software_install_outcomes(&tx, software_installer, &software_updates).await?,
+            _ = software_installer.ready.notified() => send_software_install_outcomes(&tx, software_installer, &lists).await?,
             _ = renew_check.tick() => {
                 if let Err(e) = renew_if_due(&mut client, paired, RENEW_WITHIN).await {
                     eprintln!("certificate renewal failed (will retry): {e:#}");
@@ -264,7 +265,7 @@ pub async fn session_once(
                         tokio::spawn(telemetry::check_updates(
                             tx.clone(),
                             req.request_id,
-                            software_updates.clone(),
+                            lists.clone(),
                             required.clone(),
                         ));
                     }
@@ -377,28 +378,31 @@ async fn send_update_install_outcome(
 pub(crate) async fn send_software_install_outcomes(
     tx: &mpsc::Sender<AgentMessage>,
     installer: &SoftwareInstaller,
-    software_updates: &telemetry::SoftwareUpdatesSent,
+    lists: &telemetry::ListsSent,
 ) -> anyhow::Result<()> {
     for mut outcome in installer.unsent() {
         if installer.first_report(&outcome.id) {
             let software = crate::software::collect().await;
-            if software.known && telemetry::within_limit("Installed software", &software) {
-                tx.send(message(agent_message::Message::InstalledSoftware(software)))
-                    .await?;
-            }
+            anyhow::ensure!(lists.software(tx, software, true).await, "Session closed");
         }
         // The outcome always goes; checked here to cover one already on disk.
-        let fits = |u: &_| telemetry::within_limit("Software updates", u);
-        outcome.updates = outcome.updates.filter(fits);
-        // After the filter: dropped updates never reach the Server, so what was sent last stands.
-        let reports_updates = outcome.updates.is_some();
+        if let Some(u) = &outcome.updates {
+            if !telemetry::within_limit("Software updates", u) {
+                outcome.updates_too_large_bytes = Some(u.encoded_len() as u64);
+                outcome.updates_too_large_winget = u.winget.clone();
+                outcome.updates = None;
+            }
+        }
+        // The Server stores the updates, or a warning: either way, send the next check.
+        let reports_updates =
+            outcome.updates.is_some() || outcome.updates_too_large_bytes.is_some();
         tx.send(message(agent_message::Message::SoftwareInstallOutcome(
             outcome,
         )))
         .await?;
         // After the send, so a check in between cannot refill what was sent last.
         if reports_updates {
-            software_updates.clear().await;
+            lists.clear().await;
         }
     }
     Ok(())

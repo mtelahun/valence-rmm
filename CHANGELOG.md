@@ -13,6 +13,10 @@
 
 ### Added
 
+- A warning on the Endpoint's page and in `valencermm endpoint software`, `software updates` and
+  `updates list` when a newer software or Update list was too large, so the one shown is old. For a
+  list over 1 MiB it needs the Agent at this version; for a list over 20,000 entries it does not.
+  See [the guide](doc/guide/software.md#installed-software).
 - Search the winget catalog live on a Windows Endpoint, from **Search catalog** on its Software tab
   or `valencermm software catalog`, and pick the id to install. It needs the Agent at this version.
   See [the guide](doc/guide/software.md#search-catalog).

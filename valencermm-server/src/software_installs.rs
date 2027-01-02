@@ -14,13 +14,15 @@ use sqlx::{PgConnection, PgExecutor, PgPool};
 use tokio::sync::mpsc::error::TrySendError;
 use uuid::Uuid;
 use valencermm_proto::agent::v1::{
-    server_message, ServerMessage, SoftwareInstallAck, SoftwareInstallCancel,
+    server_message, ListKind, ServerMessage, SoftwareInstallAck, SoftwareInstallCancel,
 };
 use valencermm_proto::common::v1::{
     Inventory, SoftwareInstallAction, SoftwareInstallOutcome, SoftwareInstallRequest,
     SoftwareInstallResult, SoftwareInstallResultKind, SoftwareUpdatesState, WingetBundleFile,
 };
-use valencermm_proto::operator::v1::{HoldOs, SoftwareInstallRecord, SoftwareInstallStatus};
+use valencermm_proto::operator::v1::{
+    HoldOs, ListLimit, SoftwareInstallRecord, SoftwareInstallStatus,
+};
 
 use crate::agent_service::log_err;
 use crate::audit;
@@ -1385,9 +1387,19 @@ pub async fn record_outcome(
     }
     // Before the commit, so whoever sees the install finished also sees these. A failure rolls
     // back to a savepoint, keeping the result, and is returned below.
-    let updated = match &outcome.updates {
-        Some(updates) => crate::ingest::software_updates(&mut *tx, endpoint_id, updates).await,
-        None => Ok(()),
+    let updated = match (&outcome.updates, outcome.updates_too_large_bytes) {
+        (Some(updates), _) => crate::ingest::software_updates(&mut *tx, endpoint_id, updates).await,
+        (None, Some(bytes)) => {
+            let list = ListKind::SoftwareUpdates;
+            eprintln!(
+                "endpoint {endpoint_id}: {} of {bytes} bytes too large to send",
+                list.as_str_name()
+            );
+            let winget = outcome.updates_too_large_winget.as_ref();
+            crate::ingest::too_large(&mut *tx, endpoint_id, list, ListLimit::AgentSize, winget)
+                .await
+        }
+        (None, None) => Ok(()),
     };
     tx.commit().await?;
     if reported.iter().any(|r| r.reboot_required) {
@@ -1731,6 +1743,55 @@ mod tests {
         assert_eq!(results(&pool, id).await, stored);
     }
 
+    async fn warned_limits(pool: &PgPool, ep: Uuid) -> Vec<i16> {
+        sqlx::query_scalar("SELECT passed_limit FROM oversized_lists WHERE endpoint_id = $1")
+            .bind(ep)
+            .fetch_all(pool)
+            .await
+            .unwrap()
+    }
+
+    #[sqlx::test]
+    async fn an_outcome_with_updates_too_large_to_send_warns_once(pool: PgPool) {
+        use valencermm_proto::common::v1::{SoftwareUpdates, SoftwareUpdatesState};
+        let ep = endpoint(&pool).await;
+        let id = install(&pool, ep, SoftwareInstallStatus::Running, None).await;
+        let mut o = outcome(id, SoftwareInstallResultKind::Installed);
+        o.updates_too_large_bytes = Some(2 << 20);
+        let winget = valencermm_proto::common::v1::WingetSetup {
+            state: valencermm_proto::common::v1::WingetState::NewEnough as i32,
+            ..Default::default()
+        };
+        o.updates_too_large_winget = Some(winget.clone());
+        record_outcome(&pool, ep, &o).await.unwrap();
+        assert_eq!(
+            status(&pool, id).await,
+            SoftwareInstallStatus::Finished as i16
+        );
+        assert_eq!(
+            warned_limits(&pool, ep).await,
+            [ListLimit::AgentSize as i16]
+        );
+        let stored: Vec<u8> =
+            sqlx::query_scalar("SELECT winget_setup FROM endpoints WHERE id = $1")
+                .bind(ep)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(stored, prost::Message::encode_to_vec(&winget));
+        let list = SoftwareUpdates {
+            state: SoftwareUpdatesState::Known as i32,
+            ..Default::default()
+        };
+        crate::ingest::software_updates(&pool, ep, &list)
+            .await
+            .unwrap();
+        assert!(warned_limits(&pool, ep).await.is_empty());
+        // The resent outcome does not set it again.
+        record_outcome(&pool, ep, &o).await.unwrap();
+        assert!(warned_limits(&pool, ep).await.is_empty());
+    }
+
     #[sqlx::test]
     async fn an_outcome_with_too_many_updates_is_finished_and_keeps_the_last_list(pool: PgPool) {
         use valencermm_proto::common::v1::{SoftwareUpdate, SoftwareUpdates, SoftwareUpdatesState};
@@ -1752,6 +1813,10 @@ mod tests {
         let mut o = outcome(id, SoftwareInstallResultKind::Installed);
         o.updates = Some(list(crate::ingest::MAX_SOFTWARE_ITEMS + 1));
         record_outcome(&pool, ep, &o).await.unwrap();
+        assert_eq!(
+            warned_limits(&pool, ep).await,
+            [ListLimit::ServerEntries as i16]
+        );
         assert_eq!(
             status(&pool, id).await,
             SoftwareInstallStatus::Finished as i16

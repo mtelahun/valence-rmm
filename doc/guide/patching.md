@@ -4,7 +4,7 @@ Pending Updates, installing them by hand or on a schedule, keeping packages back
 
 ## See pending Updates
 
-The Agent reports its pending Updates, security ones marked. A [list over 1 MiB](software.md#installed-software) is not sent: the last list stays and the Agent's log says so. **Check now** then reports that the check did not work; on macOS, which has no pending Updates, it does so for an oversized Homebrew list.
+The Agent reports its pending Updates, security ones marked. A [list over 1 MiB](software.md#installed-software) is not sent: the last list stays, and the Updates tab and `valencermm updates list` warn "The Agent's last list was too large to send (over 1 MiB).", with the date of the list shown. `valencermm updates list --json` still prints its array on stdout, and prints the warning to stderr. **Check now** then reports that the check did not work; on macOS, which has no pending Updates, it does so for an oversized Homebrew list.
 
 **Check now** fails at once as Offline if the Endpoint disconnects or its Agent reconnects during the wait.
 

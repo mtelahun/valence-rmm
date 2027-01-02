@@ -84,7 +84,26 @@ message AgentMessage {
     // Inventory check and on Check now, only when the list is not empty.
     valencermm.common.v1.RequiredApplications required_applications = 18;
     CatalogSearchReply catalog_search = 19;
+    // One of the lists was left out: too large to send.
+    ListTooLarge list_too_large = 20;
   }
+}
+
+// Which of an Endpoint's lists.
+enum ListKind {
+  LIST_KIND_UNSPECIFIED = 0;
+  LIST_KIND_PENDING_UPDATES = 1;
+  LIST_KIND_INSTALLED_SOFTWARE = 2;
+  LIST_KIND_SOFTWARE_UPDATES = 3;
+}
+
+// Sent instead of a list over the Agent's limit; nothing from the list goes with it.
+message ListTooLarge {
+  ListKind list = 1;
+  // The list's encoded size. The Server only logs it.
+  uint64 bytes = 2;
+  // For Software updates: winget's setup from the report, which is not part of the list.
+  valencermm.common.v1.WingetSetup winget = 3;
 }
 
 message Hello {

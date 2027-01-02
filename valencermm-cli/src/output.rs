@@ -5,10 +5,10 @@ use valencermm_proto::common::v1::{
     WingetState,
 };
 use valencermm_proto::operator::v1::{
-    Alert, Endpoint, Environment, InstalledSoftwareMatch, ListInstalledSoftwareResponse,
+    Alert, Endpoint, Environment, InstalledSoftwareMatch, ListInstalledSoftwareResponse, ListLimit,
     ListPendingUpdatesResponse, ListSoftwareUpdatesResponse, Notification,
     SearchSoftwareCatalogResponse, SoftwareInstallRecord, SoftwareInstallStatus,
-    SoftwareUpdateGroup, SoftwareUpdateMatch, UpgradeSoftwareResponse, VersionCount,
+    SoftwareUpdateGroup, SoftwareUpdateMatch, TooLargeList, UpgradeSoftwareResponse, VersionCount,
 };
 
 pub struct Table {
@@ -149,6 +149,41 @@ pub fn time(ts: Option<&prost_types::Timestamp>) -> String {
         .unwrap_or_else(|| "-".into())
 }
 
+/// The warning beside a list whose newer one was too large. `earlier` says when the list shown is
+/// from, if there is one.
+fn too_large_line(warning: Option<&TooLargeList>, earlier: Option<String>) -> Option<String> {
+    let what = match warning?.limit() {
+        ListLimit::ServerEntries => "store (over 20,000 entries)",
+        ListLimit::AgentSize | ListLimit::Unspecified => "send (over 1 MiB)",
+    };
+    let mut line = format!("The Agent's last list was too large to {what}.");
+    if let Some(earlier) = earlier {
+        line.push_str(&format!(" This one is from {earlier}."));
+    }
+    Some(line)
+}
+
+/// The warning as the `too_large` key of `--json` output.
+fn too_large_json(warning: Option<&TooLargeList>) -> Value {
+    warning.map_or(Value::Null, |w| {
+        let limit = match w.limit() {
+            ListLimit::ServerEntries => "server_entries",
+            ListLimit::AgentSize | ListLimit::Unspecified => "agent_size",
+        };
+        serde_json::json!({"limit": limit, "reported_at": time(w.reported_at.as_ref())})
+    })
+}
+
+/// The pending Updates' warning line, which `--json` prints to stderr: its array has no room.
+pub fn pending_too_large(r: &ListPendingUpdatesResponse) -> Option<String> {
+    let earlier = if r.known {
+        Some(time(r.refreshed_at.as_ref()))
+    } else {
+        (!r.updates.is_empty()).then(|| "an earlier check".into())
+    };
+    too_large_line(r.too_large.as_ref(), earlier)
+}
+
 /// The pending Updates as a refresh line and a table; JSON is the table rows alone.
 pub fn render_updates(r: &ListPendingUpdatesResponse, json: bool) -> String {
     let dash = |s: Option<&String>| s.cloned().unwrap_or_else(|| "-".into());
@@ -189,10 +224,17 @@ pub fn render_updates(r: &ListPendingUpdatesResponse, json: bool) -> String {
     } else {
         "Update lists unknown".into()
     };
-    if r.updates.is_empty() {
-        return format!("{refreshed}\nNo pending Updates");
+    let list = if r.updates.is_empty() {
+        format!("{refreshed}\nNo pending Updates")
+    } else {
+        format!("{refreshed}\n{}", t.render(false))
+    };
+    match pending_too_large(r) {
+        // With no earlier list, nothing may claim that it is empty.
+        Some(warning) if !r.known && r.updates.is_empty() => warning,
+        Some(warning) => format!("{warning}\n{list}"),
+        None => list,
     }
-    format!("{refreshed}\n{}", t.render(false))
 }
 
 /// An enum's proto name as lowercase words, e.g. `ALERT_KIND_HIGH_CPU` -> "high cpu".
@@ -457,6 +499,7 @@ pub fn render_software_updates(
             "state": state.as_str_name(),
             "collected_at": collected_at,
             "items": items,
+            "too_large": too_large_json(r.too_large.as_ref()),
             "winget_setup": r.winget.as_ref().map(|w| serde_json::json!({
                 "state": w.state().as_str_name(),
                 "version": w.version,
@@ -519,6 +562,14 @@ pub fn render_software_updates(
             time(r.collected_at.as_ref()),
             t.render(false)
         ),
+    };
+    let known = state == SoftwareUpdatesState::Known;
+    let earlier = known.then(|| time(r.collected_at.as_ref()));
+    let list = match too_large_line(r.too_large.as_ref(), earlier) {
+        Some(warning) if known => format!("{warning}\n{list}"),
+        // It replaces "never reported" and "not available".
+        Some(warning) => warning,
+        None => list,
     };
     let Some(w) = &r.winget else {
         return list;
@@ -856,17 +907,23 @@ pub fn render_software(
         return serde_json::to_string_pretty(&serde_json::json!({
             "reported_at": reported_at,
             "items": items,
+            "too_large": too_large_json(r.too_large.as_ref()),
         }))
         .expect("strings serialize");
     }
+    let warning = too_large_line(r.too_large.as_ref(), reported.map(|_| time(reported)));
     if reported.is_none() {
-        return "The Agent has never reported a software list.".into();
+        return warning.unwrap_or_else(|| "The Agent has never reported a software list.".into());
     }
-    format!(
+    let list = format!(
         "Software list reported {}\n{}",
         time(reported),
         t.render(false)
-    )
+    );
+    match warning {
+        Some(warning) => format!("{warning}\n{list}"),
+        None => list,
+    }
 }
 /// "YYYY-MM-DD" (the end of that day, UTC) or an RFC 3339 time.
 pub fn parse_until(s: &str) -> anyhow::Result<chrono::DateTime<chrono::Utc>> {
@@ -952,6 +1009,7 @@ mod tests {
     #[test]
     fn held_by_text_has_no_escape() {
         let r = ListPendingUpdatesResponse {
+            too_large: None,
             known: true,
             updates: vec![valencermm_proto::operator::v1::PendingUpdate {
                 hold: Some(valencermm_proto::operator::v1::Hold {
@@ -972,6 +1030,7 @@ mod tests {
         use valencermm_proto::operator::v1::PendingUpdate;
         let at = |seconds| Some(prost_types::Timestamp { seconds, nanos: 0 });
         let mut r = ListPendingUpdatesResponse {
+            too_large: None,
             refreshed_at: at(1_767_323_045),
             known: true,
             updates: vec![
@@ -1165,6 +1224,7 @@ mod tests {
     fn software_updates_table_and_messages() {
         use valencermm_proto::common::v1::SoftwareUpdate;
         let mut r = ListSoftwareUpdatesResponse {
+            too_large: None,
             state: SoftwareUpdatesState::Known as i32,
             items: vec![SoftwareUpdate {
                 id: "WinFsp.WinFsp".into(),
@@ -1213,6 +1273,7 @@ mod tests {
         let collected = "2026-01-01 00:00:00Z";
         let report = |winget_state: WingetState, supported, state: SoftwareUpdatesState| {
             ListSoftwareUpdatesResponse {
+                too_large: None,
                 state: state as i32,
                 items: Vec::new(),
                 collected_at: (state != SoftwareUpdatesState::Unspecified)
@@ -1292,6 +1353,7 @@ mod tests {
         let render = |state: WingetState, supported, json| {
             let missing = state == WingetState::Missing;
             let r = ListSoftwareUpdatesResponse {
+                too_large: None,
                 state: if missing {
                     SoftwareUpdatesState::NotAvailable
                 } else {
@@ -1359,6 +1421,7 @@ mod tests {
             architecture: None,
         };
         let mut r = ListInstalledSoftwareResponse {
+            too_large: None,
             reported_at: ts(1_767_225_600),
             items: vec![item("firefox", Some("Mozilla")), item("vim", None)],
         };
@@ -1772,5 +1835,99 @@ mod tests {
             "No Endpoint in reach lists Git.Git as a Software update."
         );
         assert_eq!(render_software_upgrade("Git.Git", &none, true), "[]");
+    }
+
+    #[test]
+    fn a_too_large_list_is_warned_about_beside_each_list() {
+        let at = |seconds| Some(prost_types::Timestamp { seconds, nanos: 0 });
+        let date = "2026-01-01 00:00:00Z";
+        for (limit, name, what) in [
+            (ListLimit::AgentSize, "agent_size", "send (over 1 MiB)"),
+            (
+                ListLimit::ServerEntries,
+                "server_entries",
+                "store (over 20,000 entries)",
+            ),
+        ] {
+            let warning = format!("The Agent's last list was too large to {what}.");
+            let dated = format!("{warning} This one is from {date}.");
+            let too_large = Some(TooLargeList {
+                limit: limit as i32,
+                reported_at: at(1_767_225_600),
+            });
+            let key = serde_json::json!({"limit": name, "reported_at": date});
+
+            let mut pending = ListPendingUpdatesResponse {
+                too_large,
+                ..Default::default()
+            };
+            assert_eq!(render_updates(&pending, false), warning);
+            assert_eq!(render_updates(&pending, true), "[]");
+            pending.updates = vec![Default::default()];
+            assert!(render_updates(&pending, false).starts_with(&format!(
+                "{warning} This one is from an earlier check.\nUpdate lists unknown\n"
+            )));
+            (pending.known, pending.refreshed_at) = (true, at(1_767_225_600));
+            pending.updates.clear();
+            assert_eq!(
+                render_updates(&pending, false),
+                format!("{dated}\nUpdate lists refreshed {date}\nNo pending Updates")
+            );
+
+            for state in [
+                SoftwareUpdatesState::Unspecified,
+                SoftwareUpdatesState::NotAvailable,
+            ] {
+                let updates = ListSoftwareUpdatesResponse {
+                    state: state as i32,
+                    too_large,
+                    ..Default::default()
+                };
+                for macos in [false, true] {
+                    assert_eq!(
+                        render_software_updates(&updates, "web-01", macos, false),
+                        warning
+                    );
+                }
+            }
+            let mut updates = ListSoftwareUpdatesResponse {
+                state: SoftwareUpdatesState::Known as i32,
+                collected_at: at(1_767_225_600),
+                too_large,
+                ..Default::default()
+            };
+            assert_eq!(
+                render_software_updates(&updates, "web-01", false, false),
+                format!("{dated}\nNo Software updates.")
+            );
+            let j: Value =
+                serde_json::from_str(&render_software_updates(&updates, "web-01", false, true))
+                    .unwrap();
+            assert_eq!(j["too_large"], key);
+            // A winget that is too old still shows.
+            updates.winget = Some(WingetSetup {
+                state: WingetState::TooOld as i32,
+                version: "1.0".into(),
+                supported: true,
+                check_failed: false,
+            });
+            let text = render_software_updates(&updates, "web-01", false, false);
+            assert!(text.starts_with("winget too old (version 1.0). Upgrade it with: "));
+            assert!(text.contains(&dated));
+
+            let mut software = ListInstalledSoftwareResponse {
+                too_large,
+                ..Default::default()
+            };
+            assert_eq!(render_software(&software, None, false), warning);
+            software.reported_at = at(1_767_225_600);
+            assert!(render_software(&software, None, false)
+                .starts_with(&format!("{dated}\nSoftware list reported {date}\n")));
+            let j: Value = serde_json::from_str(&render_software(&software, None, true)).unwrap();
+            assert_eq!(j["too_large"], key);
+            software.too_large = None;
+            let j: Value = serde_json::from_str(&render_software(&software, None, true)).unwrap();
+            assert!(j.as_object().unwrap()["too_large"].is_null());
+        }
     }
 }
