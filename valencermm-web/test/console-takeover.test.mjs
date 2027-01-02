@@ -178,6 +178,15 @@ test("saving sends only what the Admin changed, so an out-of-date page turns not
   assert.deepEqual(asked, []);
 });
 
+test("an Admin can turn the Environment's Private Desktop Prompt on", async (t) => {
+  const { page, received } = await open(t, "index.html#/environments/environment/overview");
+  const box = page.getByRole("checkbox", { name: "Ask the person before a Private Desktop starts" });
+  await box.check();
+  await page.locator("form", { has: box }).getByRole("button", { name: "Save" }).click();
+  await until(async () => (await received()).prompts.length === 1, "the call");
+  assert.deepEqual((await received()).prompts[0], { remoteShell: null, consoleTakeover: null, privateDesktop: true });
+});
+
 test("others see the Environment's takeover Prompt but cannot change it", async (t) => {
   for (const environmentPrompt of [true, false]) {
     const { page } = await open(t, "index.html#/environments/environment/overview", { admin: false, environmentPrompt });

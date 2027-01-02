@@ -48,7 +48,10 @@ Losing the connection, and 30 minutes without input, do the same as closing the 
 
 Everyone signed in to the computer gets a Notice when a Private Desktop starts and when it ends. No setting turns this off. If someone cannot be told, it does not start.
 
-Where a Prompt is required, someone signed in must also agree within 30 seconds. **Always ask the person first** on the Endpoint's page requires it for that Endpoint. The setting for a whole Environment is not in the web UI yet. When nobody is signed in there is nobody to ask, and the desktop starts.
+By default a Private Desktop starts without asking. Where a Prompt is required, someone signed in must also agree within 30 seconds. When nobody is signed in there is nobody to ask, and the desktop starts. Either of these requires a Prompt, from the next Private Desktop on:
+
+- **For an Environment** (Admins only): open it and tick **Ask the person before a Private Desktop starts**.
+- **For one Endpoint:** on its page, tick **Always ask the person first**, which applies to Remote Shells and Console Takeovers too. Any Operator with access can turn it on; only an Admin can turn it off.
 
 ## What is recorded
 

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Added
+
+- An Admin can require a Prompt before Private Desktops for a whole Environment, on its page in the
+  web UI.
+
 ### Changed
 
 - The Windows install command works with the PowerShell 3 of Windows Server 2012. It no longer
