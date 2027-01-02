@@ -1066,8 +1066,8 @@ function InstallCommands({ created, onDismiss }: { created: CreatePairingTokenRe
     [
       "Windows (admin PowerShell)",
       // Not dist's installer: that needs PowerShell 5, and Windows Server 2012 has 3.
-      // The Agent runs last, so that `$?` tells whether it paired.
-      `[Net.ServicePointManager]::SecurityProtocol = 'Tls12'; $d = "$env:TEMP\\valencermm-$([guid]::NewGuid())"; (New-Object Net.WebClient).DownloadFile('${RELEASES}/valencermm-agent-x86_64-pc-windows-msvc.zip', "$d.zip"); Add-Type -AssemblyName System.IO.Compression.FileSystem; [IO.Compression.ZipFile]::ExtractToDirectory("$d.zip", $d); Remove-Item "$d.zip"; & "$d\\valencermm-agent.exe" ${pair}`,
+      // The last `cmd` gives the Agent's exit code again after the cleanup; 1 if it never ran.
+      `[Net.ServicePointManager]::SecurityProtocol = 'Tls12'; $d = "$env:TEMP\\valencermm-$([guid]::NewGuid())"; (New-Object Net.WebClient).DownloadFile('${RELEASES}/valencermm-agent-x86_64-pc-windows-msvc.zip', "$d.zip"); Add-Type -AssemblyName System.IO.Compression.FileSystem; [IO.Compression.ZipFile]::ExtractToDirectory("$d.zip", $d); $global:LASTEXITCODE = 1; & "$d\\valencermm-agent.exe" ${pair}; Remove-Item -Recurse $d, "$d.zip"; cmd /c "exit $LASTEXITCODE"`,
     ],
   ];
   const windowsNote = "The Agent is installed under %ProgramFiles%\\ValenceRMM; the copy in %TEMP% is only for the first run.";
