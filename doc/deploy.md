@@ -218,7 +218,7 @@ valencermm pairing-token create Home
 
 After 5 wrong passwords for a username from one IP address, that username is locked for 15 minutes from that IP address only, so nobody elsewhere can lock an Operator out. After 20 wrong passwords from one IP address, every login from it is locked for 15 minutes. Restarting the Server clears the locks.
 
-The command prints one-liners for Linux/macOS and Windows. Run the right one on the Endpoint; it installs the Agent, pairs it and installs its service. The Windows Agent needs Windows 10 or Windows Server 2016 or later (the minimum of Rust's Windows target), and its installer needs PowerShell 5 or later. On Windows, run it in PowerShell as Administrator (required): the service runs from `%ProgramFiles%\ValenceRMM\valencermm-agent.exe`, which only Administrators and SYSTEM can write (`.cargo\bin` holds only the installer's first run), and Pairing restricts the state directory (`C:\ProgramData\ValenceRMM`) to SYSTEM and Administrators, and fails otherwise. The web UI shows the Endpoint in its Environment within a minute. The token is shown only once.
+The command prints one-liners for Linux/macOS and Windows. Run the right one on the Endpoint; it installs the Agent, pairs it and installs its service. The Windows Agent needs 64-bit Windows 10 or Windows Server 2012 or later, and PowerShell 3 or later. Rust's Windows target officially starts at Windows 10 and Server 2016, so Server 2012 and 2012 R2 are best effort: a later Rust release may stop the Agent from starting there. On Windows, run it in PowerShell as Administrator (required): the service runs from `%ProgramFiles%\ValenceRMM\valencermm-agent.exe`, which only Administrators and SYSTEM can write (the copy in `%TEMP%` is only for the first run), and Pairing restricts the state directory (`C:\ProgramData\ValenceRMM`) to SYSTEM and Administrators, and fails otherwise. The web UI shows the Endpoint in its Environment within a minute. The token is shown only once.
 
 ## 11. Upgrading
 
@@ -289,9 +289,14 @@ sudo ~/.cargo/bin/valencermm-agent install-service
 Windows (PowerShell as Administrator):
 
 ```powershell
-[Net.ServicePointManager]::SecurityProtocol = 'Tls12'; irm https://github.com/mtelahun/valence-rmm/releases/download/v0.7.0/valencermm-agent-installer.ps1 | iex
-& "$env:USERPROFILE\.cargo\bin\valencermm-agent.exe" uninstall-service
-& "$env:USERPROFILE\.cargo\bin\valencermm-agent.exe" install-service
+[Net.ServicePointManager]::SecurityProtocol = 'Tls12'
+$d = "$env:TEMP\valencermm-$([guid]::NewGuid())"
+(New-Object Net.WebClient).DownloadFile('https://github.com/mtelahun/valence-rmm/releases/download/v0.7.0/valencermm-agent-x86_64-pc-windows-msvc.zip', "$d.zip")
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+[IO.Compression.ZipFile]::ExtractToDirectory("$d.zip", $d)
+& "$d\valencermm-agent.exe" uninstall-service
+& "$d\valencermm-agent.exe" install-service
+Remove-Item -Recurse $d, "$d.zip"
 sc qc valencermm-agent   # BINARY_PATH_NAME should be under Program Files
 ```
 

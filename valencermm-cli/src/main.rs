@@ -1570,7 +1570,8 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     let releases =
                         concat!(env!("CARGO_PKG_REPOSITORY"), "/releases/latest/download");
                     let unix = format!("curl --proto '=https' --tlsv1.2 -LsSf {releases}/valencermm-agent-installer.sh | sh && sudo ~/.cargo/bin/valencermm-agent {pair}");
-                    let windows = format!("[Net.ServicePointManager]::SecurityProtocol = 'Tls12'; irm {releases}/valencermm-agent-installer.ps1 | iex; & \"$env:USERPROFILE\\.cargo\\bin\\valencermm-agent.exe\" {pair}");
+                    // Not dist's installer: that needs PowerShell 5, and Windows Server 2012 has 3.
+                    let windows = format!("[Net.ServicePointManager]::SecurityProtocol = 'Tls12'; $d = \"$env:TEMP\\valencermm-$([guid]::NewGuid())\"; (New-Object Net.WebClient).DownloadFile('{releases}/valencermm-agent-x86_64-pc-windows-msvc.zip', \"$d.zip\"); Add-Type -AssemblyName System.IO.Compression.FileSystem; [IO.Compression.ZipFile]::ExtractToDirectory(\"$d.zip\", $d); & \"$d\\valencermm-agent.exe\" {pair}; Remove-Item -Recurse $d, \"$d.zip\"");
                     println!(
                         "{}",
                         details(
@@ -1579,7 +1580,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                                 ("expires", time(token.expires_at.as_ref())),
                                 ("secret", r.secret),
                                 ("install (Linux/macOS)", unix),
-                                ("install (Windows, admin PowerShell; the Agent runs from %ProgramFiles%\\ValenceRMM, .cargo\\bin is only the installer's first run)", windows),
+                                ("install (Windows, admin PowerShell; the Agent runs from %ProgramFiles%\\ValenceRMM, the copy in %TEMP% is only for the first run)", windows),
                             ],
                             json,
                         )

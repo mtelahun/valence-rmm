@@ -24,6 +24,7 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, PROCESS_DPI_AWARENESS,
     PROCESS_PER_MONITOR_DPI_AWARE,
 };
+use windows::Win32::UI::WindowsAndMessaging::SetProcessDPIAware;
 
 use super::input::Input;
 use super::rfb::{self, Event, Parser};
@@ -144,8 +145,12 @@ fn see_real_pixels() -> anyhow::Result<()> {
         if let Ok(set) = function::<Newer>(w!("user32.dll"), s!("SetProcessDpiAwarenessContext")) {
             return Ok(set(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).ok()?);
         }
-        let set: Older = function(w!("shcore.dll"), s!("SetProcessDpiAwareness"))?;
-        Ok(set(PROCESS_PER_MONITOR_DPI_AWARE).ok()?)
+        // Since Windows 8.1 and Server 2012 R2.
+        if let Ok(set) = function::<Older>(w!("shcore.dll"), s!("SetProcessDpiAwareness")) {
+            return Ok(set(PROCESS_PER_MONITOR_DPI_AWARE).ok()?);
+        }
+        // Server 2012 has one scale for all monitors.
+        Ok(SetProcessDPIAware().ok()?)
     }
 }
 

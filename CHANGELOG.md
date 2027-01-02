@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- The Windows install command works with the PowerShell 3 of Windows Server 2012. It no longer
+  leaves a copy of the Agent in `.cargo\bin` or changes `PATH`.
+- The Agent is meant to run on Windows Server 2012 and 2012 R2, as best effort. It was not tried on
+  a real one yet. Remote Shell, Private Desktop and winget need newer Windows.
+
 ## 0.7.0 - 2027-01-02
 
 ### Upgrading
