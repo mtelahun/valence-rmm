@@ -1571,7 +1571,8 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                         concat!(env!("CARGO_PKG_REPOSITORY"), "/releases/latest/download");
                     let unix = format!("curl --proto '=https' --tlsv1.2 -LsSf {releases}/valencermm-agent-installer.sh | sh && sudo ~/.cargo/bin/valencermm-agent {pair}");
                     // Not dist's installer: that needs PowerShell 5, and Windows Server 2012 has 3.
-                    let windows = format!("[Net.ServicePointManager]::SecurityProtocol = 'Tls12'; $d = \"$env:TEMP\\valencermm-$([guid]::NewGuid())\"; (New-Object Net.WebClient).DownloadFile('{releases}/valencermm-agent-x86_64-pc-windows-msvc.zip', \"$d.zip\"); Add-Type -AssemblyName System.IO.Compression.FileSystem; [IO.Compression.ZipFile]::ExtractToDirectory(\"$d.zip\", $d); & \"$d\\valencermm-agent.exe\" {pair}; Remove-Item -Recurse $d, \"$d.zip\"");
+                    // The Agent runs last, so that `$?` tells whether it paired.
+                    let windows = format!("[Net.ServicePointManager]::SecurityProtocol = 'Tls12'; $d = \"$env:TEMP\\valencermm-$([guid]::NewGuid())\"; (New-Object Net.WebClient).DownloadFile('{releases}/valencermm-agent-x86_64-pc-windows-msvc.zip', \"$d.zip\"); Add-Type -AssemblyName System.IO.Compression.FileSystem; [IO.Compression.ZipFile]::ExtractToDirectory(\"$d.zip\", $d); Remove-Item \"$d.zip\"; & \"$d\\valencermm-agent.exe\" {pair}");
                     println!(
                         "{}",
                         details(
