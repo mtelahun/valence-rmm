@@ -30,7 +30,7 @@ The page has tabs:
 | **Alerts** | Alerts on or off, and this Endpoint's offline, CPU, memory and disk thresholds (empty uses the Environment's); see [Monitoring and alerts](monitoring-and-alerts.md) |
 | **Software** | Installed software, with a filter, and on Windows and macOS the Software updates ([Software](software.md)) |
 
-Above the tabs, **Remote shell**, **Take over screen** ([Console Takeover](console-takeover.md)) and **Private desktop** open in a new tab. **Always ask the person first**, on Overview, makes all of them ask on this Endpoint; the Environment has [its own setting for takeovers](console-takeover.md#settings).
+Above the tabs, **Remote shell**, **Take over screen** ([Console Takeover](console-takeover.md)) and **Private desktop** open in a new tab. **Always ask the person first**, on Overview, makes all of them ask on this Endpoint; the Environment has a setting for each: [Remote Shells](remote-shell.md#ask-the-person-first), [takeovers](console-takeover.md#settings) and [Private Desktops](private-desktop.md#who-is-told-and-asked).
 
 **CLI:** `valencermm endpoint show <endpoint>` prints the same facts in one place: Inventory, Compliance, scheduled patching and watched services.
 

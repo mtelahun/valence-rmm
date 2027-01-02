@@ -272,8 +272,10 @@ function RemoteControl({ environment, isAdmin, saved, failed }: { environment: E
   // keeps a setting that is left out.
   const [remoteShell, setRemoteShell] = useState<boolean>();
   const [consoleTakeover, setConsoleTakeover] = useState<boolean>();
+  const [privateDesktop, setPrivateDesktop] = useState<boolean>();
   useEffect(() => setRemoteShell(undefined), [environment.promptRemoteShell]);
   useEffect(() => setConsoleTakeover(undefined), [environment.promptConsoleTakeover]);
+  useEffect(() => setPrivateDesktop(undefined), [environment.promptPrivateDesktop]);
   const save = (e: Event) => {
     e.preventDefault();
     if (
@@ -283,7 +285,7 @@ function RemoteControl({ environment, isAdmin, saved, failed }: { environment: E
       )
     )
       return;
-    api.setEnvironmentPrompts({ environmentId: environment.id, remoteShell, consoleTakeover }).then(saved).catch(failed);
+    api.setEnvironmentPrompts({ environmentId: environment.id, remoteShell, consoleTakeover, privateDesktop }).then(saved).catch(failed);
   };
   return (
     <section>
@@ -315,6 +317,19 @@ function RemoteControl({ environment, isAdmin, saved, failed }: { environment: E
           />{" "}
           Ask the person before a Console Takeover
         </label>
+        <label>
+          <input
+            type="checkbox"
+            checked={privateDesktop ?? environment.promptPrivateDesktop}
+            disabled={!isAdmin}
+            aria-describedby="prompt-private-desktop"
+            onInput={(e) => {
+              const on = e.currentTarget.checked;
+              setPrivateDesktop(on === environment.promptPrivateDesktop ? undefined : on);
+            }}
+          />{" "}
+          Ask the person before a Private Desktop starts
+        </label>
         {isAdmin && <button type="submit">Save</button>}
       </form>
       <p id="prompt-remote-shell" class="muted">
@@ -323,6 +338,9 @@ function RemoteControl({ environment, isAdmin, saved, failed }: { environment: E
       </p>
       <p id="prompt-console-takeover" class="muted">
         For a Console Takeover, the person at the screen sees a banner either way.
+      </p>
+      <p id="prompt-private-desktop" class="muted">
+        For a Private Desktop, anyone signed in is told either way. It starts without asking while nobody is signed in.
       </p>
     </section>
   );
