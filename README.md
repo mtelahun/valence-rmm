@@ -4,7 +4,7 @@ Open source remote monitoring and management (RMM). A central Server watches and
 
 ![The Overview tab of an Endpoint in the web UI](doc/endpoint-overview.png)
 
-**Status:** version 0.6.0. ValenceRMM is early software: it is used, but not yet production-hardened. Read [CHANGELOG.md](CHANGELOG.md) before upgrading.
+**Status:** version 0.7.0. ValenceRMM is early software: it is used, but not yet production-hardened. Read [CHANGELOG.md](CHANGELOG.md) before upgrading.
 
 ## The pieces
 
@@ -24,6 +24,8 @@ Open source remote monitoring and management (RMM). A central Server watches and
 - **Monitoring and alerts.** CPU, memory, disk and network charts, an on-demand process list and watched services. Alerts for offline Endpoints, high CPU or memory, almost-full disks, stopped services, Endpoints Behind on Updates and Endpoints not back after a reboot, sent by email or webhook (Slack, Teams or signed JSON).
 - **Commands.** Run a script (sh, bash, PowerShell or cmd) on one Endpoint or across an Environment, and see each result.
 - **Remote Shell.** Open an interactive shell as root or SYSTEM on an Online Endpoint, in the browser. Everyone signed in to that Endpoint is told.
+- **Console Takeover.** See and control the screen of the person signed in to a Windows Endpoint, in the browser. They are asked first by default, and a banner with a Stop button stays on their screen.
+- **Private Desktop.** Open a desktop of your own on Windows Server 2022 and 2025, in the browser, over Windows' own Remote Desktop.
 - **Agent updates.** Push a new Agent release from the Server to one Endpoint or a whole Environment.
 - **Organisation and access.** Environments group Endpoints; Tags label them. Operators belong to Environments; Admins manage everything. Every change is recorded in an Audit log.
 

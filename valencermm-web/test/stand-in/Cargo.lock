@@ -4334,7 +4334,7 @@ dependencies = [
 
 [[package]]
 name = "valencermm-proto"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "prost",
  "prost-types",
@@ -4346,7 +4346,7 @@ dependencies = [
 
 [[package]]
 name = "valencermm-server"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "argon2",
